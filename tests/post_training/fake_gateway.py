@@ -48,6 +48,8 @@ class FakeGateway:
         self._restart_next = False
         self._fail_next: List[Optional[int]] = []
         self.fail_sampling: Optional[str] = None
+        # The next sampling calls fail with these: (error, retryable flag or None).
+        self.fail_next_samples: List[Any] = []
         self.pin_adapters = True  # False: samplers answer with their newest adapter
         self.hold: set = set()  # ops whose new jobs stay pending until release()
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
@@ -328,6 +330,13 @@ class FakeGateway:
                 results.append(
                     {"index": i, "state": "failed", "error": self.fail_sampling}
                 )
+                continue
+            if self.fail_next_samples:
+                error, retryable = self.fail_next_samples.pop(0)
+                failed = {"index": i, "state": "failed", "error": error}
+                if retryable is not None:
+                    failed["retryable"] = retryable
+                results.append(failed)
                 continue
             results.append(
                 {

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
+import re
+import time
 import uuid
 import warnings
 from typing import Any, Dict, NoReturn, Optional
@@ -19,6 +21,12 @@ from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 #: How long `.result()` waits for samples when no timeout is given. The first
 #: request in a session also waits for a GPU worker to start.
 DEFAULT_SAMPLE_TIMEOUT_S = 900.0
+#: How many times a sample that failed with a retryable error is sent again.
+SAMPLE_RETRIES = 3
+_RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
+# Until the gateway reports `retryable` (iota-post-training #69), these errors from
+# a sampler's own infrastructure are treated as retryable.
+_TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
 
 
 class SamplingClient:
@@ -87,9 +95,11 @@ class SamplingClient:
                 f"{self._gw.max_request_bytes:,}-byte request limit",
                 status_code=413,
             )
-        handle = self._gw.request("POST", "/sampling", body, idempotent=False)["handle"]
+        # Kept across .result() calls, so waiting again after a timeout picks up
+        # the latest attempt.
+        attempt = {"handle": self._submit(body), "retries": 0}
         return APIFuture(
-            lambda timeout: self._collect(handle, timeout),
+            lambda timeout: self._collect(body, attempt, timeout),
             label=f"sample({num_samples})",
         )
 
@@ -119,12 +129,13 @@ class SamplingClient:
     def __repr__(self) -> str:
         return f"SamplingClient(session={self.session_id!r}, model_path={self.model_path!r})"
 
-    def _collect(self, handle: str, timeout: Optional[float]) -> SampleResponse:
+    def _poll(self, handle: str, timeout: float) -> Dict[str, Any]:
+        """The one prompt's result, once the gateway has it."""
         try:
             reply = poll(
                 lambda: self._gw.request("GET", f"/sampling/{handle}"),
                 lambda r: r.get("results") is not None,
-                timeout=DEFAULT_SAMPLE_TIMEOUT_S if timeout is None else timeout,
+                timeout=timeout,
                 what=f"sampling {handle}",
             )
         except APITimeoutError as e:
@@ -133,10 +144,47 @@ class SamplingClient:
                 "request in a session waits for one to start. Wait longer with .result(timeout=...)."
             ) from None
         [result] = reply["results"]
-        if result.get("state") != "done":
-            raise RequestFailedError(
-                f"sampling failed: {result.get('error')}", handle=handle
-            )
+        return result
+
+    def _submit(self, body: Dict[str, Any]) -> str:
+        # Not retried blindly: each submission is a paid sampling call. A failed
+        # one is sent again only by `_collect`, once its result says it failed.
+        return self._gw.request("POST", "/sampling", body, idempotent=False)["handle"]
+
+    def _collect(
+        self, body: Dict[str, Any], attempt: Dict[str, Any], timeout: Optional[float]
+    ) -> SampleResponse:
+        """Wait for the sample. A retryable failure is sent again, up to
+        `SAMPLE_RETRIES` times with backoff, within the caller's timeout. Each
+        submission writes its own results, so a retry never mixes with the failed one."""
+        deadline = time.monotonic() + (
+            DEFAULT_SAMPLE_TIMEOUT_S if timeout is None else timeout
+        )
+        while True:
+            handle = attempt["handle"]
+            result = self._poll(handle, max(deadline - time.monotonic(), 0.0))
+            if result.get("state") == "done":
+                break
+            retryable = _retryable(result)
+            pause = _RETRY_BACKOFF_S * 2 ** attempt["retries"]
+            if (
+                not retryable
+                or attempt["retries"] >= SAMPLE_RETRIES
+                or time.monotonic() + pause > deadline
+            ):
+                tries = (
+                    f" after {attempt['retries'] + 1} tries"
+                    if attempt["retries"]
+                    else ""
+                )
+                raise RequestFailedError(
+                    f"sampling failed{tries}: {result.get('error')}",
+                    handle=handle,
+                    retryable=retryable,
+                )
+            time.sleep(pause)
+            attempt["retries"] += 1
+            attempt["handle"] = self._submit(body)
         policy_version = result.get("policy_version")
         if (
             self.version is not None
@@ -179,3 +227,12 @@ def _sampling_options(params: Any) -> Dict[str, Any]:
     elif stop:
         options["stop"] = list(stop)
     return options
+
+
+def _retryable(result: Dict[str, Any]) -> bool:
+    """Whether a failed result is worth sending again: the gateway's `retryable`
+    flag, or, until it sends one, an error from the sampler's own infrastructure."""
+    flag = result.get("retryable")
+    if flag is not None:
+        return bool(flag)
+    return bool(_TRANSIENT_SAMPLER_ERROR.search(str(result.get("error") or "")))

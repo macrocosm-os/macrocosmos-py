@@ -77,9 +77,14 @@ class NotSupportedError(PostTrainingError, NotImplementedError):
 class RequestFailedError(PostTrainingError):
     """A queued job (training op or sampling request) finished in failure."""
 
-    def __init__(self, message: str, *, handle: Optional[str] = None) -> None:
+    def __init__(
+        self, message: str, *, handle: Optional[str] = None, retryable: bool = False
+    ) -> None:
         super().__init__(message)
         self.handle = handle
+        self.retryable = retryable
+        """True when the failure was on the platform's side (a sampler restarting,
+        a connection reset), so sending the same request again can work."""
 
 
 _BY_STATUS = {

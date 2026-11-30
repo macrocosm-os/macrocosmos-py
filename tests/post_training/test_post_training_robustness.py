@@ -160,3 +160,44 @@ def test_closing_twice_and_the_repr_are_harmless(gw):
     client.close()
     client.close()
     assert len(gw.calls("POST", r"/v1/sessions/.+/close")) == 1
+
+
+def test_a_retryable_sampling_failure_is_sent_again(gw, service):
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next_samples = [("sampler restarted", True)]
+    response = sampler.sample([1, 2, 3], num_samples=2).result()
+    assert len(response.sequences) == 2
+    sent = gw.calls("POST", r"/v1/sampling")
+    assert len(sent) == 2 and sent[0].content == sent[1].content
+
+
+def test_retries_stop_after_three_and_say_the_error_was_retryable(
+    gw, service, no_backoff
+):
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next_samples = [("sampler restarted", True)] * 5
+    with pytest.raises(post_training.RequestFailedError, match="after 4 tries") as e:
+        sampler.sample([1, 2, 3], num_samples=2).result()
+    assert e.value.retryable is True
+    assert len(gw.calls("POST", r"/v1/sampling")) == 4  # the first try + 3 retries
+
+
+def test_a_failure_that_is_not_retryable_is_not_sent_again(gw, service):
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next_samples = [("prompt too long for the model", False)]
+    with pytest.raises(post_training.RequestFailedError) as e:
+        sampler.sample([1, 2, 3], num_samples=2).result()
+    assert e.value.retryable is False
+    assert len(gw.calls("POST", r"/v1/sampling")) == 1
+
+
+def test_without_the_flag_a_connection_reset_counts_as_retryable(
+    gw, service, no_backoff
+):
+    # Until the gateway reports `retryable` (iota-post-training #69).
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next_samples = [
+        ("vllm load_lora_adapter failed: Connection reset by peer", None)
+    ]
+    assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
+    assert len(gw.calls("POST", r"/v1/sampling")) == 2
