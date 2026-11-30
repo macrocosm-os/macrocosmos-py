@@ -1,0 +1,54 @@
+name: Release
+
+# Publishing a GitHub release vX.Y.Z builds the package and uploads it to PyPI.
+# Release routine: bump `version` in pyproject.toml in a PR, merge it, then
+# publish a release whose tag is v<that version>.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+env:
+  UV_VERSION: "0.11.18"
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/macrocosmos/
+    permissions:
+      contents: read
+      id-token: write # PyPI trusted publishing: no API token stored in the repo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: The tag matches pyproject.toml's version
+        run: |
+          version="$(grep '^version' pyproject.toml | cut -d'"' -f2)"
+          tag="${{ github.event.release.tag_name }}"
+          echo "pyproject: v$version  release tag: $tag"
+          test "v$version" = "$tag"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Check the package metadata
+        run: uvx twine check --strict dist/*
+
+      - name: Install the wheel in a clean environment and import it
+        run: |
+          uv venv /tmp/wheel-check
+          uv pip install --python /tmp/wheel-check dist/*.whl
+          /tmp/wheel-check/bin/python -c 'import macrocosmos; print(macrocosmos.__version__)'
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
