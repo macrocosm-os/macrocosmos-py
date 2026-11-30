@@ -8,10 +8,10 @@ import httpx
 
 from ._http import Gateway
 from .errors import NotSupportedError, RequestFailedError
-from .futures import _WAITERS, APIFuture, run_in, wait_for_job
-from .rest_client import RestClient
+from .futures import _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
+from .rest_client import RestClient, parse_path
 from .sampling_client import SamplingClient
-from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient
+from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, check_adam
 from .types import GetInfoResponse, ModelData
 
 
@@ -64,6 +64,8 @@ class PostTrainingClient:
         )
         self._sessions: List[str] = []
         self._closed: Set[str] = set()
+        # This client's training clients by model id, so a saved path can be sampled.
+        self._trainers: Dict[str, TrainingClient] = {}
         self._lock = threading.Lock()
 
     # --- clients --------------------------------------------------------------------
@@ -76,6 +78,8 @@ class PostTrainingClient:
         train_mlp: bool = True,
         train_attn: bool = True,
         train_unembed: bool = True,
+        user_metadata: Optional[Dict[str, str]] = None,
+        optimizer: Any = None,
         *,
         max_output_tokens: Optional[int] = None,
         **_: Any,
@@ -83,11 +87,15 @@ class PostTrainingClient:
         """Open a session and create a LoRA adapter on `base_model`.
 
         `max_output_tokens` is the longest completion the session will be asked for.
+        `user_metadata` is accepted, as on Tinker, and not stored. `optimizer` may
+        only be Adam (the default); another raises `NotSupportedError`.
 
         The session opens and the model is requested when this is called, so
         errors such as an unknown base model are raised here. `.result()` waits
         for the model to be built and returns its `TrainingClient`.
         """
+        if optimizer is not None:
+            check_adam(optimizer, "create_lora_training_client")
         session_id = self._open_session(
             base_model, lora_rank=rank, max_output_tokens=max_output_tokens
         )
@@ -120,11 +128,13 @@ class PostTrainingClient:
                 self._release(session_id)
                 raise
             info = _info(self._gw.request("GET", f"/models/{created['model_id']}"))
-            return TrainingClient(
+            trainer = TrainingClient(
                 self._gw, session_id, info, step=result.get("step") or 0
             )
+            self._trainers[trainer.model_id] = trainer
+            return trainer
 
-        return APIFuture(resolve, label=f"create_lora_training_client({base_model})")
+        return ClientFuture(resolve, label=f"create_lora_training_client({base_model})")
 
     def create_sampling_client(
         self,
@@ -132,12 +142,15 @@ class PostTrainingClient:
         base_model: Optional[str] = None,
         **_: Any,
     ) -> SamplingClient:
-        """A sampler on a base model, in a session of its own."""
+        """A sampler for a save from one of this client's open training sessions
+        (`model_path`, as `save_weights_for_sampler()` returns it), or for a base
+        model in a session of its own (`base_model`).
+
+        As on Tinker, `.result()` and `await` on it give the sampler itself."""
+        if model_path is not None:
+            return self._sampler_for_save(model_path, base_model)
         if base_model is None:
-            raise NotSupportedError(
-                "pass base_model=; to sample a trained adapter, use "
-                "training_client.save_weights_and_get_sampling_client()"
-            )
+            raise ValueError("pass model_path= or base_model=")
         session_id = self._open_session(base_model)
         return SamplingClient(
             self._gw, session_id, base_model=base_model, model_path=model_path
@@ -161,9 +174,11 @@ class PostTrainingClient:
             _WAITERS, self.create_sampling_client, model_path, base_model, **kw
         )
 
-    def get_server_capabilities(self) -> List[Dict[str, Any]]:
-        """The base models you can train and sample, with their GPU memory needs."""
-        return self._gw.request("GET", "/base-models")
+    def get_server_capabilities(self) -> NoReturn:
+        raise NotSupportedError(
+            "listing the base models isn't supported yet; pass base_model= by name, "
+            'e.g. "Qwen/Qwen3-4B"'
+        )
 
     def create_training_client_from_state(self, *_: Any, **__: Any) -> NoReturn:
         raise NotSupportedError("resuming from a checkpoint is not supported yet")
@@ -208,6 +223,23 @@ class PostTrainingClient:
 
     def __repr__(self) -> str:
         return f"PostTrainingClient({self._gw.base_url!r}, sessions={self._sessions})"
+
+    def _sampler_for_save(
+        self, model_path: str, base_model: Optional[str]
+    ) -> SamplingClient:
+        model_id, _ = parse_path(model_path)
+        trainer = self._trainers.get(model_id)
+        if trainer is None or trainer.session_id in self._closed:
+            raise NotSupportedError(
+                f"can't sample {model_path!r}: samplers load saves from this client's "
+                "open training sessions only"
+            )
+        trained_on = trainer.get_info().model_data.model_name
+        if base_model is not None and base_model != trained_on:
+            raise ValueError(
+                f"{model_path!r} was trained on {trained_on!r}, not {base_model!r}"
+            )
+        return trainer.create_sampling_client(model_path)
 
     def _open_session(
         self,

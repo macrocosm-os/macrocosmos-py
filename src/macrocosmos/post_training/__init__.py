@@ -38,6 +38,7 @@ from . import compat, types
 from .download import download
 from .errors import (
     APIConnectionError,
+    APIError,
     APIStatusError,
     APITimeoutError,
     AuthenticationError,
@@ -108,6 +109,7 @@ __all__ = [
     "PostTrainingError",
     "TinkerError",
     "APIConnectionError",
+    "APIError",
     "APIStatusError",
     "APITimeoutError",
     "AuthenticationError",

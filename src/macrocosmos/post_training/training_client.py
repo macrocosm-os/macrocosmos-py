@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from ._http import _ENVELOPE_BYTES, Gateway, encode
 from .errors import NotSupportedError, PayloadTooLargeError, RequestFailedError
-from .futures import APIFuture, run_in, wait_for_job
+from .futures import APIFuture, ClientFuture, run_in, wait_for_job
 from .sampling_client import SamplingClient
 from .tokenizer import Tokenizer, load_tokenizer
 from .types import (
@@ -207,8 +207,9 @@ class TrainingClient:
         this save is always unnamed: `name` is accepted, as on Tinker, but not
         used. To keep a named copy too, call `save_weights_for_sampler(name)`.
         """
-        return self.save_weights_for_sampler().then(
-            lambda saved: self.create_sampling_client(saved.path),
+        saved = self.save_weights_for_sampler()
+        return ClientFuture(
+            lambda timeout: self.create_sampling_client(saved.result(timeout).path),
             label="save_weights_and_get_sampling_client",
         )
 
@@ -425,9 +426,20 @@ def _remaining(deadline: Optional[float]) -> Optional[float]:
 
 
 def _asdict(params: Any) -> Dict[str, float]:
+    check_adam(params, "optim_step")
     if dataclasses.is_dataclass(params):
         return dataclasses.asdict(params)
     return params.model_dump(exclude_none=True)  # Tinker's pydantic AdamParams
+
+
+def check_adam(params: Any, where: str) -> None:
+    """Refuse optimizers other than Adam (Tinker's `DimuonParams`, a Dimuon
+    `OptimizerConfig`) rather than train with Adam without saying so."""
+    kind = getattr(params, "type", None)
+    if kind not in (None, "adam", "adamw"):
+        raise NotSupportedError(
+            f"{where}: only Adam is supported, not {kind!r} ({type(params).__name__})"
+        )
 
 
 def _split(

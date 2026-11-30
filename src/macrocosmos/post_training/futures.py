@@ -8,9 +8,11 @@ for: `.result()` blocks, `await future` doesn't.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import functools
 import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Generator, Generic, Optional, TypeVar
 
@@ -103,6 +105,14 @@ class APIFuture(Generic[T]):
     def __await__(self) -> Generator[Any, None, T]:
         return self.result_async().__await__()
 
+    async def coroutine(self) -> T:
+        """Tinker's: the result, awaited (`await future.coroutine()`)."""
+        return await self.result_async()
+
+    def future(self) -> "concurrent.futures.Future[T]":
+        """Tinker's: a `concurrent.futures.Future` that resolves in the background."""
+        return _WAITERS.submit(self.result)
+
     def then(self, fn: Callable[[T], U], *, label: str = "") -> "APIFuture[U]":
         """A future of `fn(result)`, resolved when it's asked for."""
         return APIFuture(
@@ -121,6 +131,31 @@ class APIFuture(Generic[T]):
             else "pending"
         )
         return f"<APIFuture {self._label} {state}>"
+
+
+class ClientFuture(APIFuture[T]):
+    """A future of a client (`create_lora_training_client`,
+    `save_weights_and_get_sampling_client`). As with Tinker's backcompat futures,
+    it can also be used as the client itself: an attribute it doesn't have waits
+    for the client and is taken from it. That use is deprecated on Tinker too;
+    call `.result()` or `await` it."""
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        global _WARNED_CLIENT_FUTURE
+        if not _WARNED_CLIENT_FUTURE:
+            _WARNED_CLIENT_FUTURE = True
+            warnings.warn(
+                f"using the future from {self._label or 'this call'} as the client is "
+                "deprecated, as on Tinker; call .result() or await it",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return getattr(self.result(), name)
+
+
+_WARNED_CLIENT_FUTURE = False
 
 
 def poll(

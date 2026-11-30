@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import concurrent.futures
 import dataclasses
 import re
 import time
 import uuid
 import warnings
-from typing import Any, Dict, NoReturn, Optional
+from typing import Any, Dict, Generator, NoReturn, Optional
 
 from ._http import Gateway, encode
 from .errors import (
@@ -125,6 +126,30 @@ class SamplingClient:
 
     def get_base_model(self) -> str:
         return self.base_model
+
+    # On Tinker, `create_sampling_client` returns a future of the client:
+    # `.result()`, `await` and `.coroutine()` give the client. Ours is ready at
+    # once, so it is that future too, already done.
+
+    def result(self, timeout: Optional[float] = None) -> "SamplingClient":
+        return self
+
+    def done(self) -> bool:
+        return True
+
+    async def result_async(self, timeout: Optional[float] = None) -> "SamplingClient":
+        return self
+
+    def __await__(self) -> Generator[Any, None, "SamplingClient"]:
+        return self.result_async().__await__()
+
+    async def coroutine(self) -> "SamplingClient":
+        return self
+
+    def future(self) -> "concurrent.futures.Future[SamplingClient]":
+        done: "concurrent.futures.Future[SamplingClient]" = concurrent.futures.Future()
+        done.set_result(self)
+        return done
 
     def __repr__(self) -> str:
         return f"SamplingClient(session={self.session_id!r}, model_path={self.model_path!r})"

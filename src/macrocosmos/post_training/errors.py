@@ -11,15 +11,20 @@ class PostTrainingError(MacrocosmosError):
     """Base class for every error raised by `macrocosmos.post_training`."""
 
 
-class APIConnectionError(PostTrainingError):
+class APIError(PostTrainingError):
+    """Base class of the errors from talking to the gateway, as on Tinker
+    (`except tinker.APIError`)."""
+
+
+class APIConnectionError(APIError):
     """The gateway could not be reached."""
 
 
-class APITimeoutError(PostTrainingError, TimeoutError):
+class APITimeoutError(APIError, TimeoutError):
     """A future did not resolve within its timeout."""
 
 
-class APIStatusError(PostTrainingError):
+class APIStatusError(APIError):
     """The gateway answered with an error status."""
 
     status_code: int = 0
@@ -74,7 +79,7 @@ class NotSupportedError(PostTrainingError, NotImplementedError):
     """A Tinker feature Macrocosmos doesn't offer yet."""
 
 
-class RequestFailedError(PostTrainingError):
+class RequestFailedError(APIError):
     """A queued job (training op or sampling request) finished in failure."""
 
     def __init__(

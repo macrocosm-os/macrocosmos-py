@@ -60,7 +60,12 @@ def _checked(name: str, value: Any) -> int:
     return value
 
 
-_RETRY_STATUS = frozenset({502, 503, 504})
+# The gateway didn't take the request (busy, a full queue, draining): sending it
+# again is safe for any call, even one that opens a session or pays for samples.
+_NOT_ACCEPTED = frozenset({429, 503})
+# The request may or may not have been carried out: sent again only when that's safe.
+_MAYBE_DONE = frozenset({502, 504})
+_MAX_RETRY_AFTER_S = 30.0
 _RETRIES = 4
 
 
@@ -131,10 +136,12 @@ class Gateway:
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
-        Reads and idempotent writes (closing a session, creating its model,
-        training ops deduplicated by `seq_id`) are retried on transport errors
-        and 502/503/504. A non-idempotent write (opening a session, submitting
-        samples) is retried only when it never reached the server, so a retry
+        Every call is retried on 429 and 503 (the gateway didn't take it),
+        waiting as long as `Retry-After` says. Reads and idempotent writes
+        (closing a session, creating its model, training ops deduplicated by
+        `seq_id`) are also retried on transport errors, 502 and 504. A
+        non-idempotent write (opening a session, submitting samples) is retried
+        only when it never reached the gateway or was turned away, so a retry
         can't open a second session or pay for samples twice.
 
         `retries` and `timeout` (seconds) narrow this for calls that must not
@@ -160,8 +167,16 @@ class Gateway:
                 if last or not idempotent:
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
-                if last or not idempotent or resp.status_code not in _RETRY_STATUS:
+                status = resp.status_code
+                retry = status in _NOT_ACCEPTED or (
+                    idempotent and status in _MAYBE_DONE
+                )
+                if last or not retry:
                     return _decode(resp)
+                wait = _retry_after(resp)
+                if wait is not None:
+                    time.sleep(wait)
+                    continue
             time.sleep(min(0.5 * 2**attempt, 8.0))
         raise AssertionError("unreachable")
 
@@ -208,6 +223,15 @@ class Gateway:
         self.closed = True
         self._http.close()
         self._storage.close()
+
+
+def _retry_after(resp: httpx.Response) -> Optional[float]:
+    """The seconds a `Retry-After` header asks for, capped, or None."""
+    try:
+        seconds = float(resp.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return min(max(seconds, 0.0), _MAX_RETRY_AFTER_S)
 
 
 def _check_request_limit(value: Optional[int]) -> None:

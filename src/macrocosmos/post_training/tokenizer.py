@@ -7,6 +7,7 @@ rest work as in any `transformers` code.
 
 from __future__ import annotations
 
+import logging
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
@@ -16,8 +17,21 @@ else:
     Tokenizer = Any
 
 
+class _NoTorchNotice(logging.Filter):
+    """Drops `transformers`' "PyTorch was not found" notice: only its tokenizers
+    are used here, and they don't need PyTorch."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not record.getMessage().startswith("PyTorch was not found")
+
+
 @lru_cache(maxsize=8)
 def load_tokenizer(name: str) -> Tokenizer:
-    from transformers import AutoTokenizer
-
+    logger = logging.getLogger("transformers")
+    notice = _NoTorchNotice()
+    logger.addFilter(notice)
+    try:
+        from transformers import AutoTokenizer
+    finally:
+        logger.removeFilter(notice)
     return AutoTokenizer.from_pretrained(name)

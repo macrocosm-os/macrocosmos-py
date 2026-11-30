@@ -32,25 +32,30 @@ def service(gw):
 
 
 def test_reads_and_idempotent_writes_are_retried_on_503(gw, service):
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
     gw.fail_next(503, 502)
-    assert [m["model_id"] for m in service.get_server_capabilities()] == [
-        "Qwen/Qwen3-4B",
-        "Qwen/Qwen3-8B",
-    ]
+    listed = service.create_rest_client().list_checkpoints(trainer.model_id).result()
+    assert listed.checkpoints == []
+    assert len(gw.calls("GET", r"/v1/models/.+/checkpoints")) == 3
 
 
-def test_opening_a_session_is_not_retried_so_no_second_session_leaks(gw, service):
-    gw.fail_next(503)
+def test_opening_a_session_is_not_retried_after_a_502_so_no_second_session_leaks(
+    gw, service
+):
+    # A 502 may come after the gateway opened the session: don't open another.
+    gw.fail_next(502)
     with pytest.raises(post_training.InternalServerError):
         service.create_lora_training_client(base_model=MODEL)
     assert len(gw.calls("POST", r"/v1/sessions")) == 1
     assert gw.sessions == {}
 
 
-def test_submitting_samples_is_not_retried_so_nothing_is_paid_for_twice(gw, service):
+def test_submitting_samples_is_not_retried_after_a_502_so_nothing_is_paid_for_twice(
+    gw, service
+):
     sampler = service.create_sampling_client(base_model=MODEL)
     service._gw.max_request_bytes  # noqa: B018 - read the limits before the failure
-    gw.fail_next(503)
+    gw.fail_next(502)
     with pytest.raises(post_training.InternalServerError):
         sampler.sample([1, 2, 3], num_samples=2)
     assert len(gw.calls("POST", r"/v1/sampling")) == 1

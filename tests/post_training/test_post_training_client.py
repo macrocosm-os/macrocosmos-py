@@ -175,7 +175,7 @@ def test_a_slow_job_times_out_and_can_be_waited_on_again(gw, service):
                 api_key="wrong-key",
                 base_url="http://gw.test",
                 transport=s._gw._http._transport,
-            ).get_server_capabilities(),
+            ).create_lora_training_client(base_model=MODEL),
             post_training.AuthenticationError,
         ),
     ],

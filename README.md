@@ -136,7 +136,7 @@ print(response)
 
 ## Post-training (preview)
 
-Fine-tune LoRA adapters with reinforcement learning on Macrocosmos GPUs. The API is [Tinker's](https://tinker-docs.thinkingmachines.ai/), so code written for Tinker ports with two changes.
+Fine-tune LoRA adapters with supervised learning or reinforcement learning on Macrocosmos GPUs. The API is [Tinker's](https://tinker-docs.thinkingmachines.ai/) (checked against Tinker 0.41), so code written for Tinker ports with two changes.
 
 ```bash
 pip install "macrocosmos[post-training]"         # Python 3.9+
@@ -170,6 +170,8 @@ A complete loop is in [`examples/post_training_loop.py`](examples/post_training_
 
 A session takes three settings from you: the base model, the LoRA rank (`rank=`) and the longest completion you'll sample (`max_output_tokens=`). How many GPUs serve it is up to the platform.
 
+Every call returns a future, as on Tinker: `.result()` waits for it, `await` and `.coroutine()` do the same from async code. A request the gateway turns away (429, 503) is sent again, and a sample that fails on the platform's side (a sampler restarting) is sampled again, up to 3 times; `RequestFailedError.retryable` tells you which kind a failure was.
+
 As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches are split for you), with up to 50 MiB of a session's data queued at once; past that, `forward_backward` waits for earlier requests to finish. The gateway sets both limits, and the client reads them on first use. Override them with `mc.PostTrainingClient(max_request_bytes=..., max_inflight_bytes=...)` or `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` / `MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES` (`0` turns off the in-flight limit).
 
 ### Migrating from Tinker
@@ -188,12 +190,14 @@ Differences from Tinker:
 | Sessions | Created and released for you | Opened by `create_lora_training_client`, closed when the `with` block ends |
 | GPUs | Managed for you | Managed for you |
 | Saved weights | `tinker://` paths | `mc://` paths |
-| Sampling after a save | Samples the adapter just saved | The same: the sampler asks for that adapter version; `SampleResponse.policy_version` says which one answered |
+| Sampling after a save | Samples the adapter just saved | The same; `SampleResponse.policy_version` says which save answered |
+| Sampling a saved path | Any saved sampler path | Unnamed saves (`mc://…/adapters/rollout-N`) from this client's open training sessions; `save_weights_and_get_sampling_client` always saves unnamed |
 | Models per session | Many | One; each training client opens its own session |
-| Loss functions | Built in and custom | Built in (`importance_sampling`, `ppo`, `cispo`, `cross_entropy`, …) |
-| Checkpoints | `save_state` / `load_state` | `save_state` saves the adapter only; resuming is not supported yet |
+| Loss functions | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`, `stable_reinforce`, custom | `cross_entropy`, `importance_sampling`, `ppo`, `cispo` (and `grpo`); not yet `dro`, `gspo`, `stable_reinforce` or custom |
+| Optimizer | Adam, Dimuon | Adam; another raises `NotSupportedError` |
+| Checkpoints | `save_state`, `create_training_client_from_state` | `save_state` saves the adapter only; resuming is not supported yet |
 | Inputs | Text, images | Text |
 | Downloading weights | `save_weights_external`, then `RestClient.get_external_weights_urls` (sampler weights can't be downloaded) | The same calls, for any saved adapter, plus `RestClient.list_checkpoints(model_id)` and `post_training.download(path, output_dir)`, which checks each file's sha256. Adapters are kept for 7 days |
-| `forward`, `compute_logprobs`, the rest of the REST client | Supported | Not supported yet (`NotSupportedError`) |
+| `forward`, `forward_backward_custom`, `compute_logprobs`, prompt logprobs, `get_server_capabilities`, the rest of the REST client | Supported | Not supported yet (`NotSupportedError`) |
 
 Tinker's types (`Datum`, `ModelInput`, `TensorData`, `AdamParams`, `SamplingParams`) and its error names are available under the same names, and the clients also accept Tinker's own objects, numpy arrays and torch tensors.
