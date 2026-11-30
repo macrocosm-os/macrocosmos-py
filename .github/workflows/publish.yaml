@@ -1,4 +1,4 @@
-name: Release
+name: Publish to PyPI
 
 # Publishing a GitHub release vX.Y.Z builds the package and uploads it to PyPI.
 # Release routine: bump `version` in pyproject.toml in a PR, merge it, then

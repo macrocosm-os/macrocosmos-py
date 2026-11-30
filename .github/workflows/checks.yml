@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-  # release.yml runs these same checks on the tagged commit before publishing.
+  # publish.yaml runs these same checks on the tagged commit before publishing.
   workflow_call:
 
 # A newer push to the same branch or PR cancels the older run.
