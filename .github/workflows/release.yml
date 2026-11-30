@@ -14,7 +14,13 @@ env:
   UV_VERSION: "0.11.18"
 
 jobs:
+  # Lint, tests on 3.9 and 3.12, and the build check, on the tagged commit itself:
+  # the same checks as a PR. If any fail, nothing is published.
+  checks:
+    uses: ./.github/workflows/checks.yml
+
   publish:
+    needs: checks
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -37,6 +43,11 @@ jobs:
           tag="${{ github.event.release.tag_name }}"
           echo "pyproject: v$version  release tag: $tag"
           test "v$version" = "$tag"
+
+      - name: The version is new on PyPI and higher than the latest
+        run: |
+          version="$(grep '^version' pyproject.toml | cut -d'"' -f2)"
+          uv run --no-project --with packaging python .github/scripts/check_pypi_version.py "$version"
 
       - name: Build sdist and wheel
         run: uv build
