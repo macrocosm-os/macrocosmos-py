@@ -1,5 +1,6 @@
 """What the Tinker cookbook reads from responses and types, on our client."""
 
+import json
 import time
 
 import pytest
@@ -86,3 +87,27 @@ def test_optim_step_reports_the_grad_norm_under_tinkers_name_too(trainer):
     trainer.forward_backward([sft_datum(5)], "cross_entropy")
     metrics = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().metrics
     assert metrics["unclipped_grad_l2:mean"] == metrics["grad_norm:mean"] == 0.42
+
+
+def test_a_step_still_applies_after_the_trainer_turns_a_call_down(gw, trainer):
+    trainer.forward_backward([sft_datum(5)], "cross_entropy").result()
+    with pytest.raises(tinker.RequestFailedError, match="unknown loss"):
+        trainer.forward_backward([datum(5)], "dro").result()
+    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+    sent = json.loads(gw.calls("POST", r".*/optim_step")[-1].content)
+    assert sent["pending"] == 1  # the turned-down call isn't counted
+
+
+def test_a_turned_down_call_nobody_waited_for_is_left_out_of_a_replay(gw, trainer):
+    trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    trainer.forward_backward([datum(5)], "gspo")  # fails; its future is never read
+    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+    losses = [
+        json.loads(r.content)["loss_fn"]
+        for r in gw.calls("POST", r".*/forward_backward")
+    ]
+    assert losses == [
+        "cross_entropy",
+        "gspo",
+        "cross_entropy",
+    ]  # only the good one resent

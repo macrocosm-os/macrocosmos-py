@@ -37,9 +37,9 @@ class FakeGateway:
         self.inline_logprobs_bytes = inline_logprobs_bytes
         self.task_data: Dict[str, bytes] = {}
         self.max_body = max_body  # bigger requests get the ingress's HTML 413
-        self.cached_tokens = (
-            0  # prompt tokens each sample reports from the prefix cache
-        )
+        # Prompt tokens each sample reports from the prefix cache.
+        self.cached_tokens = 0
+        self.unknown_losses = {"dro", "gspo"}  # losses the trainer doesn't have
         self.models = list(models)
         self.polls_until_done = polls_until_done
         self.api_key = api_key
@@ -215,6 +215,13 @@ class FakeGateway:
         if handle in self.jobs:  # a reused seq_id returns the old job
             return _ok({"handle": handle}, 202)
         t = self.trainer[model_id]
+        if op == "forward_backward" and body["loss_fn"] in self.unknown_losses:
+            # The trainer turns it down: the job fails and adds no gradients.
+            self._queue(handle, None)
+            self.jobs[handle].update(
+                state="failed", error=f"ValueError: unknown loss {body['loss_fn']!r}"
+            )
+            return _ok({"handle": handle}, 202)
         if op == "forward_backward":
             for d in body["data"]:
                 assert all(len(v) == len(d["tokens"]) for v in d["inputs"].values()), (
