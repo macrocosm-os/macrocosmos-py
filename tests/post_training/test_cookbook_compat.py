@@ -1,0 +1,88 @@
+"""What the Tinker cookbook reads from responses and types, on our client."""
+
+import time
+
+import pytest
+
+from macrocosmos import post_training as tinker
+from macrocosmos.post_training import types
+
+from .fake_gateway import FakeGateway
+from .test_post_training_client import datum
+
+MODEL = "Qwen/Qwen3-4B"
+
+
+@pytest.fixture(autouse=True)
+def no_backoff(monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+
+@pytest.fixture
+def gw():
+    return FakeGateway()
+
+
+@pytest.fixture
+def trainer(gw):
+    with tinker.ServiceClient(
+        api_key="test-key", base_url="http://gw.test", transport=gw.transport
+    ) as service:
+        yield service.create_lora_training_client(base_model=MODEL).result()
+
+
+def test_a_text_chunk_keeps_its_tokens_when_the_caller_reuses_the_list():
+    # The cookbook's rl/data_processing builds a chunk, then clears its buffer.
+    buffer = [1, 2, 3]
+    chunk = types.EncodedTextChunk(tokens=buffer)
+    buffer.clear()
+    assert chunk.tokens == [1, 2, 3]
+    assert types.ModelInput(chunks=[chunk]).length == 3
+
+
+def test_image_chunks_exist_by_name_and_say_they_are_not_supported():
+    assert tinker.types.ImageChunk is tinker.ImageChunk
+    for cls in (types.ImageChunk, types.ImageAssetPointerChunk):
+        with pytest.raises(tinker.NotSupportedError, match="text inputs only"):
+            cls(data=b"", format="png")
+
+
+def test_a_sample_reports_its_prompt_cache_hits(gw, trainer):
+    gw.cached_tokens = 2
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    response = sampler.sample([1, 2, 3], num_samples=2).result()
+    assert response.prompt_cache_hit_tokens == 2
+    assert response.prompt_logprobs is None
+
+
+def sft_datum(n_tokens: int) -> types.Datum:
+    tokens = list(range(1, n_tokens + 1))
+    return types.Datum(
+        model_input=types.ModelInput.from_ints(tokens),
+        loss_fn_inputs={
+            "target_tokens": types.TensorData(tokens, "int64"),
+            "weights": types.TensorData([0.0] + [1.0] * (n_tokens - 2) + [0.5]),
+        },
+    )
+
+
+def test_cross_entropy_outputs_as_on_tinker(trainer):
+    data = [sft_datum(6), sft_datum(4)]
+    out = trainer.forward_backward(data, "cross_entropy").result()
+    assert out.loss_fn_output_type == "CrossEntropyLossReturn"
+    for d, o in zip(data, out.loss_fn_outputs):
+        weights = d.loss_fn_inputs["weights"].tolist()
+        expected = [-lp * w for lp, w in zip(o["logprobs"].tolist(), weights)]
+        assert o["elementwise_loss"].tolist() == pytest.approx(expected)
+
+
+def test_rl_losses_have_tinkers_output_type_and_no_elementwise_loss(trainer):
+    out = trainer.forward_backward([datum(5)], "importance_sampling").result()
+    assert out.loss_fn_output_type == "TorchLossReturn"
+    assert "elementwise_loss" not in out.loss_fn_outputs[0]
+
+
+def test_optim_step_reports_the_grad_norm_under_tinkers_name_too(trainer):
+    trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    metrics = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().metrics
+    assert metrics["unclipped_grad_l2:mean"] == metrics["grad_norm:mean"] == 0.42

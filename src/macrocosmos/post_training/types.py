@@ -33,9 +33,34 @@ class EncodedTextChunk:
     tokens: List[int]
     type: Literal["encoded_text"] = "encoded_text"
 
+    def __post_init__(self) -> None:
+        # A copy, as Tinker's pydantic model makes: callers reuse and clear the
+        # list they passed (the cookbook's `_flat_ob_to_model_input` does).
+        object.__setattr__(self, "tokens", list(self.tokens))
+
     @property
     def length(self) -> int:
         return len(self.tokens)
+
+
+class _ImageNotSupported:
+    """Tinker's image chunks, by name only: the cookbook refers to them, and
+    making one says images aren't supported."""
+
+    def __init__(self, *_: Any, **__: Any) -> None:
+        from .errors import NotSupportedError
+
+        raise NotSupportedError(
+            f"{type(self).__name__}: macrocosmos.post_training supports text inputs only"
+        )
+
+
+class ImageChunk(_ImageNotSupported):
+    pass
+
+
+class ImageAssetPointerChunk(_ImageNotSupported):
+    pass
 
 
 ModelInputChunk = EncodedTextChunk  # text only for now
@@ -190,6 +215,11 @@ class SampleResponse:
     sequences: List[SampledSequence]
     policy_version: Optional[int] = None
     """The adapter version that produced the samples; -1 is the base model."""
+    prompt_cache_hit_tokens: int = 0
+    """Prompt tokens the sampler served from its prefix cache."""
+    prompt_logprobs: Optional[List[Optional[float]]] = None
+    """Always None: `include_prompt_logprobs` isn't supported yet."""
+    topk_prompt_logprobs: Optional[List[Any]] = None
 
 
 @dataclass(frozen=True)

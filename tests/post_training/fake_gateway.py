@@ -37,6 +37,9 @@ class FakeGateway:
         self.inline_logprobs_bytes = inline_logprobs_bytes
         self.task_data: Dict[str, bytes] = {}
         self.max_body = max_body  # bigger requests get the ingress's HTML 413
+        self.cached_tokens = (
+            0  # prompt tokens each sample reports from the prefix cache
+        )
         self.models = list(models)
         self.polls_until_done = polls_until_done
         self.api_key = api_key
@@ -247,7 +250,10 @@ class FakeGateway:
             else:
                 t["step"] += 1
                 t["pending"] = 0
-                result = {"step": t["step"], "metrics": {"grad_norm": 0.42}}
+                result = {
+                    "step": t["step"],
+                    "metrics": {"grad_norm:mean": 0.42, "learning_rate:mean": 1e-4},
+                }
         else:
             suffix = (
                 f"named/{body['name']}"
@@ -346,7 +352,9 @@ class FakeGateway:
                     "policy_version": version,
                     "usage": {
                         "prompt_tokens": len(p["prompt_tokens"]),
-                        "cached_tokens": 0,
+                        "cached_tokens": min(
+                            self.cached_tokens, len(p["prompt_tokens"])
+                        ),
                         "completion_tokens": sum(len(x["tokens"]) for x in seqs),
                     },
                 }

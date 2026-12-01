@@ -109,7 +109,7 @@ class TrainingClient:
                 self._with_logprobs(self._wait(h, _remaining(deadline)))
                 for h in handles
             ]
-            return _merge(results, sizes=[len(b) for b, _ in batches], loss_fn=loss_fn)
+            return _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
 
         return APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
 
@@ -161,7 +161,8 @@ class TrainingClient:
                 result = self._wait(handle, _remaining(deadline))
                 if not result.get("replay"):
                     return OptimStepResponse(
-                        metrics=result.get("metrics") or {}, step=result.get("step")
+                        metrics=_optim_metrics(result.get("metrics")),
+                        step=result.get("step"),
                     )
                 # The trainer restarted and lost this step's gradients: send them again.
                 replays += 1
@@ -468,10 +469,23 @@ def _split(
     return batches
 
 
+def _optim_metrics(raw: Optional[Dict[str, float]]) -> Dict[str, float]:
+    """The trainer's optim_step metrics, with the gradient norm also under
+    Tinker's name for it."""
+    metrics = dict(raw or {})
+    if "grad_norm:mean" in metrics:
+        metrics.setdefault("unclipped_grad_l2:mean", metrics["grad_norm:mean"])
+    return metrics
+
+
+_OUTPUT_TYPE = {"cross_entropy": "CrossEntropyLossReturn"}  # Tinker's names
+
+
 def _merge(
-    results: List[Dict[str, Any]], *, sizes: List[int], loss_fn: str
+    results: List[Dict[str, Any]], *, batches: List[List[Dict[str, Any]]], loss_fn: str
 ) -> ForwardBackwardOutput:
     """One `ForwardBackwardOutput` from the results of a split batch."""
+    sizes = [len(b) for b in batches]
     metrics: Dict[str, float] = {}
     total = sum(sizes)
     for result, n in zip(results, sizes):
@@ -485,12 +499,21 @@ def _merge(
             else:  # ":sum" and counts add up
                 metrics[key] = metrics.get(key, 0.0) + value
     outputs: List[Dict[str, TensorData]] = []
-    for result, n in zip(results, sizes):
-        rows = result.get("logprobs") or [None] * n
-        outputs += [
-            {"logprobs": TensorData(row, "float32")} if row is not None else {}
-            for row in rows
-        ]
+    for result, batch in zip(results, batches):
+        rows = result.get("logprobs") or [None] * len(batch)
+        for row, datum in zip(rows, batch):
+            out: Dict[str, TensorData] = {}
+            if row is not None:
+                out["logprobs"] = TensorData(row, "float32")
+                weights = datum["inputs"].get("weights")
+                if loss_fn == "cross_entropy" and weights and len(weights) == len(row):
+                    # Tinker's per-token cross-entropy loss: -logprob * weight
+                    out["elementwise_loss"] = TensorData(
+                        [-lp * w for lp, w in zip(row, weights)], "float32"
+                    )
+            outputs.append(out)
     return ForwardBackwardOutput(
-        loss_fn_output_type=loss_fn, loss_fn_outputs=outputs, metrics=metrics
+        loss_fn_output_type=_OUTPUT_TYPE.get(loss_fn, "TorchLossReturn"),
+        loss_fn_outputs=outputs,
+        metrics=metrics,
     )

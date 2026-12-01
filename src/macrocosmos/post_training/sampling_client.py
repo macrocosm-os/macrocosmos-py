@@ -233,6 +233,8 @@ class SamplingClient:
                 for seq in result["sequences"]
             ],
             policy_version=policy_version,
+            prompt_cache_hit_tokens=(result.get("usage") or {}).get("cached_tokens")
+            or 0,
         )
 
 
