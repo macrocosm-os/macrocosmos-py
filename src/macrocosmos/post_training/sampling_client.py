@@ -220,6 +220,31 @@ class SamplingClient:
                 waited,
             )
 
+    def _resend(self, body: Dict[str, Any], attempt: Dict[str, Any]) -> None:
+        """Send a failed sample again. If that fails, the sample ends here: the
+        gateway may have taken it anyway, and sending it again could pay twice."""
+        handle = attempt["handle"]
+        try:
+            attempt["handle"] = self._submit(body)
+        except Exception as e:
+            # A typed refusal (402, 422...) is kept as is; anything that would
+            # otherwise be retried (5xx, 429 after its retries) ends as a
+            # RequestFailedError, so nothing asks again.
+            definite = isinstance(e, APIStatusError) and not isinstance(
+                e, (InternalServerError, RateLimitError)
+            )
+            failed = (
+                e
+                if definite
+                else RequestFailedError(
+                    f"sampling failed, and sending it again failed too: {e}",
+                    handle=handle,
+                )
+            )
+            attempt["handle"] = None
+            attempt["error"] = failed
+            raise failed from (None if definite else e)
+
     def _submit(self, body: Dict[str, Any]) -> str:
         # Not retried blindly: each submission is a paid sampling call. A failed
         # one is sent again only by `_collect`, once its result says it failed.
@@ -239,6 +264,20 @@ class SamplingClient:
         while True:
             if attempt.get("error") is not None:
                 raise attempt["error"]
+            retry_at = attempt.get("retry_at")
+            if retry_at is not None:
+                # A retry is due at retry_at; wait for it if this wait allows.
+                if retry_at > deadline:
+                    raise APITimeoutError(
+                        f"sampling {attempt['handle']} failed and is due to be "
+                        f"retried in {retry_at - time.monotonic():.1g}s, after this "
+                        "wait's timeout; wait again to retry it"
+                    )
+                time.sleep(max(retry_at - time.monotonic(), 0.0))
+                attempt["retry_at"] = None
+                attempt["retries"] += 1
+                self._resend(body, attempt)
+                continue
             handle = attempt["handle"]
             result = self._poll(handle, max(deadline - time.monotonic(), 0.0))
             policy_version = result.get("policy_version")
@@ -269,37 +308,9 @@ class SamplingClient:
                     handle=handle,
                     retryable=retryable,
                 )
+            # Kept on the attempt, so a later wait sends it once it's due.
             pause = _RETRY_BACKOFF_S * 2 ** attempt["retries"]
-            if time.monotonic() + pause > deadline:
-                raise APITimeoutError(
-                    f"sampling {handle} failed ({error}) and is due to be retried in "
-                    f"{pause:g}s, after this wait's timeout; wait again to retry it"
-                )
-            time.sleep(pause)
-            attempt["retries"] += 1
-            try:
-                attempt["handle"] = self._submit(body)
-            except Exception as e:
-                # Either the gateway turned it down (a typed error, kept as is) or
-                # it may have taken it anyway: sending it again could pay for it
-                # twice. Either way this sample ends here.
-                # A typed refusal (402, 422...) is kept as is; anything that would
-                # otherwise be retried (5xx, 429 after its retries) ends as a
-                # RequestFailedError, so nothing asks again.
-                definite = isinstance(e, APIStatusError) and not isinstance(
-                    e, (InternalServerError, RateLimitError)
-                )
-                failed = (
-                    e
-                    if definite
-                    else RequestFailedError(
-                        f"sampling failed, and sending it again failed too: {e}",
-                        handle=handle,
-                    )
-                )
-                attempt["handle"] = None
-                attempt["error"] = failed
-                raise failed from (None if definite else e)
+            attempt["retry_at"] = time.monotonic() + pause
         return SampleResponse(
             sequences=[
                 SampledSequence(

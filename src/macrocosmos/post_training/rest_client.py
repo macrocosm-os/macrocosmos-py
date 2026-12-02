@@ -251,4 +251,6 @@ def _when(value: Any) -> Optional[datetime]:
     text = str(value).replace("Z", "+00:00")
     # Python before 3.11 parses only 3 or 6 fractional digits: make it 6.
     text = _FRACTION.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)
-    return datetime.fromisoformat(text)
+    when = datetime.fromisoformat(text)
+    # One kind of datetime, so any two compare: a time without a zone is UTC.
+    return when if when.tzinfo else when.replace(tzinfo=timezone.utc)

@@ -34,13 +34,18 @@ def score(
     n_prompt = len(prompt_tokens) - 1  # targets are next tokens, so one position fewer
     data = []
     for seq, r in zip(result.sequences, rewards):
+        if seq.logprobs is None or len(seq.logprobs) != len(seq.tokens):
+            raise ValueError(
+                "score() needs each sequence's logprobs, one per token; "
+                "this sample came back without them"
+            )
         tokens = prompt_tokens + seq.tokens
         data.append(
             Datum(
                 model_input=ModelInput.from_ints(tokens[:-1]),
                 loss_fn_inputs={
                     "target_tokens": TensorData(tokens[1:], "int64"),
-                    "logprobs": TensorData([0.0] * n_prompt + list(seq.logprobs or [])),
+                    "logprobs": TensorData([0.0] * n_prompt + list(seq.logprobs)),
                     "advantages": TensorData(
                         [0.0] * n_prompt + [r - mean] * len(seq.tokens)
                     ),

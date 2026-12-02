@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -286,6 +287,8 @@ def _retry_after(resp: httpx.Response) -> Optional[float]:
         seconds = float(resp.headers.get("retry-after", ""))
     except ValueError:
         return None
+    if not math.isfinite(seconds):  # "nan", "inf"
+        return None
     return min(max(seconds, 0.0), _MAX_RETRY_AFTER_S)
 
 
@@ -296,7 +299,15 @@ def _check_request_limit(value: Optional[int]) -> None:
 
 def _decode(resp: httpx.Response) -> Any:
     if resp.is_success:
-        return resp.json() if resp.content else None
+        if not resp.content:
+            return None
+        try:
+            return resp.json()
+        except ValueError:  # e.g. a proxy's HTML page with a 200
+            raise PostTrainingError(
+                f"{resp.request.method} {resp.request.url.path}: the reply "
+                f"({resp.status_code}) isn't JSON"
+            ) from None
     try:
         body = resp.json()
         detail = body.get("detail", body) if isinstance(body, dict) else body

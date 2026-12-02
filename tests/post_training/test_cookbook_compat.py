@@ -515,3 +515,69 @@ def test_signed_urls_are_kept_out_of_httpcore_debug_logs_and_reprs():
     )
     response = tinker.types.ExternalWeightsUrlsResponse(urls={"a.bin": signed})
     assert "secret" not in repr(response) and response.urls["a.bin"] == signed
+
+
+def test_after_a_replay_a_calls_future_waits_on_the_resent_jobs(gw, trainer):
+    trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    call = trainer._unstepped[-1]
+    lost = list(call.handles)
+    gw.restart_trainer()
+    trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+    assert call.handles and call.handles != lost  # the resent jobs, not the lost ones
+
+
+def test_optim_step_takes_adam_as_a_dict_or_tinkers_config(trainer):
+    for params in (
+        {"learning_rate": 1e-4, "type": "adam"},
+        tinker.AdamOptimizerConfig(learning_rate=1e-4),
+    ):
+        trainer.forward_backward([sft_datum(5)], "cross_entropy")
+        trainer.optim_step(params).result()
+
+
+def test_short_waits_still_get_a_sample_retried(gw, trainer):
+    import threading
+
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    future = sampler.sample([1, 2, 3], num_samples=1)
+    for _ in range(60):
+        try:
+            assert len(future.result(timeout=0.2).sequences) == 1
+            break
+        except tinker.APITimeoutError:
+            threading.Event().wait(0.05)  # real time: the fixture stubs time.sleep
+    else:
+        pytest.fail("the retry never went out")
+    assert len(gw.calls("POST", r".*/sampling")) == 2
+
+
+def test_odd_replies_are_handled():
+    import httpx
+
+    import sys
+
+    from macrocosmos.post_training import _http, rest_client, utils
+
+    download = sys.modules["macrocosmos.post_training.download"]  # the module
+
+    request = httpx.Request("GET", "http://gw.test/v1/x")
+    assert (
+        _http._retry_after(
+            httpx.Response(429, headers={"retry-after": "nan"}, request=request)
+        )
+        is None
+    )
+    with pytest.raises(tinker.PostTrainingError, match="isn't JSON"):
+        _http._decode(httpx.Response(200, text="<html>hi</html>", request=request))
+    naive, aware = (
+        rest_client._when("2026-12-02T10:00:00"),
+        rest_client._when("2026-12-02T11:00:00Z"),
+    )
+    assert max(naive, aware) == aware  # comparable
+    assert download._SAFE_NAME.fullmatch("adapter.bin\n") is None
+    no_logprobs = tinker.SampleResponse(
+        sequences=[tinker.SampledSequence(stop_reason="stop", tokens=[5])]
+    )
+    with pytest.raises(ValueError, match="logprobs"):
+        utils.score(tinker.ModelInput.from_ints([1, 2]), no_logprobs, lambda _seq: 1.0)

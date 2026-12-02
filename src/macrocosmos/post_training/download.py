@@ -30,7 +30,7 @@ def download(path: str, output_dir: str, *, client: Optional[Any] = None) -> str
         response = client.create_rest_client().get_external_weights_urls(path).result()
         files: Dict[str, bytes] = {}
         for name, url in response.urls.items():
-            if not _SAFE_NAME.match(name) or name in (".", ".."):
+            if not _SAFE_NAME.fullmatch(name) or name in (".", ".."):
                 raise PostTrainingError(f"refusing to write a file named {name!r}")
             files[name] = client._gw.fetch(url)
     finally:

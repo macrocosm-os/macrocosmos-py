@@ -13,7 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from ._http import _ENVELOPE_BYTES, Gateway, encode
-from .errors import NotSupportedError, PayloadTooLargeError, RequestFailedError
+from .errors import (
+    APITimeoutError,
+    NotSupportedError,
+    PayloadTooLargeError,
+    RequestFailedError,
+)
 from .futures import APIFuture, ClientFuture, fetch_job, run_in, wait_for_job
 from .sampling_client import SamplingClient
 from .tokenizer import Tokenizer, load_tokenizer
@@ -186,12 +191,10 @@ class TrainingClient:
         if optim_params is None and adam_params is None:
             raise TypeError("optim_step needs optim_params or adam_params")
         params = _asdict(adam_params or optim_params)
-        with self._lock:
-            at_step, step_data = self._step, list(self._unstepped)
-            handle = self._submit_step(params, at_step, step_data)
-            # Only now has the trainer got the step, so only now move on.
-            self._step, self._unstepped = at_step + 1, []
-            previous = self._last_step
+        at_step: int = 0
+        step_data: List[_Call] = []
+        handle = ""
+        previous: Optional[APIFuture[OptimStepResponse]] = None
 
         # Kept across calls, so waiting again after a timeout picks up where it stopped.
         replays = 0
@@ -220,6 +223,16 @@ class TrainingClient:
                             # part it kept.
                             with self._inflight_lock:
                                 call.fail(partial=len(call.bodies) > 1, error=e)
+                                told = call.reported
+                            if told:  # too late for its future to raise
+                                warnings.warn(
+                                    "a forward_backward whose result was already "
+                                    "returned was turned down when a trainer restart "
+                                    f"replayed step {at_step}; its gradients aren't in "
+                                    f"this step: {e}",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
                     with self._lock:
                         handle = self._submit_step(params, at_step, step_data)
                     resent = None
@@ -250,14 +263,26 @@ class TrainingClient:
                     for call in step_data:
                         if not call.failed:
                             call.on_trainer = True
-                            for body in call.bodies:
-                                h = self._submit_data(body, len(encode(body)))
-                                resent.append((h, call))
+                            # Its future waits on these now: the old jobs went with
+                            # the trainer and may never finish.
+                            call.handles = [
+                                self._submit_data(body, len(encode(body)))
+                                for body in call.bodies
+                            ]
+                            resent += [(h, call) for h in call.handles]
 
-        future: APIFuture[OptimStepResponse] = APIFuture(
-            resolve, label=f"optim_step(step {at_step})"
-        )
-        self._last_step = future
+        with self._lock:
+            at_step, step_data = self._step, list(self._unstepped)
+            handle = self._submit_step(params, at_step, step_data)
+            # Only now has the trainer got the step, so only now move on.
+            self._step, self._unstepped = at_step + 1, []
+            # Read and replaced under one hold: a step made on another thread
+            # meanwhile chains behind this one.
+            previous = self._last_step
+            future: APIFuture[OptimStepResponse] = APIFuture(
+                resolve, label=f"optim_step(step {at_step})"
+            )
+            self._last_step = future
         self._settler.submit(_settle, future)
         return future
 
@@ -499,6 +524,8 @@ class TrainingClient:
                 result = wait_for_job(self._gw, oldest, DEFAULT_TRAIN_TIMEOUT_S)
             except RequestFailedError:  # finished all the same; its future reports it
                 result = None
+            except APITimeoutError:  # lost (a trainer restart): stop counting it
+                result = None
             with self._inflight_lock:
                 self._inflight.pop(oldest, None)
                 slot = self._slots.get(oldest)
@@ -574,7 +601,10 @@ def _asdict(params: Any) -> Dict[str, float]:
     check_adam(params, "optim_step")
     if dataclasses.is_dataclass(params):
         return dataclasses.asdict(params)
-    return params.model_dump(exclude_none=True)  # Tinker's pydantic AdamParams
+    if hasattr(params, "model_dump"):  # Tinker's pydantic AdamParams
+        return params.model_dump(exclude_none=True)
+    fields = params if isinstance(params, Mapping) else vars(params)
+    return {k: v for k, v in fields.items() if k != "type" and not k.startswith("_")}
 
 
 def check_adam(params: Any, where: str) -> None:
