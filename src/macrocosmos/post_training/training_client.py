@@ -51,9 +51,8 @@ class TrainingClient:
         self._lock = threading.Lock()
         self._seq = 0  # 0 was the create job; ops count from 1 and never reuse a number
         self._step = step  # the optimizer step the next optim_step applies at
-        self._unstepped: List[
-            _Call
-        ] = []  # forward_backward requests since the last step
+        # The forward_backward calls since the last step.
+        self._unstepped: List[_Call] = []
         self._last_step: Optional[APIFuture[OptimStepResponse]] = None
         # forward_backward requests on the gateway, oldest first: handle -> bytes.
         self._inflight: "OrderedDict[str, int]" = OrderedDict()
@@ -93,28 +92,26 @@ class TrainingClient:
             raise ValueError("forward_backward needs at least one Datum")
         batches = _split([datum_to_wire(d) for d in data], self._gw.max_request_bytes)
         config = dict(loss_fn_config) if loss_fn_config else None
+        call = _Call()
         with self._lock:
-            calls = []
+            self._unstepped.append(call)
             for batch, size in batches:
+                body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
                 # Recorded before sending: if the send fails after reaching the
                 # trainer, the step's count still matches; if it never reached it,
                 # optim_step's replay sends it.
-                request = _Call(
-                    {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}, calls
-                )
-                calls.append(request)
-                self._unstepped.append(request)
-                request.handle = self._submit_data(request.body, size)
+                call.bodies.append(body)
+                call.handles.append(self._submit_data(body, size))
 
         def resolve(timeout: Optional[float]) -> ForwardBackwardOutput:
             deadline = _deadline(timeout)
             try:
-                results = [self._wait(c.handle, _remaining(deadline)) for c in calls]
+                results = [self._wait(h, _remaining(deadline)) for h in call.handles]
             except RequestFailedError:
                 # The trainer turned (part of) it down: the call fails as a whole, as
                 # on Tinker, so no part of it belongs to the step. Parts it accepted
                 # make the trainer's count differ; the step's replay drops them.
-                calls[0].fail()
+                call.failed = True
                 raise
             results = [self._with_logprobs(r) for r in results]
             return _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
@@ -179,9 +176,9 @@ class TrainingClient:
                         f"optim_step at step {at_step}: the trainer asked for the step's data {replays} times",
                         handle=handle,
                     )
-                for request in step_data:  # turned down, even if nobody read the error
-                    if not request.failed and self._job_failed(request.handle):
-                        request.fail()
+                for call in step_data:  # turned down, even if nobody read the error
+                    if not call.failed and any(map(self._job_failed, call.handles)):
+                        call.failed = True
                 with self._lock:
                     resent = [
                         self._submit_data(body, len(encode(body)))
@@ -416,12 +413,10 @@ class TrainingClient:
         self._done(handle)
         return result
 
-    def _job_failed(self, handle: Optional[str]) -> bool:
+    def _job_failed(self, handle: str) -> bool:
         """Whether a training job has finished as failed, from one look (no waiting:
         a call lost with a trainer may never finish). Best effort: a job not yet
         final, or a failed look, counts as not failed, and is resent."""
-        if handle is None:
-            return False
         try:
             return fetch_job(self._gw, handle).get("state") == "failed"
         except Exception:  # noqa: BLE001
@@ -494,23 +489,18 @@ def _split(
 
 @dataclasses.dataclass
 class _Call:
-    """One request of a forward_backward call. `failed`: the trainer turned it, or
-    another request of the same call, down, so it isn't part of the step."""
+    """One forward_backward call: its requests (a big batch is split into several)
+    and their jobs. `failed`: the trainer turned one of them down, so none of the
+    call is part of the step."""
 
-    body: Dict[str, Any]
-    call: List["_Call"] = dataclasses.field(repr=False, compare=False)
-    """Every request of the same forward_backward call, this one included."""
-    handle: Optional[str] = None
+    bodies: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
+    handles: List[str] = dataclasses.field(default_factory=list)
     failed: bool = False
-
-    def fail(self) -> None:
-        for request in self.call:
-            request.failed = True
 
 
 def _live(step_data: List[_Call]) -> List[Dict[str, Any]]:
-    """The bodies of a step's forward_backward requests, less those turned down."""
-    return [request.body for request in step_data if not request.failed]
+    """The bodies of a step's forward_backward requests, less the failed calls'."""
+    return [body for call in step_data if not call.failed for body in call.bodies]
 
 
 def _optim_metrics(raw: Optional[Dict[str, float]]) -> Dict[str, float]:

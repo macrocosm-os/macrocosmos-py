@@ -39,10 +39,10 @@ class FakeGateway:
         self.max_body = max_body  # bigger requests get the ingress's HTML 413
         # Prompt tokens each sample reports from the prefix cache.
         self.cached_tokens = 0
-        self.unknown_losses = {"dro", "gspo"}  # losses the trainer doesn't have
-        self.reject = (
-            lambda body: False
-        )  # forward_backward bodies the trainer turns down
+        # Losses the trainer doesn't have, and the forward_backward bodies it turns
+        # down (by default, those asking for one of those losses).
+        self.unknown_losses = {"dro", "gspo"}
+        self.reject = lambda body: body["loss_fn"] in self.unknown_losses
         self.models = list(models)
         self.polls_until_done = polls_until_done
         self.api_key = api_key
@@ -234,9 +234,7 @@ class FakeGateway:
         if handle in self.jobs:  # a reused seq_id returns the old job
             return _ok({"handle": handle}, 202)
         t = self.trainer[model_id]
-        if op == "forward_backward" and (
-            body["loss_fn"] in self.unknown_losses or self.reject(body)
-        ):
+        if op == "forward_backward" and self.reject(body):
             # The trainer turns it down: the job fails and adds no gradients.
             self._queue(handle, None)
             self.jobs[handle].update(

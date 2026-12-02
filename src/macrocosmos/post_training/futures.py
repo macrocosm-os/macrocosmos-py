@@ -168,22 +168,14 @@ def poll(
     *,
     timeout: Optional[float],
     what: str,
-    slow_after: Optional[float] = None,
-    on_slow: Optional[Callable[[float], None]] = None,
 ) -> Any:
-    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`.
-    `on_slow(waited)` is called once, when the wait passes `slow_after` seconds."""
-    started = time.monotonic()
-    deadline = None if timeout is None else started + timeout
+    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     delay = 0.2
     while True:
         reply = fetch()
         if ready(reply):
             return reply
-        waited = time.monotonic() - started
-        if on_slow is not None and slow_after is not None and waited >= slow_after:
-            on_slow(waited)
-            on_slow = None
         if deadline is not None and time.monotonic() + delay > deadline:
             raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
         time.sleep(delay)

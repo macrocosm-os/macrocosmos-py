@@ -10,6 +10,7 @@ from macrocosmos.post_training import types
 
 from .fake_gateway import FakeGateway
 from .test_post_training_client import datum
+from .test_request_limits import client
 
 MODEL = "Qwen/Qwen3-4B"
 
@@ -134,18 +135,13 @@ def test_a_quick_sample_says_nothing(gw, trainer, caplog):
 
 
 def test_a_split_call_with_a_rejected_part_leaves_none_of_it_in_the_step(gw):
-    with tinker.ServiceClient(
-        api_key="test-key",
-        base_url="http://gw.test",
-        transport=gw.transport,
-        max_request_bytes=850,  # room for one of the two datums per request
-    ) as service:
+    # Room for one of the two datums per request.
+    with client(gw, max_request_bytes=850) as service:
         trainer = service.create_lora_training_client(base_model=MODEL).result()
         gw.reject = lambda body: any(999 in d["tokens"] for d in body["data"])
-        bad = sft_datum(20)
         bad = types.Datum(
             model_input=types.ModelInput.from_ints([999] * 20),
-            loss_fn_inputs=bad.loss_fn_inputs,
+            loss_fn_inputs=sft_datum(20).loss_fn_inputs,
         )
         with pytest.raises(tinker.RequestFailedError):
             trainer.forward_backward([sft_datum(20), bad], "cross_entropy").result()

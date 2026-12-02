@@ -36,11 +36,7 @@ class RestClient:
     ) -> APIFuture[CheckpointsListResponse]:
         """A model's saved adapters, oldest first. `training_run_id` is the model id
         (`TrainingClient.model_id`); still readable after the session closes."""
-        reply = self._get(f"/models/{quote(training_run_id, safe='')}/checkpoints")
-        response = CheckpointsListResponse(
-            checkpoints=[_checkpoint(c) for c in reply.get("checkpoints", [])],
-            cursor=reply.get("cursor"),
-        )
+        response = self._checkpoints(training_run_id)
         return APIFuture.completed(response, label="list_checkpoints")
 
     def get_external_weights_urls(
@@ -76,7 +72,7 @@ class RestClient:
         raw = self._session(session_id)
         trains = (raw.get("requirements") or {}).get("max_lora_rank") is not None
         response = GetSessionResponse(
-            training_run_ids=[session_id + MODEL_ID_SUFFIX] if trains else [],
+            training_run_ids=[model_id_of(session_id)] if trains else [],
             state=raw.get("state"),
             base_model=raw.get("base_model"),
             opened_at=_when(raw.get("opened_at")),
@@ -89,8 +85,8 @@ class RestClient:
     ) -> APIFuture[TrainingRun]:
         """A model (`TrainingClient.model_id`) and its newest saves; still readable
         after its session closes."""
-        info = model_info(self._get(f"/models/{quote(training_run_id, safe='')}"))
-        saves = self.list_checkpoints(training_run_id).result().checkpoints
+        info = fetch_model_info(self._gw, training_run_id)
+        saves = self._checkpoints(training_run_id).checkpoints
         session_id = session_id_of(training_run_id)
         session = self._session(session_id) if session_id else {}
         run = TrainingRun(
@@ -114,6 +110,13 @@ class RestClient:
         """The training run a saved adapter's `mc://` path belongs to."""
         model_id, _ = parse_path(tinker_path)
         return self.get_training_run(model_id)
+
+    def _checkpoints(self, model_id: str) -> CheckpointsListResponse:
+        reply = self._get(f"/models/{quote(model_id, safe='')}/checkpoints")
+        return CheckpointsListResponse(
+            checkpoints=[_checkpoint(c) for c in reply.get("checkpoints", [])],
+            cursor=reply.get("cursor"),
+        )
 
     def _session(self, session_id: str) -> Dict[str, Any]:
         return self._get(f"/sessions/{quote(session_id, safe='')}")
@@ -184,6 +187,11 @@ def _checkpoint(raw: Dict[str, Any]) -> Checkpoint:
     )
 
 
+def model_id_of(session_id: str) -> str:
+    """A session's model: a model id is `{session_id}-m0`."""
+    return session_id + MODEL_ID_SUFFIX
+
+
 def session_id_of(model_id: str) -> Optional[str]:
     """The session a model belongs to: a model id is `{session_id}-m0`."""
     if model_id.endswith(MODEL_ID_SUFFIX) and len(model_id) > len(MODEL_ID_SUFFIX):
@@ -191,8 +199,9 @@ def session_id_of(model_id: str) -> Optional[str]:
     return None
 
 
-def model_info(reply: Dict[str, Any]) -> GetInfoResponse:
-    """`GET /v1/models/{model_id}` as Tinker's `GetInfoResponse`."""
+def fetch_model_info(gateway: Gateway, model_id: str) -> GetInfoResponse:
+    """`GET /v1/models/{model_id}`, as Tinker's `GetInfoResponse`."""
+    reply = gateway.request("GET", f"/models/{quote(model_id, safe='')}")
     data = reply.get("model_data") or {}
     return GetInfoResponse(
         model_id=reply["model_id"],
@@ -208,11 +217,10 @@ def model_info(reply: Dict[str, Any]) -> GetInfoResponse:
 
 def _last(saves: List[Checkpoint], kind: str) -> Optional[Checkpoint]:
     """The newest save of a kind: by time, else the gateway's (oldest-first) order."""
-    of_kind = list(enumerate(c for c in saves if c.checkpoint_type == kind))
-    if not of_kind:
-        return None
     oldest = datetime.min.replace(tzinfo=timezone.utc)
-    return max(of_kind, key=lambda ic: (ic[1].time or oldest, ic[0]))[1]
+    of_kind = [c for c in saves if c.checkpoint_type == kind]
+    # `max` keeps the first of equal keys: reversed, that's the later one.
+    return max(reversed(of_kind), key=lambda c: c.time or oldest, default=None)
 
 
 def _newest(times: List[Optional[datetime]]) -> Optional[datetime]:

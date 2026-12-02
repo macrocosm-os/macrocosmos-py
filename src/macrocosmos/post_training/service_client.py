@@ -9,7 +9,7 @@ import httpx
 from ._http import Gateway
 from .errors import NotSupportedError, RequestFailedError
 from .futures import _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
-from .rest_client import RestClient, model_info, parse_path
+from .rest_client import RestClient, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, check_adam
 
@@ -126,7 +126,7 @@ class PostTrainingClient:
             except RequestFailedError:
                 self._release(session_id)
                 raise
-            info = model_info(self._gw.request("GET", f"/models/{created['model_id']}"))
+            info = fetch_model_info(self._gw, created["model_id"])
             trainer = TrainingClient(
                 self._gw, session_id, info, step=result.get("step") or 0
             )
