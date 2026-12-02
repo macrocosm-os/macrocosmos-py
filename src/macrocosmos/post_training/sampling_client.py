@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
+import logging
 import re
 import time
 import uuid
@@ -22,12 +23,15 @@ from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 #: How long `.result()` waits for samples when no timeout is given. The first
 #: request in a session also waits for a GPU worker to start.
 DEFAULT_SAMPLE_TIMEOUT_S = 900.0
+#: After this long without results, say once that a sampler GPU may be starting.
+SLOW_SAMPLE_NOTICE_S = 30.0
 #: How many times a sample that failed with a retryable error is sent again.
 SAMPLE_RETRIES = 3
 _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 # Until the gateway reports `retryable` (iota-post-training #69), these errors from
 # a sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
+logger = logging.getLogger(__name__)
 
 
 class SamplingClient:
@@ -59,6 +63,7 @@ class SamplingClient:
         the session's newest; `SampleResponse.policy_version` says which answered."""
         self._tokenizer_id = tokenizer_id or base_model
         self._warned_version = False
+        self._told_slow = False
 
     def sample(
         self,
@@ -156,9 +161,31 @@ class SamplingClient:
 
     def _poll(self, handle: str, timeout: float) -> Dict[str, Any]:
         """The one prompt's result, once the gateway has it."""
+        started = time.monotonic()
+
+        def fetch() -> Dict[str, Any]:
+            reply = self._gw.request("GET", f"/sampling/{handle}")
+            waited = time.monotonic() - started
+            if (
+                reply.get("results") is None
+                and waited >= SLOW_SAMPLE_NOTICE_S
+                and not self._told_slow
+            ):
+                # The gateway only says "not finished", so this can't tell a busy
+                # sampler from one that's starting; say both, once per sampler.
+                self._told_slow = True
+                logger.warning(
+                    "sampling in session %s has waited %.0fs: if no sampler GPU was "
+                    "running, starting one takes several minutes. Still waiting, up "
+                    "to the timeout.",
+                    self.session_id,
+                    waited,
+                )
+            return reply
+
         try:
             reply = poll(
-                lambda: self._gw.request("GET", f"/sampling/{handle}"),
+                fetch,
                 lambda r: r.get("results") is not None,
                 timeout=timeout,
                 what=f"sampling {handle}",

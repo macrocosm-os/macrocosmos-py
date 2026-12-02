@@ -285,6 +285,47 @@ class CheckpointsListResponse:
 
 
 @dataclass(frozen=True)
+class ListSessionsResponse:
+    """Session ids, newest first."""
+
+    sessions: List[str]
+
+
+@dataclass(frozen=True)
+class GetSessionResponse:
+    """A session's training runs (model ids). Tinker's fields, then ours."""
+
+    training_run_ids: List[str]
+    sampler_ids: List[str] = field(default_factory=list)
+    user_metadata: Optional[Dict[str, str]] = None
+    display_name: Optional[str] = None
+    state: Optional[str] = None
+    """`open` or `closed`."""
+    base_model: Optional[str] = None
+    opened_at: Optional[datetime] = None
+    closed_at: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
+class TrainingRun:
+    """A model (LoRA) and its newest saves. Tinker's fields, then ours."""
+
+    training_run_id: str
+    base_model: str
+    model_owner: str = ""
+    is_lora: bool = True
+    corrupted: bool = False
+    lora_rank: Optional[int] = None
+    last_request_time: Optional[datetime] = None
+    last_checkpoint: Optional["Checkpoint"] = None
+    last_sampler_checkpoint: Optional["Checkpoint"] = None
+    user_metadata: Optional[Dict[str, str]] = None
+    session_id: Optional[str] = None
+    state: Optional[str] = None
+    """The session's: `open` or `closed`."""
+
+
+@dataclass(frozen=True)
 class ModelData:
     model_name: str
     tokenizer_id: Optional[str] = None

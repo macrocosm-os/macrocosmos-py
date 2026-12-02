@@ -111,3 +111,23 @@ def test_a_turned_down_call_nobody_waited_for_is_left_out_of_a_replay(gw, traine
         "gspo",
         "cross_entropy",
     ]  # only the good one resent
+
+
+def test_a_long_wait_for_samples_is_mentioned_once(gw, trainer, monkeypatch, caplog):
+    from macrocosmos.post_training import sampling_client
+
+    monkeypatch.setattr(sampling_client, "SLOW_SAMPLE_NOTICE_S", 0.0)
+    gw.polls_until_done = 3
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    with caplog.at_level("WARNING", logger="macrocosmos.post_training.sampling_client"):
+        sampler.sample([1, 2, 3], num_samples=1).result()
+        sampler.sample([1, 2, 3], num_samples=1).result()
+    notices = [r for r in caplog.records if "sampler GPU" in r.getMessage()]
+    assert len(notices) == 1
+
+
+def test_a_quick_sample_says_nothing(gw, trainer, caplog):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    with caplog.at_level("WARNING"):
+        sampler.sample([1, 2, 3], num_samples=1).result()
+    assert not [r for r in caplog.records if "sampler GPU" in r.getMessage()]

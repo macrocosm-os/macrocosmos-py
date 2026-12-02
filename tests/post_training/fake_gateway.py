@@ -109,6 +109,8 @@ class FakeGateway:
             (r"/v1/base-models", "GET", self._base_models),
             (r"/v1/client/config", "GET", lambda _body: _ok(self.client_config)),
             (r"/v1/sessions", "POST", self._open),
+            (r"/v1/sessions", "GET", self._list_sessions),
+            (r"/v1/sessions/([^/]+)", "GET", self._get_session),
             (r"/v1/sessions/([^/]+)/close", "POST", self._close),
             (r"/v1/sessions/([^/]+)/models", "POST", self._create_model),
             (r"/v1/models/([^/]+)", "GET", self._model_info),
@@ -152,6 +154,9 @@ class FakeGateway:
             "state": "open",
             "base_model": body["base_model"],
             "requirements": req,
+            "opened_at": f"2026-12-02T10:{len(self.sessions):02d}:00Z",
+            "closed_at": None,
+            "org_id": "org-test",
             "model": None,
         }
         return _ok(self.sessions[sid], 201)
@@ -161,6 +166,20 @@ class FakeGateway:
             return _err(404, "session not found")
         self.sessions[sid]["state"] = "closed"
         return _ok(self.sessions[sid])
+
+    def _list_sessions(
+        self, _body
+    ):  # the real one takes ?state=open|all; this lists all
+        public = [
+            {k: v for k, v in s.items() if k != "model"} for s in self.sessions.values()
+        ]
+        return _ok(sorted(public, key=lambda s: s["opened_at"], reverse=True))
+
+    def _get_session(self, _body, sid):
+        s = self._session(sid)
+        if s is None:
+            return _err(404, "session not found")
+        return _ok({k: v for k, v in s.items() if k != "model"})
 
     def _session(self, sid) -> Optional[Dict[str, Any]]:
         return self.sessions.get(sid)

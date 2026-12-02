@@ -158,6 +158,10 @@ class ClientFuture(APIFuture[T]):
 _WARNED_CLIENT_FUTURE = False
 
 
+#: The longest pause between two polls of a job.
+MAX_POLL_DELAY_S = 2.0
+
+
 def poll(
     fetch: Callable[[], Any],
     ready: Callable[[Any], bool],
@@ -165,7 +169,7 @@ def poll(
     timeout: Optional[float],
     what: str,
 ) -> Any:
-    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to 2 s."""
+    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`."""
     deadline = None if timeout is None else time.monotonic() + timeout
     delay = 0.2
     while True:
@@ -175,7 +179,7 @@ def poll(
         if deadline is not None and time.monotonic() + delay > deadline:
             raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
         time.sleep(delay)
-        delay = min(delay * 1.5, 2.0)
+        delay = min(delay * 1.5, MAX_POLL_DELAY_S)
 
 
 def wait_for_job(
