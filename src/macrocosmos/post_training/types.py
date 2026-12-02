@@ -280,8 +280,9 @@ class SaveWeightsExternalResponse:
 
 @dataclass(frozen=True)
 class ExternalWeightsUrlsResponse:
-    urls: Dict[str, str]
-    """Each file of the adapter (relative path) and a signed URL to download it."""
+    urls: Dict[str, str] = field(repr=False)
+    """Each file of the adapter (relative path) and a signed URL to download it.
+    Left out of the repr: anyone with a URL can download until it expires."""
     expires: Optional[datetime] = None
     """When the URLs stop working."""
     sha256: Dict[str, str] = field(default_factory=dict)

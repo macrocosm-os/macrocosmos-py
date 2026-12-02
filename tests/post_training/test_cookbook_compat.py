@@ -481,3 +481,37 @@ def test_future_stops_asking_again_after_its_patience(monkeypatch):
 
     with pytest.raises(tinker.InternalServerError):
         tinker.APIFuture(resolve).future().result(timeout=10)
+
+
+def test_an_api_key_with_a_line_break_is_refused_without_printing_it():
+    secret = "sk-test-0123456789\n"
+    with pytest.raises(tinker.PostTrainingError) as e:
+        tinker.ServiceClient(
+            api_key="sk-test-01234" + "\n56789", base_url="http://gw.test"
+        )
+    assert "sk-test" not in str(e.value) and secret.strip() not in str(e.value)
+
+
+def test_signed_urls_are_kept_out_of_httpcore_debug_logs_and_reprs():
+    import logging
+
+    from macrocosmos.post_training import _http
+
+    signed = "https://store.test/a?X-Amz-Credential=abc&X-Amz-Signature=secret"
+    record = logging.LogRecord(
+        "httpcore.http11",
+        logging.DEBUG,
+        "",
+        0,
+        f"receive_response_headers.complete return_value=[(b'Location', b'{signed}')]",
+        (),
+        None,
+    )
+    _http._RedactSignedURLs().filter(record)
+    assert "secret" not in record.getMessage() and "abc" not in record.getMessage()
+    assert any(
+        _http._RedactSignedURLs.__name__ == type(f).__name__
+        for f in logging.getLogger("httpcore.http11").filters
+    )
+    response = tinker.types.ExternalWeightsUrlsResponse(urls={"a.bin": signed})
+    assert "secret" not in repr(response) and response.urls["a.bin"] == signed

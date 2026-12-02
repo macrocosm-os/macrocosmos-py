@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Dict, Optional
@@ -104,6 +105,12 @@ class Gateway:
         if not api_key:
             raise error_for_status(
                 401, f"No API key: pass api_key= or set {API_KEY_ENV}"
+            )
+        if not api_key.isprintable() or not api_key.isascii():
+            # Said without the key: an HTTP library's error would print it whole.
+            raise PostTrainingError(
+                "The API key has characters a header can't carry (a line break, "
+                "say, from pasting it); check it"
             )
         base_url = (base_url or os.environ.get(BASE_URL_ENV) or "").strip().rstrip("/")
         if not base_url:
@@ -241,24 +248,36 @@ class Gateway:
 
 
 class _RedactSignedURLs(logging.Filter):
-    """Keeps signed storage URLs' credentials out of httpx's request log."""
+    """Keeps signed storage URLs' credentials out of httpx's and httpcore's logs
+    (request lines at INFO, response headers such as a redirect's `Location`
+    at DEBUG): anyone with a signed URL can download until it expires."""
 
-    _SIGNED = ("X-Amz-Signature", "X-Amz-Credential", "Signature=", "sig=")
+    _SIGNED = re.compile(
+        r"\?[^\s'\"<>]*?(?:X-Amz-Signature|X-Amz-Credential|Signature=|sig=)[^\s'\"<>]*"
+    )
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.args, tuple) and any(
-            any(k in str(a) for k in self._SIGNED) for a in record.args
-        ):
+        if isinstance(record.msg, str):
+            record.msg = self._SIGNED.sub("?<signed>", record.msg)
+        if isinstance(record.args, tuple):
             record.args = tuple(
-                str(a).split("?")[0] + "?<signed>"
-                if any(k in str(a) for k in self._SIGNED)
+                self._SIGNED.sub("?<signed>", str(a))
+                if self._SIGNED.search(str(a))
                 else a
                 for a in record.args
             )
         return True
 
 
-logging.getLogger("httpx").addFilter(_RedactSignedURLs())
+# Filters apply to the logger a record is made on, so each one is named.
+for _name in (
+    "httpx",
+    "httpcore.connection",
+    "httpcore.http11",
+    "httpcore.http2",
+    "httpcore.proxy",
+):
+    logging.getLogger(_name).addFilter(_RedactSignedURLs())
 
 
 def _retry_after(resp: httpx.Response) -> Optional[float]:
