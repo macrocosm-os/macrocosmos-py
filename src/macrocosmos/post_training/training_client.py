@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from ._http import _ENVELOPE_BYTES, Gateway, encode
 from .errors import (
+    APIStatusError,
     APITimeoutError,
     NotSupportedError,
     PayloadTooLargeError,
@@ -164,6 +165,10 @@ class TrainingClient:
                     before = list(call.handles)
                 try:
                     results, used = self._wait_call(call, deadline)
+                except APIStatusError:
+                    if self._replaced(call, before):
+                        continue  # e.g. a retired job's status is gone (404)
+                    raise
                 except RequestFailedError:
                     if self._replaced(call, before):
                         continue  # a retired job's failure: read the current ones

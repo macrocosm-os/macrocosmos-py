@@ -753,3 +753,29 @@ def test_a_create_job_that_vanishes_releases_the_session(gw):
             future.result()
         [session] = gw.sessions.values()
         assert session["state"] == "closed"
+
+
+def test_a_404_on_a_retired_jobs_status_is_retried_on_the_replayed_job(
+    gw, trainer, monkeypatch
+):
+    from macrocosmos.post_training import training_client
+
+    first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    call = trainer._unstepped[-1]
+    lost = call.handles[0]
+    real = training_client.fetch_job
+    replaying = {"now": False}
+
+    def status(gateway, handle):
+        if handle == lost and not replaying["now"]:  # the old job: replayed, gone
+            if call.handles[0] == lost:
+                replaying["now"] = True  # the replay itself looks at the job too
+                gw.restart_trainer()
+                trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+                replaying["now"] = False
+            raise tinker.NotFoundError("job not found", status_code=404)
+        return real(gateway, handle)
+
+    monkeypatch.setattr(training_client, "fetch_job", status)
+    loss = first.result().metrics["loss:sum"]  # not the 404
+    assert loss == gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
