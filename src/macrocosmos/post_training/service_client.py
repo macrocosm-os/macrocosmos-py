@@ -11,7 +11,7 @@ from .errors import NotSupportedError, PostTrainingError, RequestFailedError
 from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
 from .rest_client import RestClient, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
-from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, check_adam
+from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
 
 
 class PostTrainingClient:
@@ -98,8 +98,8 @@ class PostTrainingClient:
         errors such as an unknown base model are raised here. `.result()` waits
         for the model to be built and returns its `TrainingClient`.
         """
-        if optimizer is not None:
-            check_adam(optimizer, "create_lora_training_client")
+        if optimizer is not None:  # refused before a session opens
+            adam_settings(optimizer, "create_lora_training_client")
         session_id = self._open_session(
             base_model, lora_rank=rank, max_output_tokens=max_output_tokens
         )
@@ -137,7 +137,9 @@ class PostTrainingClient:
                     DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
                     what=f"creating the LoRA on {base_model}",
                 )
-            except RequestFailedError:
+            except _TRANSIENT:
+                raise  # wait again to retry
+            except BaseException:  # failed for good (the job, or a 404 on it)
                 self._release(session_id)
                 raise
             try:

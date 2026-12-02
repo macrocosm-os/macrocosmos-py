@@ -623,7 +623,7 @@ def test_adam_params_are_numbers_only_whatever_their_form():
         def model_dump(self, exclude_none=False):
             return {"type": "adamw"}
 
-    params = training_client._asdict(AdamOptimizerConfig())
+    params = training_client.adam_settings(AdamOptimizerConfig(), "optim_step")
     assert (
         "type" not in params
         and params["learning_rate"] == tinker.AdamParams().learning_rate
@@ -708,3 +708,48 @@ def test_a_short_wait_on_a_pending_call_polls_a_few_times_not_hundreds(gw, train
     assert len(gw.calls("GET", r".*/training/.*")) - before < 10
     gw.release()
     assert future.result().loss_fn_outputs
+
+
+def test_a_retired_jobs_failure_is_retried_on_the_replayed_job(
+    gw, trainer, monkeypatch
+):
+    first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    call = trainer._unstepped[-1]
+    real = trainer._with_logprobs
+    state = {"replayed": False}
+
+    def lost_logprobs(
+        result,
+    ):  # the old job's logprobs are gone; a replay ran meanwhile
+        if not state["replayed"]:
+            state["replayed"] = True
+            gw.restart_trainer()
+            trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+            raise tinker.NotFoundError("logprobs not found", status_code=404)
+        return real(result)
+
+    monkeypatch.setattr(trainer, "_with_logprobs", lost_logprobs)
+    loss = first.result().metrics["loss:sum"]  # not the 404
+    assert loss == gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
+
+
+def test_a_non_adam_optimizer_is_refused_before_a_session_opens(gw):
+    class SGD:
+        def __init__(self):
+            self.defaults = {"lr": 0.1}
+
+    with client(gw) as service:
+        with pytest.raises(tinker.NotSupportedError, match="only Adam"):
+            service.create_lora_training_client(base_model=MODEL, optimizer=SGD())
+        assert gw.calls("POST", r"/v1/sessions") == []
+
+
+def test_a_create_job_that_vanishes_releases_the_session(gw):
+    with client(gw) as service:
+        future = service.create_lora_training_client(base_model=MODEL)
+        [handle] = [h for h in gw.jobs if h.endswith(".0")]
+        del gw.jobs[handle]  # polling it now answers 404
+        with pytest.raises(tinker.NotFoundError):
+            future.result()
+        [session] = gw.sessions.values()
+        assert session["state"] == "closed"

@@ -160,16 +160,25 @@ class TrainingClient:
                 DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout
             )
             while True:
+                with self._inflight_lock:
+                    before = list(call.handles)
                 try:
                     results, used = self._wait_call(call, deadline)
                 except RequestFailedError:
+                    if self._replaced(call, before):
+                        continue  # a retired job's failure: read the current ones
                     # The trainer turned (part of) it down: the call fails as a
                     # whole, as on Tinker, so no part of it belongs to the step.
                     # Parts it accepted make the trainer's count differ; the step's
                     # replay drops them.
                     call.fail(partial=len(call.handles) > 1)
                     raise
-                results = [self._with_logprobs(r) for r in results]
+                try:
+                    results = [self._with_logprobs(r) for r in results]
+                except PostTrainingError:
+                    if self._replaced(call, used):
+                        continue  # e.g. a retired job's logprobs are gone (404)
+                    raise
                 output = _merge(
                     results, batches=[b for b, _ in batches], loss_fn=loss_fn
                 )
@@ -210,7 +219,7 @@ class TrainingClient:
             raise ValueError("pass optim_params or adam_params, not both")
         if optim_params is None and adam_params is None:
             raise TypeError("optim_step needs optim_params or adam_params")
-        params = _asdict(adam_params or optim_params)
+        params = adam_settings(adam_params or optim_params, "optim_step")
         at_step: int = 0
         step_data: List[_Call] = []
         handle = ""
@@ -291,11 +300,12 @@ class TrainingClient:
                                 self._submit_data(body, len(encode(body)))
                                 for body in call.bodies
                             ]
-                            # New slots too: an old one may hold a lost job's result.
-                            call.slots = [
-                                self._slot_for(h, call.owner) for h in handles
-                            ]
-                            call.handles = handles
+                            # New slots too: an old one may hold a lost job's
+                            # result. Both change at once, under the lock readers
+                            # take, so no one sees a new job with an old slot.
+                            slots = [self._slot_for(h, call.owner) for h in handles]
+                            with self._inflight_lock:
+                                call.handles, call.slots = handles, slots
                             resent += [(h, call) for h in handles]
 
         with self._lock:
@@ -571,6 +581,11 @@ class TrainingClient:
                 if retired or time.monotonic() >= give_up:
                     return None
 
+    def _replaced(self, call: "_Call", handles: List[str]) -> bool:
+        """Whether a replay has given the call new jobs since `handles`."""
+        with self._inflight_lock:
+            return call.handles != handles
+
     def _slot_for(self, handle: str, owner: Any = None) -> "_Slot":
         slot = _Slot()
         slot.owner = owner
@@ -586,7 +601,8 @@ class TrainingClient:
         wait."""
         delay = 0.2
         while True:
-            handles, slots = list(call.handles), list(call.slots)
+            with self._inflight_lock:  # a job and its slot, as a replay left them
+                handles, slots = list(call.handles), list(call.slots)
             results: List[Dict[str, Any]] = []
             for handle, slot in zip(handles, slots):
                 if slot.result is None:
@@ -694,27 +710,31 @@ def _remaining(deadline: Optional[float]) -> Optional[float]:
     return None if deadline is None else max(deadline - time.monotonic(), 0.0)
 
 
-def _asdict(params: Any) -> Dict[str, float]:
+def adam_settings(params: Any, where: str) -> Dict[str, float]:
     """Adam's settings as the trainer takes them, from our AdamParams, Tinker's
     (pydantic) AdamParams, a dict, or Tinker's AdamOptimizerConfig. Anything else,
     or a field Adam doesn't have, is refused rather than trained as Adam."""
-    check_adam(params, "optim_step")
+    check_adam(params, where)
     if isinstance(params, AdamParams):
         return dataclasses.asdict(params)
     if isinstance(params, Mapping):
         fields = dict(params)
-    elif isinstance(params, _OptimizerConfig) or (
-        hasattr(params, "model_dump")
-        and type(params).__name__ in ("AdamParams", "AdamOptimizerConfig")
+    elif (
+        isinstance(params, _OptimizerConfig)
+        or getattr(params, "type", None) in ("adam", "adamw")  # says it's Adam
+        or (
+            hasattr(params, "model_dump")
+            and type(params).__name__ in ("AdamParams", "AdamOptimizerConfig")
+        )
     ):
         fields = (
             params.model_dump(exclude_none=True)
             if hasattr(params, "model_dump")
-            else vars(params)
+            else dict(getattr(params, "__dict__", {}))
         )
     else:
         raise NotSupportedError(
-            f"optim_step: only Adam is supported, not {type(params).__name__}; "
+            f"{where}: only Adam is supported, not {type(params).__name__}; "
             "pass AdamParams"
         )
     adam = dataclasses.asdict(AdamParams())
@@ -722,7 +742,7 @@ def _asdict(params: Any) -> Dict[str, float]:
     unknown = sorted(set(fields) - set(adam))
     if unknown:
         raise NotSupportedError(
-            f"optim_step: Adam has no {', '.join(unknown)} (it takes {', '.join(adam)})"
+            f"{where}: Adam has no {', '.join(unknown)} (it takes {', '.join(adam)})"
         )
     return {**adam, **fields}
 
