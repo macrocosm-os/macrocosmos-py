@@ -13,6 +13,7 @@ from .errors import (
     APIStatusError,
     APITimeoutError,
     InternalServerError,
+    RateLimitError,
     NotSupportedError,
     PayloadTooLargeError,
     RequestFailedError,
@@ -282,8 +283,11 @@ class SamplingClient:
                 # Either the gateway turned it down (a typed error, kept as is) or
                 # it may have taken it anyway: sending it again could pay for it
                 # twice. Either way this sample ends here.
+                # A typed refusal (402, 422...) is kept as is; anything that would
+                # otherwise be retried (5xx, 429 after its retries) ends as a
+                # RequestFailedError, so nothing asks again.
                 definite = isinstance(e, APIStatusError) and not isinstance(
-                    e, InternalServerError
+                    e, (InternalServerError, RateLimitError)
                 )
                 failed = (
                     e

@@ -282,12 +282,13 @@ def test_close_and_future_as_on_tinker(gw, trainer):
 
 
 def test_optim_step_takes_exactly_one_of_its_two_params(trainer):
-    with pytest.raises(TypeError, match="one of them"):
+    # As on Tinker 0.41: both is a ValueError, neither a TypeError.
+    with pytest.raises(ValueError, match="not both"):
         trainer.optim_step(
             tinker.DimuonParams(), adam_params=tinker.AdamParams(learning_rate=1e-4)
         )
-    with pytest.raises(TypeError, match="one of them"):
-        trainer.optim_step()  # as on Tinker 0.41
+    with pytest.raises(TypeError, match="needs"):
+        trainer.optim_step()
 
 
 def test_stop_empty_is_refused_rather_than_read_as_no_stop(trainer):
@@ -439,3 +440,44 @@ def test_a_402_on_a_resent_sample_stays_a_billing_error(gw, trainer):
         future.result()
     with pytest.raises(tinker.BillingError):
         future.result()  # stays ended: nothing sent again
+
+
+def test_a_replay_that_turns_a_call_down_while_its_result_is_read_wins(
+    trainer, monkeypatch
+):
+    future = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    call = trainer._unstepped[-1]
+    real = trainer._with_logprobs
+
+    def slow_download(result):  # the replay rejects it while this runs
+        call.fail(partial=False, error=tinker.RequestFailedError("turned down"))
+        return real(result)
+
+    monkeypatch.setattr(trainer, "_with_logprobs", slow_download)
+    with pytest.raises(tinker.RequestFailedError, match="turned down"):
+        future.result()
+
+
+def test_a_resent_sample_refused_with_429_ends_for_good(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    future = sampler.sample([1, 2, 3], num_samples=1)
+    gw.fail_next(None, *([429] * 5))  # the resend is refused past its retries
+    with pytest.raises(tinker.RequestFailedError, match="sending it again failed"):
+        future.result()
+    sent = len(gw.calls("POST", r".*/sampling"))
+    with pytest.raises(tinker.RequestFailedError):
+        future.future().result(timeout=10)  # ends; doesn't loop or send again
+    assert len(gw.calls("POST", r".*/sampling")) == sent
+
+
+def test_future_stops_asking_again_after_its_patience(monkeypatch):
+    from macrocosmos.post_training import futures
+
+    monkeypatch.setattr(futures, "HICCUP_PATIENCE_S", 0.0)
+
+    def resolve(_timeout):
+        raise tinker.InternalServerError("busy", status_code=500)
+
+    with pytest.raises(tinker.InternalServerError):
+        tinker.APIFuture(resolve).future().result(timeout=10)

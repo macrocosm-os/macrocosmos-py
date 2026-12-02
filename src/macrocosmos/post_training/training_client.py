@@ -155,10 +155,15 @@ class TrainingClient:
                 # make the trainer's count differ; the step's replay drops them.
                 call.fail(partial=len(call.handles) > 1)
                 raise
-            if call.error is not None:  # turned down when a replay resent it
-                raise call.error
             results = [self._with_logprobs(r) for r in results]
-            return _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
+            output = _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
+            # Decided under the lock a replay records a rejection with: either the
+            # replay turned it down first and this raises, or this reports first.
+            with self._inflight_lock:
+                if call.error is not None:  # turned down when a replay resent it
+                    raise call.error
+                call.reported = True
+            return output
 
         return APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
 
@@ -176,8 +181,10 @@ class TrainingClient:
         first, so for reliable recovery wait for each `optim_step` before
         queuing the next step's data.
         """
-        if (optim_params is None) == (adam_params is None):
-            raise TypeError("optim_step takes optim_params or adam_params: one of them")
+        if optim_params is not None and adam_params is not None:
+            raise ValueError("pass optim_params or adam_params, not both")
+        if optim_params is None and adam_params is None:
+            raise TypeError("optim_step needs optim_params or adam_params")
         params = _asdict(adam_params or optim_params)
         with self._lock:
             at_step, step_data = self._step, list(self._unstepped)
@@ -211,7 +218,8 @@ class TrainingClient:
                             # Turned down this time: the call fails, its future says
                             # so, and the step's count makes the trainer drop any
                             # part it kept.
-                            call.fail(partial=len(call.bodies) > 1, error=e)
+                            with self._inflight_lock:
+                                call.fail(partial=len(call.bodies) > 1, error=e)
                     with self._lock:
                         handle = self._submit_step(params, at_step, step_data)
                     resent = None
@@ -624,6 +632,8 @@ class _Call:
     on_trainer: bool = True
     error: Optional[BaseException] = None
     """Why a step's replay turned it down: what its future raises."""
+    reported: bool = False
+    """Its future has returned its output."""
 
     def fail(self, *, partial: bool, error: Optional[BaseException] = None) -> None:
         self.failed = True

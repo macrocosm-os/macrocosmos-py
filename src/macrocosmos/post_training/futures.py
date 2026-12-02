@@ -37,6 +37,8 @@ _TRANSIENT = (APITimeoutError, APIConnectionError, InternalServerError, RateLimi
 # Awaited futures wait in these threads. Waiting is mostly sleeping between
 # polls, so a generous pool lets many samples be gathered at once.
 _HICCUPS = tuple(e for e in _TRANSIENT if e is not APITimeoutError)
+#: How long `.future()` keeps asking again after network errors, in all.
+HICCUP_PATIENCE_S = 1800.0  # the longest default wait, a training job's
 _FUTURE_LOCK = threading.Lock()  # makes each APIFuture's .future() once
 _WAITERS = ThreadPoolExecutor(
     max_workers=128, thread_name_prefix="macrocosmos-post-training"
@@ -122,11 +124,15 @@ class APIFuture(Generic[T]):
 
     def _result_through_hiccups(self) -> T:
         # `.result()` recovers from a network error or a busy gateway when asked
-        # again; this one is asked once, so it asks again itself.
+        # again; this one is asked once, so it asks again itself, for at most
+        # HICCUP_PATIENCE_S in all.
+        give_up = time.monotonic() + HICCUP_PATIENCE_S
         while True:
             try:
-                return self.result()
+                return self.result(max(give_up - time.monotonic(), 0.0))
             except _HICCUPS:  # not a timeout: that's the operation's own outcome
+                if time.monotonic() >= give_up:
+                    raise
                 time.sleep(1.0)
 
     def then(self, fn: Callable[[T], U], *, label: str = "") -> "APIFuture[U]":
