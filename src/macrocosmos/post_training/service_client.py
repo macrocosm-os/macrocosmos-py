@@ -116,6 +116,15 @@ class PostTrainingClient:
             created = self._gw.request(
                 "POST", f"/sessions/{session_id}/models", {"lora": lora}
             )
+            if not (
+                isinstance(created, dict)
+                and isinstance(created.get("handle"), str)
+                and isinstance(created.get("model_id"), str)
+            ):
+                raise PostTrainingError(
+                    "creating the model: the gateway's reply has no job handle and "
+                    f"model id: {created!r:.200}"
+                )
         except BaseException:
             self._release(session_id)  # don't hold GPUs for a model that won't exist
             raise

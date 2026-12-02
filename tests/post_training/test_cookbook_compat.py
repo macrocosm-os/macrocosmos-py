@@ -619,11 +619,11 @@ def test_a_replay_finishes_even_when_warnings_are_errors(picky, trainer, monkeyp
 def test_adam_params_are_numbers_only_whatever_their_form():
     from macrocosmos.post_training import training_client
 
-    class TinkersAdamConfig:  # pydantic-like, as installed Tinker's
+    class AdamOptimizerConfig:  # pydantic-like, as installed Tinker's
         def model_dump(self, exclude_none=False):
             return {"type": "adamw"}
 
-    params = training_client._asdict(TinkersAdamConfig())
+    params = training_client._asdict(AdamOptimizerConfig())
     assert (
         "type" not in params
         and params["learning_rate"] == tinker.AdamParams().learning_rate
@@ -636,3 +636,75 @@ def test_a_submit_reply_without_a_handle_is_an_sdk_error():
     for reply in (None, {}, {"handle": 5}):
         with pytest.raises(tinker.PostTrainingError, match="no job handle"):
             training_client._handle_of(reply, "forward_backward")
+
+
+def test_anything_but_adam_is_refused_by_optim_step(trainer):
+    class SGD:  # e.g. torch.optim.SGD(lr=0.1)
+        def __init__(self):
+            self.defaults = {"lr": 0.1}
+
+    for params in (SGD(), {"lr": 0.1}, {"learning_rate": 1e-4, "momentum": 0.9}):
+        with pytest.raises(tinker.NotSupportedError):
+            trainer.optim_step(params)
+
+
+def test_a_replay_during_a_logprobs_download_isnt_published(gw, trainer, monkeypatch):
+    first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    call = trainer._unstepped[-1]
+    real = trainer._with_logprobs
+    replayed = {"done": False}
+
+    def download_while_a_replay_runs(result):
+        if not replayed["done"]:
+            replayed["done"] = True
+            gw.restart_trainer()
+            trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+        return real(result)
+
+    monkeypatch.setattr(trainer, "_with_logprobs", download_while_a_replay_runs)
+    loss = first.result().metrics["loss:sum"]
+    applied = gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
+    assert loss == applied  # the replayed job's, re-read after the download
+
+
+def test_a_dropped_future_lets_go_of_its_cached_result(gw):
+    import gc
+
+    with client(gw, max_inflight_bytes=1) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+        call = trainer._unstepped[-1]
+        trainer.forward_backward(
+            [sft_datum(6)], "cross_entropy"
+        )  # caches first's result
+        assert call.slots[0].result is not None
+        del first
+        gc.collect()
+        assert call.slots[0].result is None
+
+
+def test_a_create_reply_without_a_job_releases_the_session(gw, monkeypatch):
+    with client(gw) as service:
+        real = service._gw.request
+
+        def empty_create(method, path, *a, **k):
+            if path.endswith("/models") and method == "POST":
+                return {}
+            return real(method, path, *a, **k)
+
+        monkeypatch.setattr(service._gw, "request", empty_create)
+        with pytest.raises(tinker.PostTrainingError, match="no job handle"):
+            service.create_lora_training_client(base_model=MODEL)
+        [session] = gw.sessions.values()
+        assert session["state"] == "closed"
+
+
+def test_a_short_wait_on_a_pending_call_polls_a_few_times_not_hundreds(gw, trainer):
+    gw.hold.add("forward_backward")
+    future = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    before = len(gw.calls("GET", r".*/training/.*"))
+    with pytest.raises(tinker.APITimeoutError):
+        future.result(timeout=0.1)
+    assert len(gw.calls("GET", r".*/training/.*")) - before < 10
+    gw.release()
+    assert future.result().loss_fn_outputs

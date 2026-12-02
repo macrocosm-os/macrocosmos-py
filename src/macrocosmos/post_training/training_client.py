@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import logging
 import math
@@ -21,6 +22,7 @@ from .errors import (
     PostTrainingError,
     RequestFailedError,
 )
+from . import futures
 from .futures import APIFuture, ClientFuture, fetch_job, run_in, wait_for_job
 from .sampling_client import SamplingClient
 from .tokenizer import Tokenizer, load_tokenizer
@@ -35,6 +37,7 @@ from .types import (
     SaveWeightsResponse,
     TensorData,
     datum_to_wire,
+    _OptimizerConfig,
 )
 
 #: How long `.result()` waits for a training op when no timeout is given.
@@ -153,28 +156,38 @@ class TrainingClient:
                 raise
 
         def resolve(timeout: Optional[float]) -> ForwardBackwardOutput:
-            deadline = _deadline(timeout)
-            try:
-                results = self._wait_call(call, deadline)
-            except RequestFailedError:
-                # The trainer turned (part of) it down: the call fails as a whole, as
-                # on Tinker, so no part of it belongs to the step. Parts it accepted
-                # make the trainer's count differ; the step's replay drops them.
-                call.fail(partial=len(call.handles) > 1)
-                raise
-            results = [self._with_logprobs(r) for r in results]
-            output = _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
-            # Decided under the lock a replay records a rejection with: either the
-            # replay turned it down first and this raises, or this reports first.
-            with self._inflight_lock:
-                if call.error is not None:  # turned down when a replay resent it
-                    raise call.error
-                call.reported = True
-            return output
+            deadline = time.monotonic() + (
+                DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout
+            )
+            while True:
+                try:
+                    results, used = self._wait_call(call, deadline)
+                except RequestFailedError:
+                    # The trainer turned (part of) it down: the call fails as a
+                    # whole, as on Tinker, so no part of it belongs to the step.
+                    # Parts it accepted make the trainer's count differ; the step's
+                    # replay drops them.
+                    call.fail(partial=len(call.handles) > 1)
+                    raise
+                results = [self._with_logprobs(r) for r in results]
+                output = _merge(
+                    results, batches=[b for b, _ in batches], loss_fn=loss_fn
+                )
+                # Decided under the lock a replay records with: a rejection raises,
+                # and results from jobs a replay has since replaced are read again.
+                with self._inflight_lock:
+                    if call.error is not None:  # turned down when a replay resent it
+                        raise call.error
+                    if call.handles != used:
+                        continue
+                    call.reported = True
+                return output
 
         future = APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
         # Results are kept for a job only while this future exists to read them.
-        call.owner = weakref.ref(future)
+        call.owner = weakref.ref(
+            future, functools.partial(_forget_results, weakref.ref(call))
+        )
         for slot in call.slots:
             slot.owner = call.owner
         return future
@@ -565,22 +578,38 @@ class TrainingClient:
         return slot
 
     def _wait_call(
-        self, call: "_Call", deadline: Optional[float]
-    ) -> List[Dict[str, Any]]:
-        """A call's results, from its current jobs. Waits in short slices, so a
-        replay that resends the call (new jobs) is picked up mid-wait."""
+        self, call: "_Call", deadline: float
+    ) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """A call's results and the jobs they came from: its current jobs, looked
+        at again before each poll, so a replay that resends the call (new jobs)
+        is followed mid-wait. One deadline, and the poll backoff, for the whole
+        wait."""
+        delay = 0.2
         while True:
             handles, slots = list(call.handles), list(call.slots)
-            try:
-                return [
-                    self._wait(h, _slice(deadline), slot)
-                    for h, slot in zip(handles, slots)
-                ]
-            except APITimeoutError:
-                if call.handles != handles:
-                    continue  # resent: wait on the new jobs
-                if deadline is not None and time.monotonic() >= deadline:
-                    raise
+            results: List[Dict[str, Any]] = []
+            for handle, slot in zip(handles, slots):
+                if slot.result is None:
+                    job = fetch_job(self._gw, handle)
+                    if job.get("state") == "failed":
+                        self._done(handle)
+                        raise RequestFailedError(
+                            f"{handle} failed: {job.get('error') or 'no reason given'}",
+                            handle=handle,
+                        )
+                    if job.get("state") != "done":
+                        break
+                    self._done(handle)
+                    slot.result = job.get("result") or {}
+                results.append(slot.result)
+            else:
+                return results, handles
+            if time.monotonic() + delay > deadline:
+                raise APITimeoutError(
+                    f"forward_backward ({handle}): not finished in time; wait again"
+                )
+            time.sleep(delay)
+            delay = min(delay * 1.5, futures.MAX_POLL_DELAY_S)
 
     def _submit_step(
         self, params: Dict[str, float], at_step: int, step_data: List["_Call"]
@@ -639,12 +668,6 @@ class TrainingClient:
             self._inflight.pop(handle, None)
 
 
-def _slice(deadline: Optional[float]) -> float:
-    """A short wait within the deadline, so a long wait can look around."""
-    left = _ROOM_POLL_S if deadline is None else deadline - time.monotonic()
-    return max(min(left, _ROOM_POLL_S), 0.0)
-
-
 def _handle_of(reply: Any, what: str) -> str:
     """The job handle a submission's reply carries; an SDK error if it has none
     (the request isn't sent again: it may have been taken)."""
@@ -653,6 +676,14 @@ def _handle_of(reply: Any, what: str) -> str:
     raise PostTrainingError(
         f"{what}: the gateway's reply has no job handle: {reply!r:.200}"
     )
+
+
+def _forget_results(call_ref: "weakref.ref[_Call]", _dead: Any) -> None:
+    """A call's future is gone: drop the results kept for it to read."""
+    call = call_ref()
+    if call is not None:
+        for slot in call.slots:
+            slot.result = None
 
 
 def _deadline(timeout: Optional[float]) -> Optional[float]:
@@ -664,16 +695,36 @@ def _remaining(deadline: Optional[float]) -> Optional[float]:
 
 
 def _asdict(params: Any) -> Dict[str, float]:
+    """Adam's settings as the trainer takes them, from our AdamParams, Tinker's
+    (pydantic) AdamParams, a dict, or Tinker's AdamOptimizerConfig. Anything else,
+    or a field Adam doesn't have, is refused rather than trained as Adam."""
     check_adam(params, "optim_step")
-    if dataclasses.is_dataclass(params):
+    if isinstance(params, AdamParams):
         return dataclasses.asdict(params)
-    if hasattr(params, "model_dump"):  # Tinker's pydantic AdamParams or a config
-        fields = params.model_dump(exclude_none=True)
+    if isinstance(params, Mapping):
+        fields = dict(params)
+    elif isinstance(params, _OptimizerConfig) or (
+        hasattr(params, "model_dump")
+        and type(params).__name__ in ("AdamParams", "AdamOptimizerConfig")
+    ):
+        fields = (
+            params.model_dump(exclude_none=True)
+            if hasattr(params, "model_dump")
+            else vars(params)
+        )
     else:
-        fields = params if isinstance(params, Mapping) else vars(params)
-    # Adam's numbers only (a config's `type` isn't one), over Adam's defaults.
+        raise NotSupportedError(
+            f"optim_step: only Adam is supported, not {type(params).__name__}; "
+            "pass AdamParams"
+        )
     adam = dataclasses.asdict(AdamParams())
-    return {**adam, **{k: v for k, v in fields.items() if k in adam}}
+    fields.pop("type", None)
+    unknown = sorted(set(fields) - set(adam))
+    if unknown:
+        raise NotSupportedError(
+            f"optim_step: Adam has no {', '.join(unknown)} (it takes {', '.join(adam)})"
+        )
+    return {**adam, **fields}
 
 
 def check_adam(params: Any, where: str) -> None:
