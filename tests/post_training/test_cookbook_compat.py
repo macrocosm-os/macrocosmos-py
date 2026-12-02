@@ -238,7 +238,8 @@ def test_futures_nobody_kept_keep_no_results(gw):
         for _ in range(5):
             trainer.forward_backward([sft_datum(5)], "cross_entropy")  # not kept
         gc.collect()
-        assert len(trainer._slots) == 0
+        # The step still holds the calls, but no result is kept for them.
+        assert all(slot.result is None for slot in trainer._slots.values())
 
 
 def test_inflight_samplers_and_encrypted_exports_are_refused(trainer):
@@ -581,3 +582,57 @@ def test_odd_replies_are_handled():
     )
     with pytest.raises(ValueError, match="logprobs"):
         utils.score(tinker.ModelInput.from_ints([1, 2]), no_logprobs, lambda _seq: 1.0)
+
+
+def test_a_replay_replaces_a_result_cached_before_it(gw):
+    # Room for one request at a time: sending the second fetches the first's result.
+    with client(gw, max_inflight_bytes=1) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+        call = trainer._unstepped[-1]
+        trainer.forward_backward([sft_datum(6)], "cross_entropy")
+        assert call.slots[0].result is not None  # cached from the original job
+        gw.restart_trainer()
+        trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+        resent = gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
+        assert (
+            first.result().metrics["loss:sum"] == resent
+        )  # the replay's, not the lost one's
+
+
+def test_a_replay_finishes_even_when_warnings_are_errors(picky, trainer, monkeypatch):
+    import warnings
+
+    trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    flaky = trainer.forward_backward([sft_datum(6)], "cross_entropy")
+    flaky.result()  # already reported
+    monkeypatch.setattr(trainer, "_job_failed", lambda h: False)
+    picky.restart_trainer()
+    picky.reject = lambda body: len(body["data"][0]["tokens"]) == 6
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert (
+            trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+        )
+
+
+def test_adam_params_are_numbers_only_whatever_their_form():
+    from macrocosmos.post_training import training_client
+
+    class TinkersAdamConfig:  # pydantic-like, as installed Tinker's
+        def model_dump(self, exclude_none=False):
+            return {"type": "adamw"}
+
+    params = training_client._asdict(TinkersAdamConfig())
+    assert (
+        "type" not in params
+        and params["learning_rate"] == tinker.AdamParams().learning_rate
+    )
+
+
+def test_a_submit_reply_without_a_handle_is_an_sdk_error():
+    from macrocosmos.post_training import training_client
+
+    for reply in (None, {}, {"handle": 5}):
+        with pytest.raises(tinker.PostTrainingError, match="no job handle"):
+            training_client._handle_of(reply, "forward_backward")

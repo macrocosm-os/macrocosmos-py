@@ -16,6 +16,7 @@ from .errors import (
     RateLimitError,
     NotSupportedError,
     PayloadTooLargeError,
+    PostTrainingError,
     RequestFailedError,
 )
 from .futures import _WAITERS, APIFuture, poll, run_in
@@ -248,7 +249,12 @@ class SamplingClient:
     def _submit(self, body: Dict[str, Any]) -> str:
         # Not retried blindly: each submission is a paid sampling call. A failed
         # one is sent again only by `_collect`, once its result says it failed.
-        return self._gw.request("POST", "/sampling", body, idempotent=False)["handle"]
+        reply = self._gw.request("POST", "/sampling", body, idempotent=False)
+        if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
+            return reply["handle"]
+        raise PostTrainingError(
+            f"sampling: the gateway's reply has no job handle: {reply!r:.200}"
+        )
 
     def _collect(
         self, body: Dict[str, Any], attempt: Dict[str, Any], timeout: Optional[float]

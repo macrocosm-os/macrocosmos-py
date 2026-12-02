@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
 import re
 import threading
@@ -17,6 +18,7 @@ from .errors import (
     APITimeoutError,
     NotSupportedError,
     PayloadTooLargeError,
+    PostTrainingError,
     RequestFailedError,
 )
 from .futures import APIFuture, ClientFuture, fetch_job, run_in, wait_for_job
@@ -40,6 +42,10 @@ DEFAULT_TRAIN_TIMEOUT_S = 1800.0
 _MAX_REPLAYS = 3
 #: The losses the trainer has. Tinker's dro, gspo and stable_reinforce aren't yet.
 SUPPORTED_LOSSES = frozenset({"cross_entropy", "importance_sampling", "ppo", "cispo"})
+logger = logging.getLogger(__name__)
+
+#: How long one look at a job waits before checking whether a replay replaced it.
+_ROOM_POLL_S = 5.0
 _ROLLOUT_PATH = re.compile(r"mc://(?P<model_id>[^/]+)/adapters/rollout-(?P<n>\d+)")
 
 
@@ -131,16 +137,15 @@ class TrainingClient:
             [datum_to_wire(d) for d in data], self._gw.max_request_bytes, envelope
         )
         call = _Call()
-        slots: List[_Slot] = []
         with self._lock:
             self._unstepped.append(call)
             try:
                 for batch, size in batches:
                     body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
                     call.bodies.append(body)
-                    call.handles.append(self._submit_data(body, size))
-                    slots.append(_Slot())
-                    self._slots[call.handles[-1]] = slots[-1]
+                    handle = self._submit_data(body, size)
+                    call.handles.append(handle)
+                    call.slots.append(self._slot_for(handle))
             except BaseException:
                 # Not sent whole: the call fails, as on Tinker, and none of it is
                 # part of the step (the step drops any part that reached the trainer).
@@ -150,10 +155,7 @@ class TrainingClient:
         def resolve(timeout: Optional[float]) -> ForwardBackwardOutput:
             deadline = _deadline(timeout)
             try:
-                results = [
-                    self._wait(h, _remaining(deadline), slot)
-                    for h, slot in zip(call.handles, slots)
-                ]
+                results = self._wait_call(call, deadline)
             except RequestFailedError:
                 # The trainer turned (part of) it down: the call fails as a whole, as
                 # on Tinker, so no part of it belongs to the step. Parts it accepted
@@ -170,7 +172,12 @@ class TrainingClient:
                 call.reported = True
             return output
 
-        return APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
+        future = APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
+        # Results are kept for a job only while this future exists to read them.
+        call.owner = weakref.ref(future)
+        for slot in call.slots:
+            slot.owner = call.owner
+        return future
 
     def optim_step(
         self,
@@ -225,13 +232,15 @@ class TrainingClient:
                                 call.fail(partial=len(call.bodies) > 1, error=e)
                                 told = call.reported
                             if told:  # too late for its future to raise
-                                warnings.warn(
+                                # Logged, not warned: `-W error` would turn a
+                                # warning into an exception mid-replay.
+                                logger.warning(
                                     "a forward_backward whose result was already "
                                     "returned was turned down when a trainer restart "
-                                    f"replayed step {at_step}; its gradients aren't in "
-                                    f"this step: {e}",
-                                    RuntimeWarning,
-                                    stacklevel=2,
+                                    "replayed step %d; its gradients aren't in this "
+                                    "step: %s",
+                                    at_step,
+                                    e,
                                 )
                     with self._lock:
                         handle = self._submit_step(params, at_step, step_data)
@@ -265,11 +274,16 @@ class TrainingClient:
                             call.on_trainer = True
                             # Its future waits on these now: the old jobs went with
                             # the trainer and may never finish.
-                            call.handles = [
+                            handles = [
                                 self._submit_data(body, len(encode(body)))
                                 for body in call.bodies
                             ]
-                            resent += [(h, call) for h in call.handles]
+                            # New slots too: an old one may hold a lost job's result.
+                            call.slots = [
+                                self._slot_for(h, call.owner) for h in handles
+                            ]
+                            call.handles = handles
+                            resent += [(h, call) for h in handles]
 
         with self._lock:
             at_step, step_data = self._step, list(self._unstepped)
@@ -499,7 +513,7 @@ class TrainingClient:
             f"/models/{self.model_id}/{op}",
             {"seq_id": self._seq, **body},
         )
-        return reply["handle"]
+        return _handle_of(reply, op)
 
     def _submit_data(self, body: Dict[str, Any], size: int) -> str:
         """Queue one forward_backward request of `size` bytes, first waiting for
@@ -520,17 +534,53 @@ class TrainingClient:
                 if not self._inflight or sum(self._inflight.values()) + size <= limit:
                     return
                 oldest = next(iter(self._inflight))
-            try:
-                result = wait_for_job(self._gw, oldest, DEFAULT_TRAIN_TIMEOUT_S)
-            except RequestFailedError:  # finished all the same; its future reports it
-                result = None
-            except APITimeoutError:  # lost (a trainer restart): stop counting it
-                result = None
+            result = self._wait_for_room(oldest)
             with self._inflight_lock:
                 self._inflight.pop(oldest, None)
                 slot = self._slots.get(oldest)
-                if slot is not None and result is not None:  # its future is still kept
+                owner = slot.owner() if slot is not None and slot.owner else None
+                if owner is not None and result is not None:  # its future is still kept
                     slot.result = result
+
+    def _wait_for_room(self, oldest: str) -> Optional[Dict[str, Any]]:
+        """The oldest request's result once it finishes, or None: it failed (its
+        future reports it), a replay retired it (a lost job), or it never
+        finished within DEFAULT_TRAIN_TIMEOUT_S."""
+        give_up = time.monotonic() + DEFAULT_TRAIN_TIMEOUT_S
+        while True:
+            try:
+                return wait_for_job(self._gw, oldest, _ROOM_POLL_S)
+            except RequestFailedError:
+                return None
+            except APITimeoutError:
+                with self._inflight_lock:
+                    retired = oldest not in self._inflight
+                if retired or time.monotonic() >= give_up:
+                    return None
+
+    def _slot_for(self, handle: str, owner: Any = None) -> "_Slot":
+        slot = _Slot()
+        slot.owner = owner
+        self._slots[handle] = slot
+        return slot
+
+    def _wait_call(
+        self, call: "_Call", deadline: Optional[float]
+    ) -> List[Dict[str, Any]]:
+        """A call's results, from its current jobs. Waits in short slices, so a
+        replay that resends the call (new jobs) is picked up mid-wait."""
+        while True:
+            handles, slots = list(call.handles), list(call.slots)
+            try:
+                return [
+                    self._wait(h, _slice(deadline), slot)
+                    for h, slot in zip(handles, slots)
+                ]
+            except APITimeoutError:
+                if call.handles != handles:
+                    continue  # resent: wait on the new jobs
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise
 
     def _submit_step(
         self, params: Dict[str, float], at_step: int, step_data: List["_Call"]
@@ -589,6 +639,22 @@ class TrainingClient:
             self._inflight.pop(handle, None)
 
 
+def _slice(deadline: Optional[float]) -> float:
+    """A short wait within the deadline, so a long wait can look around."""
+    left = _ROOM_POLL_S if deadline is None else deadline - time.monotonic()
+    return max(min(left, _ROOM_POLL_S), 0.0)
+
+
+def _handle_of(reply: Any, what: str) -> str:
+    """The job handle a submission's reply carries; an SDK error if it has none
+    (the request isn't sent again: it may have been taken)."""
+    if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
+        return reply["handle"]
+    raise PostTrainingError(
+        f"{what}: the gateway's reply has no job handle: {reply!r:.200}"
+    )
+
+
 def _deadline(timeout: Optional[float]) -> Optional[float]:
     return None if timeout is None else time.monotonic() + timeout
 
@@ -601,10 +667,13 @@ def _asdict(params: Any) -> Dict[str, float]:
     check_adam(params, "optim_step")
     if dataclasses.is_dataclass(params):
         return dataclasses.asdict(params)
-    if hasattr(params, "model_dump"):  # Tinker's pydantic AdamParams
-        return params.model_dump(exclude_none=True)
-    fields = params if isinstance(params, Mapping) else vars(params)
-    return {k: v for k, v in fields.items() if k != "type" and not k.startswith("_")}
+    if hasattr(params, "model_dump"):  # Tinker's pydantic AdamParams or a config
+        fields = params.model_dump(exclude_none=True)
+    else:
+        fields = params if isinstance(params, Mapping) else vars(params)
+    # Adam's numbers only (a config's `type` isn't one), over Adam's defaults.
+    adam = dataclasses.asdict(AdamParams())
+    return {**adam, **{k: v for k, v in fields.items() if k in adam}}
 
 
 def check_adam(params: Any, where: str) -> None:
@@ -657,6 +726,10 @@ class _Call:
 
     bodies: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     handles: List[str] = dataclasses.field(default_factory=list)
+    slots: List["_Slot"] = dataclasses.field(default_factory=list)
+    """Where each job's result goes if it's fetched before the future reads it."""
+    owner: Any = dataclasses.field(default=None, repr=False)
+    """A weak reference to the call's future."""
     failed: bool = False
     partial: bool = False
     on_trainer: bool = True
@@ -674,10 +747,11 @@ class _Call:
 class _Slot:
     """A forward_backward request's result, fetched before its future read it."""
 
-    __slots__ = ("result", "__weakref__")
+    __slots__ = ("result", "owner", "__weakref__")
 
     def __init__(self) -> None:
         self.result: Optional[Dict[str, Any]] = None
+        self.owner: Any = None  # a weak reference to the future that reads it
 
 
 def _settle(future: "APIFuture[Any]") -> None:
