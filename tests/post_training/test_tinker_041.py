@@ -12,7 +12,6 @@ from macrocosmos import post_training as tinker
 from macrocosmos.post_training import _http
 
 from .fake_gateway import FakeGateway
-from .test_post_training_client import datum
 
 MODEL = "Qwen/Qwen3-4B"
 
@@ -207,8 +206,3 @@ def test_a_save_of_a_closed_session_is_refused(gw, service, trainer):
     service._close_session(trainer.session_id)
     with pytest.raises(tinker.NotSupportedError, match="open training sessions"):
         service.create_sampling_client(model_path=saved.path)
-
-
-def test_a_training_step_still_works_after_these_changes(trainer):
-    trainer.forward_backward([datum(8)], "importance_sampling")
-    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1

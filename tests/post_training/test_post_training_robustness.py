@@ -69,13 +69,6 @@ def test_a_failed_model_create_releases_its_session_at_once(gw, service):
     assert session["state"] == "closed"
 
 
-def test_a_failed_sample_raises_request_failed(gw, service):
-    sampler = service.create_sampling_client(base_model=MODEL)
-    gw.fail_sampling = "out of retries"
-    with pytest.raises(post_training.RequestFailedError, match="out of retries"):
-        sampler.sample([1, 2, 3], num_samples=2).result()
-
-
 def test_a_failed_job_raises_with_the_trainers_reason(gw, service):
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     future = trainer.save_weights_for_sampler("x")

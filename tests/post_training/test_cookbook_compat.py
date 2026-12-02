@@ -117,7 +117,7 @@ def test_a_loss_the_trainer_lacks_is_refused_before_anything_is_sent(gw, trainer
 
 def test_a_step_still_applies_after_the_trainer_turns_a_call_down(picky, trainer):
     trainer.forward_backward([sft_datum(5)], "cross_entropy").result()
-    with pytest.raises(tinker.RequestFailedError, match="unknown loss"):
+    with pytest.raises(tinker.RequestFailedError, match="turned this request down"):
         trainer.forward_backward([bad_datum(5)], "cross_entropy").result()
     assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
     sent = json.loads(picky.calls("POST", r".*/optim_step")[-1].content)
@@ -185,12 +185,6 @@ def test_a_wait_too_short_for_a_sample_retry_times_out_and_can_carry_on(
     with pytest.raises(tinker.APITimeoutError, match="wait again to retry"):
         future.result(timeout=0.5)  # less than the 1 s before the retry
     assert len(future.result().sequences) == 1  # the retry still happens
-
-
-def test_prompt_logprobs_asked_for_positionally_are_refused(trainer):
-    sampler = trainer.save_weights_and_get_sampling_client().result()
-    with pytest.raises(tinker.NotSupportedError, match="include_prompt_logprobs"):
-        sampler.sample([1, 2], 1, tinker.SamplingParams(max_tokens=4), True)
 
 
 def test_tinker_optimizer_configs_exist_and_only_adam_trains(gw):

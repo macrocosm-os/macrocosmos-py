@@ -39,10 +39,8 @@ class FakeGateway:
         self.max_body = max_body  # bigger requests get the ingress's HTML 413
         # Prompt tokens each sample reports from the prefix cache.
         self.cached_tokens = 0
-        # Losses the trainer doesn't have, and the forward_backward bodies it turns
-        # down (by default, those asking for one of those losses).
-        self.unknown_losses = {"dro", "gspo"}
-        self.reject = lambda body: body["loss_fn"] in self.unknown_losses
+        # forward_backward bodies the trainer turns down (a test sets this).
+        self.reject = lambda body: False
         self.models = list(models)
         self.polls_until_done = polls_until_done
         self.api_key = api_key
@@ -53,7 +51,6 @@ class FakeGateway:
         self._ids = itertools.count(1)
         self._restart_next = False
         self._fail_next: List[Optional[int]] = []
-        self.fail_sampling: Optional[str] = None
         # The next sampling calls fail with these: (error, retryable flag or None).
         self.fail_next_samples: List[Any] = []
         self.pin_adapters = True  # False: samplers answer with their newest adapter
@@ -109,7 +106,6 @@ class FakeGateway:
 
     def _routes(self):
         return [
-            (r"/v1/base-models", "GET", self._base_models),
             (r"/v1/client/config", "GET", lambda _body: _ok(self.client_config)),
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
@@ -134,14 +130,6 @@ class FakeGateway:
         ]
 
     # --- sessions --------------------------------------------------------------
-
-    def _base_models(self, _body):
-        return _ok(
-            [
-                {"model_id": m, "weights_gb": 8.0, "min_vram_gb": 16.0}
-                for m in self.models
-            ]
-        )
 
     def _open(self, body):
         if body["base_model"] not in self.models:
@@ -238,7 +226,7 @@ class FakeGateway:
             # The trainer turns it down: the job fails and adds no gradients.
             self._queue(handle, None)
             self.jobs[handle].update(
-                state="failed", error=f"ValueError: unknown loss {body['loss_fn']!r}"
+                state="failed", error="ValueError: the trainer turned this request down"
             )
             return _ok({"handle": handle}, 202)
         if op == "forward_backward":
@@ -358,11 +346,6 @@ class FakeGateway:
                 if p.get("logprobs"):
                     seq["logprobs"] = [-0.5] * n
                 seqs.append(seq)
-            if self.fail_sampling:
-                results.append(
-                    {"index": i, "state": "failed", "error": self.fail_sampling}
-                )
-                continue
             if self.fail_next_samples:
                 error, retryable = self.fail_next_samples.pop(0)
                 failed = {"index": i, "state": "failed", "error": error}

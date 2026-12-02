@@ -171,10 +171,16 @@ def test_a_sampler_never_returns_samples_from_another_save(gw, monkeypatch):
 def test_prompt_logprobs_are_refused_rather_than_silently_dropped(gw):
     with client(gw) as service:
         sampler = service.create_sampling_client(base_model=MODEL)
-        with pytest.raises(
-            post_training.NotSupportedError, match="include_prompt_logprobs"
+        for call in (
+            lambda: sampler.sample([1, 2], num_samples=1, include_prompt_logprobs=True),
+            lambda: sampler.sample(
+                [1, 2], 1, types.SamplingParams(), True
+            ),  # positional
         ):
-            sampler.sample([1, 2], num_samples=1, include_prompt_logprobs=True)
+            with pytest.raises(
+                post_training.NotSupportedError, match="include_prompt_logprobs"
+            ):
+                call()
 
 
 def test_create_sampling_client_takes_tinkers_argument_order(gw):
