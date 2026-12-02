@@ -161,34 +161,14 @@ class SamplingClient:
 
     def _poll(self, handle: str, timeout: float) -> Dict[str, Any]:
         """The one prompt's result, once the gateway has it."""
-        started = time.monotonic()
-
-        def fetch() -> Dict[str, Any]:
-            reply = self._gw.request("GET", f"/sampling/{handle}")
-            waited = time.monotonic() - started
-            if (
-                reply.get("results") is None
-                and waited >= SLOW_SAMPLE_NOTICE_S
-                and not self._told_slow
-            ):
-                # The gateway only says "not finished", so this can't tell a busy
-                # sampler from one that's starting; say both, once per sampler.
-                self._told_slow = True
-                logger.warning(
-                    "sampling in session %s has waited %.0fs: if no sampler GPU was "
-                    "running, starting one takes several minutes. Still waiting, up "
-                    "to the timeout.",
-                    self.session_id,
-                    waited,
-                )
-            return reply
-
         try:
             reply = poll(
-                fetch,
+                lambda: self._gw.request("GET", f"/sampling/{handle}"),
                 lambda r: r.get("results") is not None,
                 timeout=timeout,
                 what=f"sampling {handle}",
+                slow_after=SLOW_SAMPLE_NOTICE_S,
+                on_slow=self._tell_slow,
             )
         except APITimeoutError as e:
             raise APITimeoutError(
@@ -197,6 +177,19 @@ class SamplingClient:
             ) from None
         [result] = reply["results"]
         return result
+
+    def _tell_slow(self, waited: float) -> None:
+        # The gateway only says "not finished", so this can't tell a busy sampler
+        # from one that's starting; say both, once per sampler.
+        if not self._told_slow:
+            self._told_slow = True
+            logger.warning(
+                "sampling in session %s has waited %.0fs: if no sampler GPU was "
+                "running, starting one takes several minutes. Still waiting, up to "
+                "the timeout.",
+                self.session_id,
+                waited,
+            )
 
     def _submit(self, body: Dict[str, Any]) -> str:
         # Not retried blindly: each submission is a paid sampling call. A failed

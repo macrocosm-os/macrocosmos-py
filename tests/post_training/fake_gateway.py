@@ -40,6 +40,9 @@ class FakeGateway:
         # Prompt tokens each sample reports from the prefix cache.
         self.cached_tokens = 0
         self.unknown_losses = {"dro", "gspo"}  # losses the trainer doesn't have
+        self.reject = (
+            lambda body: False
+        )  # forward_backward bodies the trainer turns down
         self.models = list(models)
         self.polls_until_done = polls_until_done
         self.api_key = api_key
@@ -167,19 +170,16 @@ class FakeGateway:
         self.sessions[sid]["state"] = "closed"
         return _ok(self.sessions[sid])
 
-    def _list_sessions(
-        self, _body
-    ):  # the real one takes ?state=open|all; this lists all
-        public = [
-            {k: v for k, v in s.items() if k != "model"} for s in self.sessions.values()
-        ]
+    # The real one takes ?state=open|all; this one lists all of them.
+    def _list_sessions(self, _body):
+        public = [_public(s) for s in self.sessions.values()]
         return _ok(sorted(public, key=lambda s: s["opened_at"], reverse=True))
 
     def _get_session(self, _body, sid):
         s = self._session(sid)
         if s is None:
             return _err(404, "session not found")
-        return _ok({k: v for k, v in s.items() if k != "model"})
+        return _ok(_public(s))
 
     def _session(self, sid) -> Optional[Dict[str, Any]]:
         return self.sessions.get(sid)
@@ -234,7 +234,9 @@ class FakeGateway:
         if handle in self.jobs:  # a reused seq_id returns the old job
             return _ok({"handle": handle}, 202)
         t = self.trainer[model_id]
-        if op == "forward_backward" and body["loss_fn"] in self.unknown_losses:
+        if op == "forward_backward" and (
+            body["loss_fn"] in self.unknown_losses or self.reject(body)
+        ):
             # The trainer turns it down: the job fails and adds no gradients.
             self._queue(handle, None)
             self.jobs[handle].update(
@@ -475,6 +477,11 @@ SAMPLE_PROMPT_FIELDS = {
     "stop",
     "stop_token_ids",
 }
+
+
+def _public(session):
+    """A session as the gateway returns it: without the fake's own `model` key."""
+    return {k: v for k, v in session.items() if k != "model"}
 
 
 def _ok(body, status=200):

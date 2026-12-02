@@ -131,3 +131,31 @@ def test_a_quick_sample_says_nothing(gw, trainer, caplog):
     with caplog.at_level("WARNING"):
         sampler.sample([1, 2, 3], num_samples=1).result()
     assert not [r for r in caplog.records if "sampler GPU" in r.getMessage()]
+
+
+def test_a_split_call_with_a_rejected_part_leaves_none_of_it_in_the_step(gw):
+    with tinker.ServiceClient(
+        api_key="test-key",
+        base_url="http://gw.test",
+        transport=gw.transport,
+        max_request_bytes=850,  # room for one of the two datums per request
+    ) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        gw.reject = lambda body: any(999 in d["tokens"] for d in body["data"])
+        bad = sft_datum(20)
+        bad = types.Datum(
+            model_input=types.ModelInput.from_ints([999] * 20),
+            loss_fn_inputs=bad.loss_fn_inputs,
+        )
+        with pytest.raises(tinker.RequestFailedError):
+            trainer.forward_backward([sft_datum(20), bad], "cross_entropy").result()
+        sent = gw.calls("POST", r".*/forward_backward")
+        assert len(sent) == 2  # split in two, and the trainer took the first part
+        assert (
+            trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+        )
+        # The client counted none of the failed call; the trainer had its first
+        # part, so it asked for a replay, and the client resent nothing of it.
+        steps = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]
+        assert [s["pending"] for s in steps] == [0, 0]
+        assert len(gw.calls("POST", r".*/forward_backward")) == 2

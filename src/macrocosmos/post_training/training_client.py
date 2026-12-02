@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from ._http import _ENVELOPE_BYTES, Gateway, encode
 from .errors import NotSupportedError, PayloadTooLargeError, RequestFailedError
-from .futures import APIFuture, ClientFuture, run_in, wait_for_job
+from .futures import APIFuture, ClientFuture, fetch_job, run_in, wait_for_job
 from .sampling_client import SamplingClient
 from .tokenizer import Tokenizer, load_tokenizer
 from .types import (
@@ -51,9 +51,9 @@ class TrainingClient:
         self._lock = threading.Lock()
         self._seq = 0  # 0 was the create job; ops count from 1 and never reuse a number
         self._step = step  # the optimizer step the next optim_step applies at
-        # forward_backward requests since the last step: {"body", "handle", "failed"}. One the
-        # trainer turned down is marked failed: it isn't part of the step.
-        self._unstepped: List[Dict[str, Any]] = []
+        self._unstepped: List[
+            _Call
+        ] = []  # forward_backward requests since the last step
         self._last_step: Optional[APIFuture[OptimStepResponse]] = None
         # forward_backward requests on the gateway, oldest first: handle -> bytes.
         self._inflight: "OrderedDict[str, int]" = OrderedDict()
@@ -94,30 +94,28 @@ class TrainingClient:
         batches = _split([datum_to_wire(d) for d in data], self._gw.max_request_bytes)
         config = dict(loss_fn_config) if loss_fn_config else None
         with self._lock:
-            sent = []
+            calls = []
             for batch, size in batches:
-                body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
                 # Recorded before sending: if the send fails after reaching the
                 # trainer, the step's count still matches; if it never reached it,
                 # optim_step's replay sends it.
-                entry: Dict[str, Any] = {"body": body, "failed": False, "handle": None}
-                self._unstepped.append(entry)
-                entry["handle"] = self._submit_data(body, size)
-                sent.append((entry, entry["handle"]))
+                request = _Call(
+                    {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}, calls
+                )
+                calls.append(request)
+                self._unstepped.append(request)
+                request.handle = self._submit_data(request.body, size)
 
         def resolve(timeout: Optional[float]) -> ForwardBackwardOutput:
             deadline = _deadline(timeout)
-            results, error = [], None
-            for entry, handle in sent:
-                try:
-                    results.append(self._wait(handle, _remaining(deadline)))
-                except RequestFailedError as e:
-                    # The trainer turned it down (a bad input, an unknown loss): it
-                    # added no gradients, so the step mustn't count it or resend it.
-                    entry["failed"] = True
-                    error = error or e
-            if error is not None:
-                raise error
+            try:
+                results = [self._wait(c.handle, _remaining(deadline)) for c in calls]
+            except RequestFailedError:
+                # The trainer turned (part of) it down: the call fails as a whole, as
+                # on Tinker, so no part of it belongs to the step. Parts it accepted
+                # make the trainer's count differ; the step's replay drops them.
+                calls[0].fail()
+                raise
             results = [self._with_logprobs(r) for r in results]
             return _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
 
@@ -181,9 +179,9 @@ class TrainingClient:
                         f"optim_step at step {at_step}: the trainer asked for the step's data {replays} times",
                         handle=handle,
                     )
-                for entry in step_data:  # turned down, even if nobody read the error
-                    if not entry["failed"] and self._job_failed(entry["handle"]):
-                        entry["failed"] = True
+                for request in step_data:  # turned down, even if nobody read the error
+                    if not request.failed and self._job_failed(request.handle):
+                        request.fail()
                 with self._lock:
                     resent = [
                         self._submit_data(body, len(encode(body)))
@@ -420,14 +418,14 @@ class TrainingClient:
 
     def _job_failed(self, handle: Optional[str]) -> bool:
         """Whether a training job has finished as failed, from one look (no waiting:
-        a call lost with a trainer may never finish)."""
+        a call lost with a trainer may never finish). Best effort: a job not yet
+        final, or a failed look, counts as not failed, and is resent."""
         if handle is None:
             return False
         try:
-            job = self._gw.request("GET", f"/training/{handle}")
-        except Exception:  # noqa: BLE001 - unknown counts as not failed: it's resent
+            return fetch_job(self._gw, handle).get("state") == "failed"
+        except Exception:  # noqa: BLE001
             return False
-        return job.get("state") == "failed"
 
     def _with_logprobs(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """A forward_backward result with its log-probs. Over the trainer's inline
@@ -494,10 +492,25 @@ def _split(
     return batches
 
 
-def _live(step_data: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The bodies of a step's forward_backward requests, less those the trainer
-    turned down."""
-    return [entry["body"] for entry in step_data if not entry["failed"]]
+@dataclasses.dataclass
+class _Call:
+    """One request of a forward_backward call. `failed`: the trainer turned it, or
+    another request of the same call, down, so it isn't part of the step."""
+
+    body: Dict[str, Any]
+    call: List["_Call"] = dataclasses.field(repr=False, compare=False)
+    """Every request of the same forward_backward call, this one included."""
+    handle: Optional[str] = None
+    failed: bool = False
+
+    def fail(self) -> None:
+        for request in self.call:
+            request.failed = True
+
+
+def _live(step_data: List[_Call]) -> List[Dict[str, Any]]:
+    """The bodies of a step's forward_backward requests, less those turned down."""
+    return [request.body for request in step_data if not request.failed]
 
 
 def _optim_metrics(raw: Optional[Dict[str, float]]) -> Dict[str, float]:

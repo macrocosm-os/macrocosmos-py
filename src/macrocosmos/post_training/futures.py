@@ -14,7 +14,7 @@ import threading
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Generator, Generic, Optional, TypeVar
+from typing import Any, Callable, Dict, Generator, Generic, Optional, TypeVar
 
 from .errors import (
     APIConnectionError,
@@ -168,18 +168,31 @@ def poll(
     *,
     timeout: Optional[float],
     what: str,
+    slow_after: Optional[float] = None,
+    on_slow: Optional[Callable[[float], None]] = None,
 ) -> Any:
-    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`."""
-    deadline = None if timeout is None else time.monotonic() + timeout
+    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`.
+    `on_slow(waited)` is called once, when the wait passes `slow_after` seconds."""
+    started = time.monotonic()
+    deadline = None if timeout is None else started + timeout
     delay = 0.2
     while True:
         reply = fetch()
         if ready(reply):
             return reply
+        waited = time.monotonic() - started
+        if on_slow is not None and slow_after is not None and waited >= slow_after:
+            on_slow(waited)
+            on_slow = None
         if deadline is not None and time.monotonic() + delay > deadline:
             raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
         time.sleep(delay)
         delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+
+def fetch_job(gateway: Any, handle: str) -> Dict[str, Any]:
+    """A training job's state now (`GET .../training/{handle}`): pending, done or failed."""
+    return gateway.request("GET", f"/training/{handle}")
 
 
 def wait_for_job(
@@ -190,7 +203,7 @@ def wait_for_job(
     Only `done` and `failed` are final; any other state keeps it waiting.
     """
     job = poll(
-        lambda: gateway.request("GET", f"/training/{handle}"),
+        lambda: fetch_job(gateway, handle),
         lambda j: j.get("state") in ("done", "failed"),
         timeout=timeout,
         what=what or handle,

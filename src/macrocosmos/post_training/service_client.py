@@ -9,10 +9,9 @@ import httpx
 from ._http import Gateway
 from .errors import NotSupportedError, RequestFailedError
 from .futures import _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
-from .rest_client import RestClient, parse_path
+from .rest_client import RestClient, model_info, parse_path
 from .sampling_client import SamplingClient
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, check_adam
-from .types import GetInfoResponse, ModelData
 
 
 class PostTrainingClient:
@@ -127,7 +126,7 @@ class PostTrainingClient:
             except RequestFailedError:
                 self._release(session_id)
                 raise
-            info = _info(self._gw.request("GET", f"/models/{created['model_id']}"))
+            info = model_info(self._gw.request("GET", f"/models/{created['model_id']}"))
             trainer = TrainingClient(
                 self._gw, session_id, info, step=result.get("step") or 0
             )
@@ -278,20 +277,6 @@ class PostTrainingClient:
             self._close_session(session_id)
         except Exception:  # noqa: BLE001 - close() and exit try again
             pass
-
-
-def _info(reply: Dict[str, Any]) -> GetInfoResponse:
-    data = reply.get("model_data") or {}
-    return GetInfoResponse(
-        model_id=reply["model_id"],
-        model_data=ModelData(
-            model_name=data.get("model_name") or reply.get("model_name"),
-            tokenizer_id=data.get("tokenizer_id"),
-        ),
-        is_lora=reply.get("is_lora", True),
-        lora_rank=reply.get("lora_rank"),
-        model_name=reply.get("model_name"),
-    )
 
 
 # Clients with sessions still open. Held strongly on purpose: a client that is

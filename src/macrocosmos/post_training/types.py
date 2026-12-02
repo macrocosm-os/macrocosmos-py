@@ -11,6 +11,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 
+from .errors import NotSupportedError
+
 LossFnType = Literal[
     "cross_entropy",
     "importance_sampling",
@@ -48,8 +50,6 @@ class _ImageNotSupported:
     making one says images aren't supported."""
 
     def __init__(self, *_: Any, **__: Any) -> None:
-        from .errors import NotSupportedError
-
         raise NotSupportedError(
             f"{type(self).__name__}: macrocosmos.post_training supports text inputs only"
         )
@@ -74,7 +74,7 @@ class ModelInput:
 
     @classmethod
     def from_ints(cls, tokens: Sequence[int]) -> "ModelInput":
-        return cls([EncodedTextChunk(list(tokens))])
+        return cls([EncodedTextChunk(tokens)])  # the chunk copies them
 
     @classmethod
     def empty(cls) -> "ModelInput":
