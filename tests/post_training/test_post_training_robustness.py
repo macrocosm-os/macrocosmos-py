@@ -199,7 +199,7 @@ def test_a_failure_that_is_not_retryable_is_not_sent_again(gw, service):
 def test_without_the_flag_a_connection_reset_counts_as_retryable(
     gw, service, no_backoff
 ):
-    # Until the gateway reports `retryable` (iota-post-training #69).
+    # A failure without the gateway's `retryable` flag, from the sampler's own setup.
     sampler = service.create_sampling_client(base_model=MODEL)
     gw.fail_next_samples = [
         ("vllm load_lora_adapter failed: Connection reset by peer", None)

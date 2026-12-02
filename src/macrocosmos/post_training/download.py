@@ -39,7 +39,9 @@ def download(path: str, output_dir: str, *, client: Optional[Any] = None) -> str
 
     for name, data in files.items():
         expected = response.sha256.get(name)
-        if expected and hashlib.sha256(data).hexdigest() != expected:
+        if not expected:
+            raise PostTrainingError(f"{path}: the gateway gave no sha256 for {name}")
+        if hashlib.sha256(data).hexdigest() != expected:
             raise PostTrainingError(f"{path}: {name} doesn't match its sha256")
     missing = set(response.sha256) - set(files)
     if missing:

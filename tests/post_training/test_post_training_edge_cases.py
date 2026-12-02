@@ -3,6 +3,7 @@
 import gc
 import json
 import math
+import time
 
 import pytest
 
@@ -69,9 +70,10 @@ def test_a_split_batch_that_fails_halfway_is_reconciled_by_the_next_step(gw):
         gw.fail_next(None, 500)  # the first request lands, the second doesn't
         with pytest.raises(post_training.InternalServerError):
             trainer.forward_backward(big, "importance_sampling")
-        # The trainer holds 1 request, the client counts 2: the trainer asks for a replay.
+        # The call failed, so none of it is part of the step, as on Tinker. The
+        # trainer holds its first request: the step's count makes it drop that.
         assert trainer.optim_step(types.AdamParams()).result().step == 1
-        assert len(gw.calls("POST", r".+/forward_backward")) == 4  # 2 tries + 2 resent
+        assert len(gw.calls("POST", r".+/forward_backward")) == 2  # nothing resent
 
 
 def test_a_replay_interrupted_by_a_timeout_resumes_without_resending_twice(gw):
@@ -138,23 +140,32 @@ def test_a_sampler_saves_unnamed_so_samplers_can_find_it(gw):
         sampler = trainer.save_weights_and_get_sampling_client(name="final").result()
         assert "/adapters/rollout-" in sampler.model_path
         named = trainer.save_weights_for_sampler("final").result()
-        with pytest.raises(post_training.NotSupportedError, match="unnamed saves"):
+        # As the cookbook's periodic checkpoints do: sampled through an unnamed
+        # save of the same weights.
+        from_named = trainer.create_sampling_client(named.path)
+        assert "/adapters/rollout-" in from_named.model_path
+        trainer.forward_backward([datum()], "importance_sampling")
+        trainer.optim_step(types.AdamParams()).result()
+        with pytest.raises(
+            post_training.NotSupportedError, match="weights have changed"
+        ):
             trainer.create_sampling_client(named.path)
 
 
-def test_a_sampler_that_answers_with_another_adapter_warns(gw):
-    gw.pin_adapters = False
+def test_a_sampler_never_returns_samples_from_another_save(gw, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    gw.pin_adapters = False  # the fake answers with the session's newest save
     with client(gw) as service:
         trainer = service.create_lora_training_client(base_model=MODEL).result()
         old = trainer.save_weights_and_get_sampling_client().result()
         for _ in range(3):
             trainer.forward_backward([datum()], "importance_sampling")
             trainer.optim_step(types.AdamParams()).result()
-        with pytest.warns(
-            UserWarning, match=f"asked for adapter version {old.version}, got"
-        ):
-            response = old.sample([1, 2], num_samples=2).result()
-        assert response.policy_version != old.version
+        trainer.save_weights_for_sampler().result()
+        with pytest.raises(post_training.RequestFailedError, match="answered"):
+            old.sample([1, 2], num_samples=2).result()
+        # Not sent again: the newer save would answer again.
+        assert len(gw.calls("POST", r".+/sampling")) == 1
 
 
 def test_prompt_logprobs_are_refused_rather_than_silently_dropped(gw):

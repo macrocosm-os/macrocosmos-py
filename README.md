@@ -170,7 +170,7 @@ A complete loop is in [`examples/post_training_loop.py`](examples/post_training_
 
 A session takes three settings from you: the base model, the LoRA rank (`rank=`) and the longest completion you'll sample (`max_output_tokens=`). How many GPUs serve it is up to the platform.
 
-Every call returns a future, as on Tinker: `.result()` waits for it, `await` and `.coroutine()` do the same from async code. A request the gateway turns away (429, 503) is sent again, and a sample that fails on the platform's side (a sampler restarting) is sampled again, up to 3 times; `RequestFailedError.retryable` tells you which kind a failure was.
+Every call returns a future, as on Tinker: `.result()` waits for it, `await` and `.coroutine()` do the same from async code. A request the gateway turns away (429, 503) is sent again, up to 4 times, and a sample that fails on the platform's side (a sampler restarting) is sampled again, up to 3 times; `RequestFailedError.retryable` tells you which kind a failure was.
 
 As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches are split for you), with up to 50 MiB of a session's data queued at once; past that, `forward_backward` waits for earlier requests to finish. The gateway sets both limits, and the client reads them on first use. Override them with `mc.PostTrainingClient(max_request_bytes=..., max_inflight_bytes=...)` or `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` / `MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES` (`0` turns off the in-flight limit).
 

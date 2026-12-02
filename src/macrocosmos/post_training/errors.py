@@ -79,8 +79,10 @@ class NotSupportedError(PostTrainingError, NotImplementedError):
     """A Tinker feature Macrocosmos doesn't offer yet."""
 
 
-class RequestFailedError(APIError):
-    """A queued job (training op or sampling request) finished in failure."""
+class RequestFailedError(PostTrainingError):
+    """A queued job (training op or sampling request) finished in failure. As on
+    Tinker, this is not an `APIError`: the request reached the platform, and
+    the job itself failed."""
 
     def __init__(
         self, message: str, *, handle: Optional[str] = None, retryable: bool = False
@@ -90,6 +92,10 @@ class RequestFailedError(APIError):
         self.retryable = retryable
         """True when the failure was on the platform's side (a sampler restarting,
         a connection reset), so sending the same request again can work."""
+        self.request_id = handle or ""
+        """Tinker's name for the job's id (`handle`)."""
+        self.category = "server" if retryable else "unknown"
+        """Tinker's `RequestErrorCategory` value: `server` when retryable."""
 
 
 _BY_STATUS = {

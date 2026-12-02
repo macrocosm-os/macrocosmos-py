@@ -101,7 +101,9 @@ def test_api_error_catches_gateway_errors_but_not_unsupported_features(gw, servi
     gw.fail_next(422)
     with pytest.raises(tinker.APIError):
         service.create_lora_training_client(base_model=MODEL)
-    assert issubclass(tinker.RequestFailedError, tinker.APIError)
+    # As on Tinker: a job that failed isn't an error talking to the gateway.
+    assert not issubclass(tinker.RequestFailedError, tinker.APIError)
+    assert issubclass(tinker.RequestFailedError, tinker.TinkerError)
     assert issubclass(tinker.APIConnectionError, tinker.APIError)
     assert not issubclass(tinker.NotSupportedError, tinker.APIError)
 

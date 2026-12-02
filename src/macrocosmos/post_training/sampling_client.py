@@ -6,7 +6,6 @@ import logging
 import re
 import time
 import uuid
-import warnings
 from typing import Any, Dict, Generator, NoReturn, Optional
 
 from ._http import Gateway, encode
@@ -28,8 +27,8 @@ SLOW_SAMPLE_NOTICE_S = 30.0
 #: How many times a sample that failed with a retryable error is sent again.
 SAMPLE_RETRIES = 3
 _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
-# Until the gateway reports `retryable` (iota-post-training #69), these errors from
-# a sampler's own infrastructure are treated as retryable.
+# When the gateway doesn't say whether a failure is `retryable`, these errors from a
+# sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
@@ -62,7 +61,6 @@ class SamplingClient:
         """Which save this sampler samples (`adapters/rollout-{version}`), or None for
         the session's newest; `SampleResponse.policy_version` says which answered."""
         self._tokenizer_id = tokenizer_id or base_model
-        self._warned_version = False
         self._told_slow = False
 
     def sample(
@@ -70,14 +68,31 @@ class SamplingClient:
         prompt: Any,
         num_samples: int = 1,
         sampling_params: Optional[SamplingParams] = None,
+        include_prompt_logprobs: bool = False,
+        topk_prompt_logprobs: int = 0,
+        topk_sample_logprobs: int = 0,
+        target_prompt_logprobs: Any = None,
+        prompt_alt_tokens_k: int = 0,
+        prompt_logprobs_last_n: Optional[int] = None,
         **tinker_options: Any,
     ) -> APIFuture[SampleResponse]:
         """Sample `num_samples` completions of `prompt`, a `ModelInput` or token ids.
 
         Each sequence comes back with its tokens' logprobs, which RL losses need.
+        Tinker's prompt-logprob options aren't supported yet and raise
+        `NotSupportedError`.
         """
+        asked = {
+            "include_prompt_logprobs": include_prompt_logprobs,
+            "topk_prompt_logprobs": topk_prompt_logprobs,
+            "topk_sample_logprobs": topk_sample_logprobs,
+            "target_prompt_logprobs": target_prompt_logprobs is not None,
+            "prompt_alt_tokens_k": prompt_alt_tokens_k,
+            "prompt_logprobs_last_n": prompt_logprobs_last_n is not None,
+            **tinker_options,
+        }
         unsupported = [
-            k for k, v in tinker_options.items() if v and k != "record_stability_info"
+            k for k, v in asked.items() if v and k != "record_stability_info"
         ]
         if unsupported:
             raise NotSupportedError(
@@ -114,16 +129,20 @@ class SamplingClient:
         prompt: Any,
         num_samples: int = 1,
         sampling_params: Optional[SamplingParams] = None,
+        *args: Any,
         **kw: Any,
     ) -> SampleResponse:
         # Submitting is a blocking HTTP call: keep it off the event loop.
         future = await run_in(
-            _WAITERS, self.sample, prompt, num_samples, sampling_params, **kw
+            _WAITERS, self.sample, prompt, num_samples, sampling_params, *args, **kw
         )
         return await future
 
     def compute_logprobs(self, *_: Any, **__: Any) -> NoReturn:
         raise NotSupportedError("compute_logprobs is not supported yet")
+
+    async def compute_logprobs_async(self, *args: Any, **kwargs: Any) -> NoReturn:
+        self.compute_logprobs(*args, **kwargs)
 
     def get_tokenizer(self) -> Tokenizer:
         """The base model's tokenizer, loaded locally from the Hugging Face Hub."""
@@ -207,48 +226,53 @@ class SamplingClient:
         self, body: Dict[str, Any], attempt: Dict[str, Any], timeout: Optional[float]
     ) -> SampleResponse:
         """Wait for the sample. A retryable failure is sent again, up to
-        `SAMPLE_RETRIES` times with backoff, within the caller's timeout. Each
-        submission writes its own results, so a retry never mixes with the failed one."""
+        `SAMPLE_RETRIES` times with backoff. Each submission writes its own
+        results, so a retry never mixes with the failed one. A retry the caller's
+        timeout leaves no room for is a timeout: waiting again carries on.
+        Samples from another save than this sampler's are an error, never returned."""
         deadline = time.monotonic() + (
             DEFAULT_SAMPLE_TIMEOUT_S if timeout is None else timeout
         )
         while True:
             handle = attempt["handle"]
             result = self._poll(handle, max(deadline - time.monotonic(), 0.0))
-            if result.get("state") == "done":
-                break
-            retryable = _retryable(result)
-            pause = _RETRY_BACKOFF_S * 2 ** attempt["retries"]
-            if (
-                not retryable
-                or attempt["retries"] >= SAMPLE_RETRIES
-                or time.monotonic() + pause > deadline
+            policy_version = result.get("policy_version")
+            if result.get("state") != "done":
+                error, retryable = result.get("error"), _retryable(result)
+            elif self.version is not None and policy_version not in (
+                None,
+                self.version,
             ):
+                # A sampler serves the newest save it has loaded, so this one won't
+                # come back: fail now rather than pay for retries.
+                error = (
+                    f"save {self.version} was asked for, save {policy_version} "
+                    "answered (samplers serve a session's newest save); sample with "
+                    "a sampler for the newest save"
+                )
+                retryable = False
+            else:
+                break
+            if not retryable or attempt["retries"] >= SAMPLE_RETRIES:
                 tries = (
                     f" after {attempt['retries'] + 1} tries"
                     if attempt["retries"]
                     else ""
                 )
                 raise RequestFailedError(
-                    f"sampling failed{tries}: {result.get('error')}",
+                    f"sampling failed{tries}: {error}",
                     handle=handle,
                     retryable=retryable,
+                )
+            pause = _RETRY_BACKOFF_S * 2 ** attempt["retries"]
+            if time.monotonic() + pause > deadline:
+                raise APITimeoutError(
+                    f"sampling {handle} failed ({error}) and is due to be retried in "
+                    f"{pause:g}s, after this wait's timeout; wait again to retry it"
                 )
             time.sleep(pause)
             attempt["retries"] += 1
             attempt["handle"] = self._submit(body)
-        policy_version = result.get("policy_version")
-        if (
-            self.version is not None
-            and policy_version is not None
-            and policy_version != self.version
-            and not self._warned_version
-        ):
-            self._warned_version = True
-            warnings.warn(
-                f"asked for adapter version {self.version}, got samples from version {policy_version}",
-                stacklevel=4,
-            )
         return SampleResponse(
             sequences=[
                 SampledSequence(

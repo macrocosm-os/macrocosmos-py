@@ -60,7 +60,10 @@ from .sampling_client import SamplingClient
 from .service_client import PostTrainingClient, ServiceClient
 from .training_client import TrainingClient
 from .types import (
+    AdamOptimizerConfig,
     AdamParams,
+    DimuonOptimizerConfig,
+    DimuonParams,
     Datum,
     EncodedTextChunk,
     ForwardBackwardOutput,
@@ -92,7 +95,10 @@ __all__ = [
     "APIFuture",
     "compat",
     "types",
+    "AdamOptimizerConfig",
     "AdamParams",
+    "DimuonOptimizerConfig",
+    "DimuonParams",
     "Datum",
     "EncodedTextChunk",
     "ForwardBackwardOutput",

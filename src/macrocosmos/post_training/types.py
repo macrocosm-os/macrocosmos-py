@@ -189,6 +189,31 @@ class AdamParams:
     grad_clip_norm: float = 0.0
 
 
+class _OptimizerConfig:
+    """Tinker's optimizer configs, by name. Only Adam trains here; a Dimuon one is
+    refused with `NotSupportedError` where it's used."""
+
+    type: str = ""
+
+    def __init__(self, **fields: Any) -> None:
+        self.__dict__.update(fields)
+
+
+class AdamOptimizerConfig(_OptimizerConfig):
+    type = "adamw"
+
+
+class DimuonOptimizerConfig(_OptimizerConfig):
+    type = "dimuon"
+
+
+class DimuonParams(_OptimizerConfig):
+    type = "dimuon"
+
+
+OptimizerConfig = Union[AdamOptimizerConfig, DimuonOptimizerConfig]
+
+
 @dataclass(frozen=True)
 class SamplingParams:
     max_tokens: Optional[int] = None

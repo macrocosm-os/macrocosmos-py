@@ -36,6 +36,7 @@ _TRANSIENT = (APITimeoutError, APIConnectionError, InternalServerError, RateLimi
 
 # Awaited futures wait in these threads. Waiting is mostly sleeping between
 # polls, so a generous pool lets many samples be gathered at once.
+_FUTURE_LOCK = threading.Lock()  # makes each APIFuture's .future() once
 _WAITERS = ThreadPoolExecutor(
     max_workers=128, thread_name_prefix="macrocosmos-post-training"
 )
@@ -62,6 +63,7 @@ class APIFuture(Generic[T]):
         self._lock = threading.Lock()
         self._value: Any = _NOT_YET
         self._error: Optional[Exception] = None
+        self._concurrent: Optional["concurrent.futures.Future[T]"] = None
 
     @classmethod
     def completed(cls, value: T, *, label: str = "") -> "APIFuture[T]":
@@ -110,8 +112,12 @@ class APIFuture(Generic[T]):
         return await self.result_async()
 
     def future(self) -> "concurrent.futures.Future[T]":
-        """Tinker's: a `concurrent.futures.Future` that resolves in the background."""
-        return _WAITERS.submit(self.result)
+        """Tinker's: a `concurrent.futures.Future` that resolves in the background;
+        the same one on every call."""
+        with _FUTURE_LOCK:
+            if self._concurrent is None:
+                self._concurrent = _WAITERS.submit(self.result)
+            return self._concurrent
 
     def then(self, fn: Callable[[T], U], *, label: str = "") -> "APIFuture[U]":
         """A future of `fn(result)`, resolved when it's asked for."""

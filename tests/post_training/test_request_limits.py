@@ -120,7 +120,7 @@ def test_sending_waits_while_the_in_flight_limit_is_full():
         assert not worker.is_alive()
         assert len(gw.calls("POST", r".+/forward_backward")) == 6
         assert len(outcome["out"].loss_fn_outputs) == 6
-        assert trainer._inflight == {} and trainer._finished == {}
+        assert trainer._inflight == {}
 
 
 def test_no_in_flight_limit_sends_everything_at_once():

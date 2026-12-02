@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
-from typing import Any, Dict, List, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar
 from urllib.parse import quote
 
 from ._http import Gateway
 from .errors import NotSupportedError
-from .futures import APIFuture
+from .futures import _WAITERS, APIFuture, run_in
 from .types import (
     Checkpoint,
     CheckpointsListResponse,
@@ -20,6 +21,8 @@ from .types import (
     ModelData,
     TrainingRun,
 )
+
+T = TypeVar("T")
 
 MC_SCHEME = "mc://"
 MODEL_ID_SUFFIX = "-m0"  # a session's one model: f"{session_id}-m0"
@@ -40,10 +43,10 @@ class RestClient:
         return APIFuture.completed(response, label="list_checkpoints")
 
     def get_external_weights_urls(
-        self, path: str
+        self, tinker_path: str
     ) -> APIFuture[ExternalWeightsUrlsResponse]:
         """Signed download URLs, one per file, for a saved adapter's `mc://` path."""
-        model_id, checkpoint_id = parse_path(path)
+        model_id, checkpoint_id = parse_path(tinker_path)
         reply = self._get(
             f"/models/{quote(model_id, safe='')}/checkpoints/{quote(checkpoint_id, safe='/')}/download_urls"
         )
@@ -121,28 +124,37 @@ class RestClient:
     def _session(self, session_id: str) -> Dict[str, Any]:
         return self._get(f"/sessions/{quote(session_id, safe='')}")
 
+    # Async forms: the request runs in a worker thread, off the event loop.
+
     async def list_checkpoints_async(
         self, training_run_id: str
     ) -> CheckpointsListResponse:
-        return await self.list_checkpoints(training_run_id)
+        return await self._off_loop(self.list_checkpoints, training_run_id)
 
     async def get_external_weights_urls_async(
-        self, path: str
+        self, tinker_path: str
     ) -> ExternalWeightsUrlsResponse:
-        return await self.get_external_weights_urls(path)
+        return await self._off_loop(self.get_external_weights_urls, tinker_path)
 
     async def list_sessions_async(
         self, limit: int = 20, offset: int = 0, **kw: Any
     ) -> ListSessionsResponse:
-        return await self.list_sessions(limit, offset, **kw)
+        return await self._off_loop(self.list_sessions, limit, offset, **kw)
 
     async def get_session_async(self, session_id: str, **kw: Any) -> GetSessionResponse:
-        return await self.get_session(session_id, **kw)
+        return await self._off_loop(self.get_session, session_id, **kw)
 
     async def get_training_run_async(
         self, training_run_id: str, **kw: Any
     ) -> TrainingRun:
-        return await self.get_training_run(training_run_id, **kw)
+        return await self._off_loop(self.get_training_run, training_run_id, **kw)
+
+    @staticmethod
+    async def _off_loop(
+        call: Callable[..., "APIFuture[T]"], *args: Any, **kw: Any
+    ) -> T:
+        future = await run_in(_WAITERS, call, *args, **kw)
+        return future.result()
 
     # The rest of Tinker's RestClient (publishing, deleting).
 
@@ -228,9 +240,15 @@ def _newest(times: List[Optional[datetime]]) -> Optional[datetime]:
     return max(known) if known else None
 
 
+_FRACTION = re.compile(r"\.(\d+)")
+
+
 def _when(value: Any) -> Optional[datetime]:
     if value is None:
         return None
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value, timezone.utc)
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    text = str(value).replace("Z", "+00:00")
+    # Python before 3.11 parses only 3 or 6 fractional digits: make it 6.
+    text = _FRACTION.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), text, count=1)
+    return datetime.fromisoformat(text)

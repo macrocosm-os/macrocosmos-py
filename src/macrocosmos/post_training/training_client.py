@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import warnings
+import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
@@ -31,6 +32,8 @@ from .types import (
 #: How long `.result()` waits for a training op when no timeout is given.
 DEFAULT_TRAIN_TIMEOUT_S = 1800.0
 _MAX_REPLAYS = 3
+#: The losses the trainer has. Tinker's dro, gspo and stable_reinforce aren't yet.
+SUPPORTED_LOSSES = frozenset({"cross_entropy", "importance_sampling", "ppo", "cispo"})
 _ROLLOUT_PATH = re.compile(r"mc://(?P<model_id>[^/]+)/adapters/rollout-(?P<n>\d+)")
 
 
@@ -56,13 +59,24 @@ class TrainingClient:
         self._last_step: Optional[APIFuture[OptimStepResponse]] = None
         # forward_backward requests on the gateway, oldest first: handle -> bytes.
         self._inflight: "OrderedDict[str, int]" = OrderedDict()
-        # Results fetched while waiting for room, until their future reads them.
-        self._finished: Dict[str, Dict[str, Any]] = {}
+        # Where a result fetched while making room goes: the slot its future reads.
+        # Weak, so a future nobody kept doesn't keep its result.
+        self._slots: "weakref.WeakValueDictionary[str, _Slot]" = (
+            weakref.WeakValueDictionary()
+        )
         self._inflight_lock = threading.Lock()
         self._submitter = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="macrocosmos-post-training-submit"
         )
+        # Settles each optim_step in the background, in order, so a step nobody
+        # waits on is still replayed if needed and then lets go of its data.
+        self._settler = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="macrocosmos-post-training-steps"
+        )
         self._warned_state = False
+        # Named saves, by path, and the step each was made at: sampled through an
+        # unnamed save of the same weights (samplers load unnamed saves only).
+        self._named_saves: Dict[str, int] = {}
 
     @property
     def model_id(self) -> str:
@@ -90,28 +104,42 @@ class TrainingClient:
         """
         if not data:
             raise ValueError("forward_backward needs at least one Datum")
+        if loss_fn not in SUPPORTED_LOSSES:
+            raise NotSupportedError(
+                f"loss_fn {loss_fn!r} is not supported yet; "
+                f"use one of {', '.join(sorted(SUPPORTED_LOSSES))}"
+            )
         batches = _split([datum_to_wire(d) for d in data], self._gw.max_request_bytes)
         config = dict(loss_fn_config) if loss_fn_config else None
         call = _Call()
+        slots: List[_Slot] = []
         with self._lock:
             self._unstepped.append(call)
-            for batch, size in batches:
-                body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
-                # Recorded before sending: if the send fails after reaching the
-                # trainer, the step's count still matches; if it never reached it,
-                # optim_step's replay sends it.
-                call.bodies.append(body)
-                call.handles.append(self._submit_data(body, size))
+            try:
+                for batch, size in batches:
+                    body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
+                    call.bodies.append(body)
+                    call.handles.append(self._submit_data(body, size))
+                    slots.append(_Slot())
+                    self._slots[call.handles[-1]] = slots[-1]
+            except BaseException:
+                # Not sent whole: the call fails, as on Tinker, and none of it is
+                # part of the step (the step drops any part that reached the trainer).
+                call.fail(partial=True)
+                raise
 
         def resolve(timeout: Optional[float]) -> ForwardBackwardOutput:
             deadline = _deadline(timeout)
             try:
-                results = [self._wait(h, _remaining(deadline)) for h in call.handles]
+                results = [
+                    self._wait(h, _remaining(deadline), slot)
+                    for h, slot in zip(call.handles, slots)
+                ]
             except RequestFailedError:
                 # The trainer turned (part of) it down: the call fails as a whole, as
                 # on Tinker, so no part of it belongs to the step. Parts it accepted
                 # make the trainer's count differ; the step's replay drops them.
-                call.failed = True
+                call.fail(partial=len(call.handles) > 1)
                 raise
             results = [self._with_logprobs(r) for r in results]
             return _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
@@ -135,7 +163,7 @@ class TrainingClient:
         params = _asdict(adam_params or optim_params or AdamParams())
         with self._lock:
             at_step, step_data = self._step, list(self._unstepped)
-            handle = self._submit_step(params, at_step, _live(step_data))
+            handle = self._submit_step(params, at_step, step_data)
             # Only now has the trainer got the step, so only now move on.
             self._step, self._unstepped = at_step + 1, []
             previous = self._last_step
@@ -161,7 +189,7 @@ class TrainingClient:
                     for h in resent:
                         self._wait(h, _remaining(deadline))
                     with self._lock:
-                        handle = self._submit_step(params, at_step, _live(step_data))
+                        handle = self._submit_step(params, at_step, step_data)
                     resent = None
                 result = self._wait(handle, _remaining(deadline))
                 if not result.get("replay"):
@@ -176,9 +204,15 @@ class TrainingClient:
                         f"optim_step at step {at_step}: the trainer asked for the step's data {replays} times",
                         handle=handle,
                     )
-                for call in step_data:  # turned down, even if nobody read the error
+                for call in step_data:
                     if not call.failed and any(map(self._job_failed, call.handles)):
-                        call.failed = True
+                        # Turned down, even if nobody read the error.
+                        call.fail(partial=len(call.handles) > 1)
+                    # The trainer dropped what it had of the step; its original
+                    # requests no longer count towards the in-flight limit.
+                    call.on_trainer = False
+                    for h in call.handles:
+                        self._done(h)
                 with self._lock:
                     resent = [
                         self._submit_data(body, len(encode(body)))
@@ -189,6 +223,7 @@ class TrainingClient:
             resolve, label=f"optim_step(step {at_step})"
         )
         self._last_step = future
+        self._settler.submit(_settle, future)
         return future
 
     # --- weights --------------------------------------------------------------------
@@ -199,9 +234,12 @@ class TrainingClient:
         """Save the adapter so it can be sampled from. Resolves to its `mc://` path."""
         with self._lock:
             handle = self._submit("save_weights_for_sampler", {"name": name})
+            at_step = self._step
 
         def resolve(timeout: Optional[float]) -> SaveWeightsForSamplerResponse:
             result = self._wait(handle, timeout)
+            if name is not None:
+                self._named_saves[result["path"]] = at_step
             return SaveWeightsForSamplerResponse(
                 path=result["path"], version=result.get("version")
             )
@@ -209,14 +247,20 @@ class TrainingClient:
         return APIFuture(resolve, label=f"save_weights_for_sampler({name or ''})")
 
     def save_weights_and_get_sampling_client(
-        self, name: Optional[str] = None, **_: Any
+        self, name: Optional[str] = None, *, kind: str = "snapshot", **_: Any
     ) -> APIFuture[SamplingClient]:
         """Save the adapter and return a sampler for exactly that save.
 
         Samplers find a session's adapters by save (`adapters/rollout-{n}`), so
         this save is always unnamed: `name` is accepted, as on Tinker, but not
         used. To keep a named copy too, call `save_weights_for_sampler(name)`.
+        Only `kind="snapshot"` is supported, not an `inflight` sampler that
+        follows later saves.
         """
+        if kind != "snapshot":
+            raise NotSupportedError(
+                f"kind={kind!r} samplers aren't supported yet; use kind='snapshot'"
+            )
         saved = self.save_weights_for_sampler()
         return ClientFuture(
             lambda timeout: self.create_sampling_client(saved.result(timeout).path),
@@ -226,8 +270,20 @@ class TrainingClient:
     def create_sampling_client(
         self, model_path: Optional[str] = None, **_: Any
     ) -> SamplingClient:
-        """A sampler for one of this session's unnamed saves (`model_path`, as
-        `save_weights_for_sampler()` returns it), or for its newest save."""
+        """A sampler for one of this session's saves (`model_path`, as
+        `save_weights_for_sampler()` returns it), or for its newest save.
+
+        Samplers load unnamed saves only. A named save of this client is sampled
+        through an unnamed save of the same weights, made now, if no
+        `optim_step` was sent since; otherwise this raises `NotSupportedError`.
+        """
+        if model_path in self._named_saves:
+            if self._named_saves[model_path] != self._step:
+                raise NotSupportedError(
+                    f"can't sample {model_path!r}: it's a named save, and the weights "
+                    "have changed since; sample an unnamed save instead"
+                )
+            model_path = self.save_weights_for_sampler().result().path
         return SamplingClient(
             self._gw,
             self.session_id,
@@ -249,11 +305,19 @@ class TrainingClient:
         return int(match["n"])
 
     def save_weights_external(
-        self, name: str, ttl_seconds: Optional[float] = None, **_: Any
+        self,
+        name: str,
+        ttl_seconds: Optional[float] = None,
+        age_encryption_recipients: Optional[List[str]] = None,
     ) -> APIFuture[SaveWeightsExternalResponse]:
         """Save the adapter to download it. Every saved adapter is already a
         standard PEFT adapter, so this is `save_weights_for_sampler` under
-        Tinker's name; download it with `post_training.download(path, dir)`."""
+        Tinker's name; download it with `post_training.download(path, dir)`.
+        Encrypted exports (`age_encryption_recipients`) aren't supported yet."""
+        if age_encryption_recipients:
+            raise NotSupportedError(
+                "encrypted exports (age_encryption_recipients) are not supported yet"
+            )
         return self.save_weights_for_sampler(name).then(
             lambda saved: SaveWeightsExternalResponse(path=saved.path),
             label=f"save_weights_external({name})",
@@ -347,6 +411,19 @@ class TrainingClient:
 
     load_state_with_optimizer = load_state
 
+    async def forward_async(self, *args: Any, **kwargs: Any) -> NoReturn:
+        self.forward(*args, **kwargs)
+
+    async def forward_backward_custom_async(
+        self, *args: Any, **kwargs: Any
+    ) -> NoReturn:
+        self.forward_backward_custom(*args, **kwargs)
+
+    async def load_state_async(self, *args: Any, **kwargs: Any) -> NoReturn:
+        self.load_state(*args, **kwargs)
+
+    load_state_with_optimizer_async = load_state_async
+
     def __repr__(self) -> str:
         return f"TrainingClient(model_id={self.model_id!r}, step={self._step})"
 
@@ -385,22 +462,32 @@ class TrainingClient:
             except RequestFailedError:  # finished all the same; its future reports it
                 result = None
             with self._inflight_lock:
-                # Not if its own future already read it meanwhile.
-                if self._inflight.pop(oldest, None) is not None and result is not None:
-                    self._finished[oldest] = result
+                self._inflight.pop(oldest, None)
+                slot = self._slots.get(oldest)
+                if slot is not None and result is not None:  # its future is still kept
+                    slot.result = result
 
     def _submit_step(
-        self, params: Dict[str, float], at_step: int, step_data: List[Any]
+        self, params: Dict[str, float], at_step: int, step_data: List["_Call"]
     ) -> str:
+        """Submit the step with the number of forward_backward requests it holds.
+        When a failed call may have left part of itself on the trainer, the number
+        sent can't match the trainer's, so it asks for the step's data again,
+        dropping what it had, and only the calls that didn't fail are resent."""
+        pending = len(_live(step_data))
+        stray = [c for c in step_data if c.failed and c.partial and c.on_trainer]
+        if stray:
+            pending += sum(len(c.bodies) for c in stray) + 1
         return self._submit(
             "optim_step",
-            {"adam_params": params, "at_step": at_step, "pending": len(step_data)},
+            {"adam_params": params, "at_step": at_step, "pending": pending},
         )
 
-    def _wait(self, handle: str, timeout: Optional[float]) -> Dict[str, Any]:
-        with self._inflight_lock:
-            if handle in self._finished:
-                return self._finished.pop(handle)
+    def _wait(
+        self, handle: str, timeout: Optional[float], slot: Optional["_Slot"] = None
+    ) -> Dict[str, Any]:
+        if slot is not None and slot.result is not None:
+            return slot.result
         try:
             result = wait_for_job(
                 self._gw,
@@ -433,7 +520,6 @@ class TrainingClient:
     def _done(self, handle: str) -> None:
         with self._inflight_lock:
             self._inflight.pop(handle, None)
-            self._finished.pop(handle, None)
 
 
 def _deadline(timeout: Optional[float]) -> Optional[float]:
@@ -453,8 +539,12 @@ def _asdict(params: Any) -> Dict[str, float]:
 
 def check_adam(params: Any, where: str) -> None:
     """Refuse optimizers other than Adam (Tinker's `DimuonParams`, a Dimuon
-    `OptimizerConfig`) rather than train with Adam without saying so."""
-    kind = getattr(params, "type", None)
+    `OptimizerConfig`, or a dict saying so) rather than train with Adam without
+    saying so."""
+    if isinstance(params, Mapping):
+        kind = params.get("type")
+    else:
+        kind = getattr(params, "type", None)
     if kind not in (None, "adam", "adamw"):
         raise NotSupportedError(
             f"{where}: only Adam is supported, not {kind!r} ({type(params).__name__})"
@@ -490,12 +580,36 @@ def _split(
 @dataclasses.dataclass
 class _Call:
     """One forward_backward call: its requests (a big batch is split into several)
-    and their jobs. `failed`: the trainer turned one of them down, so none of the
-    call is part of the step."""
+    and their jobs. `failed`: it wasn't sent whole, or the trainer turned part of it
+    down, so none of it is part of the step. `partial`: part of it may still be on
+    the trainer. `on_trainer`: sent since the trainer last dropped the step's data."""
 
     bodies: List[Dict[str, Any]] = dataclasses.field(default_factory=list)
     handles: List[str] = dataclasses.field(default_factory=list)
     failed: bool = False
+    partial: bool = False
+    on_trainer: bool = True
+
+    def fail(self, *, partial: bool) -> None:
+        self.failed = True
+        self.partial = self.partial or partial
+
+
+class _Slot:
+    """A forward_backward request's result, fetched before its future read it."""
+
+    __slots__ = ("result", "__weakref__")
+
+    def __init__(self) -> None:
+        self.result: Optional[Dict[str, Any]] = None
+
+
+def _settle(future: "APIFuture[Any]") -> None:
+    """Resolve a future in the background; its caller still sees the outcome."""
+    try:
+        future.result()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _live(step_data: List[_Call]) -> List[Dict[str, Any]]:
@@ -519,13 +633,17 @@ def _merge(
     results: List[Dict[str, Any]], *, batches: List[List[Dict[str, Any]]], loss_fn: str
 ) -> ForwardBackwardOutput:
     """One `ForwardBackwardOutput` from the results of a split batch."""
-    sizes = [len(b) for b in batches]
+    # The trainer's means are per trained token: weight each request's by its
+    # `weight:sum`, or by its datums when it doesn't say.
+    shares = [(r.get("metrics") or {}).get("weight:sum") for r in results]
+    if any(w is None for w in shares) or not sum(shares):
+        shares = [len(b) for b in batches]
+    total = sum(shares)
     metrics: Dict[str, float] = {}
-    total = sum(sizes)
-    for result, n in zip(results, sizes):
+    for result, share in zip(results, shares):
         for key, value in (result.get("metrics") or {}).items():
-            if key.endswith(":mean"):  # weight each request's mean by its datums
-                metrics[key] = metrics.get(key, 0.0) + value * n / total
+            if key.endswith(":mean"):
+                metrics[key] = metrics.get(key, 0.0) + value * share / total
             elif key.endswith(":max"):
                 metrics[key] = max(metrics.get(key, value), value)
             elif key.endswith(":min"):

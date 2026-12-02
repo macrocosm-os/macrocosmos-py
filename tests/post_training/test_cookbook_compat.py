@@ -1,5 +1,6 @@
 """What the Tinker cookbook reads from responses and types, on our client."""
 
+import dataclasses
 import json
 import time
 
@@ -90,28 +91,46 @@ def test_optim_step_reports_the_grad_norm_under_tinkers_name_too(trainer):
     assert metrics["unclipped_grad_l2:mean"] == metrics["grad_norm:mean"] == 0.42
 
 
-def test_a_step_still_applies_after_the_trainer_turns_a_call_down(gw, trainer):
+BAD = 999  # a token the fake trainer turns down
+
+
+def bad_datum(n_tokens: int) -> types.Datum:
+    return types.Datum(
+        model_input=types.ModelInput.from_ints([BAD] * n_tokens),
+        loss_fn_inputs=sft_datum(n_tokens).loss_fn_inputs,
+    )
+
+
+@pytest.fixture
+def picky(gw):
+    """The fake trainer turns down any request holding the BAD token."""
+    gw.reject = lambda body: any(BAD in d["tokens"] for d in body["data"])
+    return gw
+
+
+@pytest.mark.parametrize("loss", ["dro", "gspo", "stable_reinforce", "nonsense"])
+def test_a_loss_the_trainer_lacks_is_refused_before_anything_is_sent(gw, trainer, loss):
+    with pytest.raises(tinker.NotSupportedError, match="not supported yet"):
+        trainer.forward_backward([datum(5)], loss)
+    assert gw.calls("POST", r".*/forward_backward") == []
+
+
+def test_a_step_still_applies_after_the_trainer_turns_a_call_down(picky, trainer):
     trainer.forward_backward([sft_datum(5)], "cross_entropy").result()
     with pytest.raises(tinker.RequestFailedError, match="unknown loss"):
-        trainer.forward_backward([datum(5)], "dro").result()
+        trainer.forward_backward([bad_datum(5)], "cross_entropy").result()
     assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
-    sent = json.loads(gw.calls("POST", r".*/optim_step")[-1].content)
+    sent = json.loads(picky.calls("POST", r".*/optim_step")[-1].content)
     assert sent["pending"] == 1  # the turned-down call isn't counted
 
 
-def test_a_turned_down_call_nobody_waited_for_is_left_out_of_a_replay(gw, trainer):
+def test_a_turned_down_call_nobody_waited_for_is_left_out_of_a_replay(picky, trainer):
     trainer.forward_backward([sft_datum(5)], "cross_entropy")
-    trainer.forward_backward([datum(5)], "gspo")  # fails; its future is never read
+    trainer.forward_backward([bad_datum(5)], "cross_entropy")  # its future isn't read
     assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
-    losses = [
-        json.loads(r.content)["loss_fn"]
-        for r in gw.calls("POST", r".*/forward_backward")
-    ]
-    assert losses == [
-        "cross_entropy",
-        "gspo",
-        "cross_entropy",
-    ]  # only the good one resent
+    sent = [json.loads(r.content) for r in picky.calls("POST", r".*/forward_backward")]
+    # Only the good one is resent.
+    assert [BAD in r["data"][0]["tokens"] for r in sent] == [False, True, False]
 
 
 def test_a_long_wait_for_samples_is_mentioned_once(gw, trainer, monkeypatch, caplog):
@@ -138,20 +157,130 @@ def test_a_split_call_with_a_rejected_part_leaves_none_of_it_in_the_step(gw):
     # Room for one of the two datums per request.
     with client(gw, max_request_bytes=850) as service:
         trainer = service.create_lora_training_client(base_model=MODEL).result()
-        gw.reject = lambda body: any(999 in d["tokens"] for d in body["data"])
-        bad = types.Datum(
-            model_input=types.ModelInput.from_ints([999] * 20),
-            loss_fn_inputs=sft_datum(20).loss_fn_inputs,
-        )
+        gw.reject = lambda body: any(BAD in d["tokens"] for d in body["data"])
         with pytest.raises(tinker.RequestFailedError):
-            trainer.forward_backward([sft_datum(20), bad], "cross_entropy").result()
+            trainer.forward_backward(
+                [sft_datum(20), bad_datum(20)], "cross_entropy"
+            ).result()
         sent = gw.calls("POST", r".*/forward_backward")
         assert len(sent) == 2  # split in two, and the trainer took the first part
         assert (
             trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
         )
-        # The client counted none of the failed call; the trainer had its first
-        # part, so it asked for a replay, and the client resent nothing of it.
+        # Part of the failed call may be on the trainer (here: its first request),
+        # so the step's count is one it can't hold (0 live + 2 + 1): the trainer
+        # drops the step's data, and nothing of the failed call is resent.
         steps = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]
-        assert [s["pending"] for s in steps] == [0, 0]
+        assert [s["pending"] for s in steps] == [3, 0]
         assert len(gw.calls("POST", r".*/forward_backward")) == 2
+
+
+def test_a_wait_too_short_for_a_sample_retry_times_out_and_can_carry_on(
+    gw, trainer, monkeypatch
+):
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    future = sampler.sample([1, 2, 3], num_samples=1)
+    with pytest.raises(tinker.APITimeoutError, match="wait again to retry"):
+        future.result(timeout=0.5)  # less than the 1 s before the retry
+    assert len(future.result().sequences) == 1  # the retry still happens
+
+
+def test_prompt_logprobs_asked_for_positionally_are_refused(trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    with pytest.raises(tinker.NotSupportedError, match="include_prompt_logprobs"):
+        sampler.sample([1, 2], 1, tinker.SamplingParams(max_tokens=4), True)
+
+
+def test_tinker_optimizer_configs_exist_and_only_adam_trains(gw):
+    with client(gw) as service:
+        with pytest.raises(tinker.NotSupportedError, match="only Adam"):
+            service.create_lora_training_client(
+                base_model=MODEL, optimizer=tinker.DimuonOptimizerConfig()
+            )
+        with pytest.raises(tinker.NotSupportedError, match="only Adam"):
+            service.create_lora_training_client(
+                base_model=MODEL, optimizer={"type": "dimuon"}
+            )
+        service.create_lora_training_client(
+            base_model=MODEL, optimizer=tinker.AdamOptimizerConfig()
+        ).result()
+
+
+def test_split_means_are_weighted_by_trained_tokens(trainer, gw, monkeypatch):
+    from macrocosmos.post_training import training_client
+
+    out = training_client._merge(
+        [
+            {"metrics": {"logprob:mean": -1.0, "weight:sum": 30.0}},
+            {"metrics": {"logprob:mean": -4.0, "weight:sum": 10.0}},
+        ],
+        batches=[[{}], [{}, {}, {}]],
+        loss_fn="importance_sampling",
+    )
+    assert out.metrics["logprob:mean"] == pytest.approx(-1.75)  # (30*-1 + 10*-4)/40
+    assert out.metrics["weight:sum"] == 40.0
+
+
+def test_a_step_nobody_waits_on_still_settles_and_lets_go_of_its_data(trainer):
+    trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
+    deadline = time.monotonic() + 5
+    while not step.done() and time.monotonic() < deadline:
+        time.sleep(
+            0.01
+        )  # the fixture's no_backoff patches time.sleep; this is real time
+    assert step.done() and step._resolve is None  # settled, its closure released
+
+
+def test_futures_nobody_kept_keep_no_results(gw):
+    import gc
+
+    # Room for one request at a time: each new one waits for the one before.
+    with client(gw, max_inflight_bytes=1) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        for _ in range(5):
+            trainer.forward_backward([sft_datum(5)], "cross_entropy")  # not kept
+        gc.collect()
+        assert len(trainer._slots) == 0
+
+
+def test_inflight_samplers_and_encrypted_exports_are_refused(trainer):
+    with pytest.raises(tinker.NotSupportedError, match="kind='inflight'"):
+        trainer.save_weights_and_get_sampling_client(kind="inflight")
+    with pytest.raises(tinker.NotSupportedError, match="encrypted"):
+        trainer.save_weights_external("x", age_encryption_recipients=["age1..."])
+
+
+def test_a_download_without_a_checksum_writes_nothing(
+    gw, trainer, tmp_path, monkeypatch
+):
+    from macrocosmos.post_training import download, rest_client
+
+    saved = trainer.save_weights_for_sampler().result()
+    real = rest_client.RestClient.get_external_weights_urls
+
+    def without_sha256(self, tinker_path):
+        response = real(self, tinker_path).result()
+        return tinker.APIFuture.completed(dataclasses.replace(response, sha256={}))
+
+    monkeypatch.setattr(
+        rest_client.RestClient, "get_external_weights_urls", without_sha256
+    )
+    with client(gw) as service:
+        with pytest.raises(tinker.PostTrainingError, match="no sha256"):
+            download(saved.path, str(tmp_path / "out"), client=service)
+    assert not (tmp_path / "out").exists()
+
+
+def test_close_and_future_as_on_tinker(gw, trainer):
+    saved = trainer.save_weights_for_sampler()
+    assert saved.future() is saved.future()
+    rest_path = saved.result().path
+    with client(gw) as service:
+        urls = service.create_rest_client().get_external_weights_urls(
+            tinker_path=rest_path
+        )
+        assert urls.result().urls
+        assert service.close("success", detail="done").result() is None

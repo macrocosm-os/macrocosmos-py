@@ -7,7 +7,7 @@ from typing import Any, Dict, List, NoReturn, Optional, Set
 import httpx
 
 from ._http import Gateway
-from .errors import NotSupportedError, RequestFailedError
+from .errors import NotSupportedError, PostTrainingError, RequestFailedError
 from .futures import _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
 from .rest_client import RestClient, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
@@ -66,6 +66,11 @@ class PostTrainingClient:
         # This client's training clients by model id, so a saved path can be sampled.
         self._trainers: Dict[str, TrainingClient] = {}
         self._lock = threading.Lock()
+        # Sessions being opened right now: close() waits for them, so a session
+        # opened while closing is still closed.
+        self._opening = 0
+        self._opened = threading.Condition(self._lock)
+        self._closing = False
 
     # --- clients --------------------------------------------------------------------
 
@@ -184,6 +189,15 @@ class PostTrainingClient:
 
     create_training_client_from_state_with_optimizer = create_training_client_from_state
 
+    async def create_training_client_from_state_async(
+        self, *args: Any, **kwargs: Any
+    ) -> NoReturn:
+        self.create_training_client_from_state(*args, **kwargs)
+
+    create_training_client_from_state_with_optimizer_async = (
+        create_training_client_from_state_async
+    )
+
     def create_rest_client(self) -> RestClient:
         """Tinker's `RestClient`: here, signed download URLs for saved adapters."""
         return RestClient(self._gw)
@@ -195,9 +209,18 @@ class PostTrainingClient:
         """Every session this client opened, open or closed."""
         return list(self._sessions)
 
-    def close(self) -> None:
-        """Close every session this client opened. Safe to call more than once."""
-        with self._lock:
+    def close(
+        self, status: Optional[str] = None, detail: Optional[str] = None
+    ) -> APIFuture[None]:
+        """Close every session this client opened. Safe to call more than once.
+
+        `status` and `detail` are accepted, as on Tinker (`close("success")`),
+        and not used. Returns a finished future, so `.result()` and `await` work.
+        """
+        with self._opened:
+            self._closing = True
+            while self._opening:
+                self._opened.wait()
             still_open = [s for s in self._sessions if s not in self._closed]
         errors = []
         for session_id in still_open:
@@ -209,6 +232,7 @@ class PostTrainingClient:
             raise RequestFailedError("could not close sessions: " + "; ".join(errors))
         _OPEN_CLIENTS.discard(self)
         self._gw.close()
+        return APIFuture.completed(None, label="close")
 
     def __enter__(self) -> "PostTrainingClient":
         return self
@@ -256,10 +280,20 @@ class PostTrainingClient:
         # Not retried blindly: a retry could open a second session. If the
         # connection drops after sending, the session may exist anyway; the
         # gateway's idle timeout closes it.
-        session = self._gw.request("POST", "/sessions", body, idempotent=False)
-        with self._lock:
-            self._sessions.append(session["session_id"])
-            _OPEN_CLIENTS.add(self)
+        with self._opened:
+            if self._closing:
+                raise PostTrainingError("this client is closed")
+            self._opening += 1
+        session: Optional[Dict[str, Any]] = None
+        try:
+            session = self._gw.request("POST", "/sessions", body, idempotent=False)
+        finally:
+            with self._opened:
+                self._opening -= 1
+                if session is not None:
+                    self._sessions.append(session["session_id"])
+                    _OPEN_CLIENTS.add(self)
+                self._opened.notify_all()
         return session["session_id"]
 
     def _close_session(self, session_id: str) -> None:
@@ -288,7 +322,6 @@ _OPEN_CLIENTS: Set[PostTrainingClient] = set()
 ServiceClient = PostTrainingClient
 
 
-@atexit.register
 def _close_open_clients() -> None:
     """Close sessions left open by scripts that don't use `with`.
 
@@ -299,3 +332,12 @@ def _close_open_clients() -> None:
             client.close()
         except Exception:  # noqa: BLE001 - the interpreter is exiting anyway
             pass
+
+
+# Close sessions before the interpreter waits for the SDK's worker threads (which
+# can be in a long wait for a job): threading's exit hooks run before `atexit`'s,
+# newest first, after concurrent.futures' own.
+try:
+    threading._register_atexit(_close_open_clients)  # type: ignore[attr-defined]
+except (AttributeError, RuntimeError):  # pragma: no cover - before Python 3.9
+    atexit.register(_close_open_clients)
