@@ -98,8 +98,13 @@ class RequestFailedError(PostTrainingError):
         """Tinker's `RequestErrorCategory` value: `server` when retryable."""
 
 
+class BillingError(APIStatusError):
+    """402: the account can't pay for this (out of credit)."""
+
+
 _BY_STATUS = {
     400: BadRequestError,
+    402: BillingError,
     401: AuthenticationError,
     403: PermissionDeniedError,
     404: NotFoundError,

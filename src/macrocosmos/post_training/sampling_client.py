@@ -234,6 +234,8 @@ class SamplingClient:
             DEFAULT_SAMPLE_TIMEOUT_S if timeout is None else timeout
         )
         while True:
+            if attempt.get("error") is not None:
+                raise attempt["error"]
             handle = attempt["handle"]
             result = self._poll(handle, max(deadline - time.monotonic(), 0.0))
             policy_version = result.get("policy_version")
@@ -272,7 +274,18 @@ class SamplingClient:
                 )
             time.sleep(pause)
             attempt["retries"] += 1
-            attempt["handle"] = self._submit(body)
+            try:
+                attempt["handle"] = self._submit(body)
+            except Exception as e:
+                # The gateway may have taken it anyway: sending it again could
+                # pay for it twice, so this sample ends here.
+                failed = RequestFailedError(
+                    f"sampling failed, and sending it again failed too: {e}",
+                    handle=handle,
+                )
+                attempt["handle"] = None
+                attempt["error"] = failed
+                raise failed from e
         return SampleResponse(
             sequences=[
                 SampledSequence(
@@ -298,6 +311,10 @@ def _sampling_options(params: Any) -> Dict[str, Any]:
     else:
         options = params.model_dump(exclude_none=True)
     stop = options.pop("stop", None)
+    if stop is not None and not isinstance(stop, str) and len(stop) == 0:
+        raise NotSupportedError(
+            "stop=[] (sampling past the end-of-sequence token) is not supported yet"
+        )
     if isinstance(stop, str):
         options["stop"] = [stop]
     elif stop and all(isinstance(s, int) for s in stop):

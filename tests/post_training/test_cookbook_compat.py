@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import math
 import time
 
 import pytest
@@ -160,7 +161,7 @@ def test_a_split_call_with_a_rejected_part_leaves_none_of_it_in_the_step(gw):
         gw.reject = lambda body: any(BAD in d["tokens"] for d in body["data"])
         with pytest.raises(tinker.RequestFailedError):
             trainer.forward_backward(
-                [sft_datum(20), bad_datum(20)], "cross_entropy"
+                [sft_datum(40), bad_datum(40)], "cross_entropy"
             ).result()
         sent = gw.calls("POST", r".*/forward_backward")
         assert len(sent) == 2  # split in two, and the trainer took the first part
@@ -278,3 +279,94 @@ def test_close_and_future_as_on_tinker(gw, trainer):
         )
         assert urls.result().urls
         assert service.close("success", detail="done").result() is None
+
+
+def test_optim_step_takes_one_of_its_two_params(trainer):
+    with pytest.raises(ValueError, match="not both"):
+        trainer.optim_step(
+            tinker.DimuonParams(), adam_params=tinker.AdamParams(learning_rate=1e-4)
+        )
+
+
+def test_stop_empty_is_refused_rather_than_read_as_no_stop(trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    with pytest.raises(tinker.NotSupportedError, match="stop=\\[\\]"):
+        sampler.sample([1, 2], 1, tinker.SamplingParams(max_tokens=4, stop=[]))
+
+
+def test_a_retry_whose_sending_fails_ends_the_sample_without_paying_twice(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    future = sampler.sample([1, 2, 3], num_samples=1)
+    sampler._gw.max_request_bytes  # noqa: B018 - read the limits before the failure
+    gw.fail_next(*([None] * 1), 502)  # the poll answers; the resend's POST is lost
+    with pytest.raises(tinker.RequestFailedError, match="sending it again failed"):
+        future.result()
+    sent = len(gw.calls("POST", r".*/sampling"))
+    with pytest.raises(tinker.RequestFailedError):
+        future.result()  # waiting again doesn't send it again
+    assert len(gw.calls("POST", r".*/sampling")) == sent
+
+
+def test_402_is_a_billing_error(gw):
+    with client(gw) as service:
+        service._gw.max_request_bytes  # noqa: B018
+        gw.fail_next(402)
+        with pytest.raises(tinker.BillingError):
+            service.create_lora_training_client(base_model=MODEL)
+
+
+def test_a_null_metric_merges_as_nan():
+    from macrocosmos.post_training import training_client
+
+    out = training_client._merge(
+        [
+            {"metrics": {"loss:sum": None, "x:mean": 1.0}},
+            {"metrics": {"loss:sum": 2.0}},
+        ],
+        batches=[[{}], [{}]],
+        loss_fn="cross_entropy",
+    )
+    assert math.isnan(out.metrics["loss:sum"])
+
+
+def test_a_call_turned_down_when_resent_doesnt_stop_the_step(
+    picky, trainer, monkeypatch
+):
+    trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    trainer.forward_backward([bad_datum(5)], "cross_entropy")  # not read
+    monkeypatch.setattr(trainer, "_job_failed", lambda h: False)  # an inconclusive look
+    picky.restart_trainer()  # the step is replayed, and the bad call resent
+    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+
+
+def test_a_model_that_cant_be_read_releases_its_session(gw, monkeypatch):
+    from macrocosmos.post_training import service_client
+
+    def missing(_gw, _model_id):
+        raise tinker.NotFoundError("model not found", status_code=404)
+
+    monkeypatch.setattr(service_client, "fetch_model_info", missing)
+    with client(gw) as service:
+        with pytest.raises(tinker.NotFoundError):
+            service.create_lora_training_client(base_model=MODEL).result()
+        [session] = gw.sessions.values()
+        assert session["state"] == "closed"
+
+
+def test_signed_urls_are_kept_out_of_httpx_logs():
+    import logging
+
+    from macrocosmos.post_training import _http
+
+    record = logging.LogRecord(
+        "httpx",
+        logging.INFO,
+        "",
+        0,
+        'HTTP Request: %s %s "%s"',
+        ("GET", "https://store.test/a?X-Amz-Signature=secret&x=1", "200 OK"),
+        None,
+    )
+    _http._RedactSignedURLs().filter(record)
+    assert "secret" not in record.getMessage()

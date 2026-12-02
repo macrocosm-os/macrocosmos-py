@@ -8,7 +8,7 @@ import httpx
 
 from ._http import Gateway
 from .errors import NotSupportedError, PostTrainingError, RequestFailedError
-from .futures import _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
+from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
 from .rest_client import RestClient, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, check_adam
@@ -131,7 +131,13 @@ class PostTrainingClient:
             except RequestFailedError:
                 self._release(session_id)
                 raise
-            info = fetch_model_info(self._gw, created["model_id"])
+            try:
+                info = fetch_model_info(self._gw, created["model_id"])
+            except _TRANSIENT:
+                raise  # wait again to retry
+            except BaseException:
+                self._release(session_id)
+                raise
             trainer = TrainingClient(
                 self._gw, session_id, info, step=result.get("step") or 0
             )
@@ -284,6 +290,8 @@ class PostTrainingClient:
             if self._closing:
                 raise PostTrainingError("this client is closed")
             self._opening += 1
+            # Registered before sending, so exit waits for this open and closes it.
+            _OPEN_CLIENTS.add(self)
         session: Optional[Dict[str, Any]] = None
         try:
             session = self._gw.request("POST", "/sessions", body, idempotent=False)
@@ -292,7 +300,6 @@ class PostTrainingClient:
                 self._opening -= 1
                 if session is not None:
                     self._sessions.append(session["session_id"])
-                    _OPEN_CLIENTS.add(self)
                 self._opened.notify_all()
         return session["session_id"]
 

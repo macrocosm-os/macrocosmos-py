@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -206,23 +207,53 @@ class Gateway:
                 self._config = config
             return self._config
 
-    def fetch(self, url: str) -> bytes:
-        """Download a signed storage URL (no API key is sent)."""
-        try:
-            resp = self._storage.get(url)
-        except httpx.TransportError as e:
-            raise APIConnectionError(f"downloading {url.split('?')[0]}: {e}") from e
-        if not resp.is_success:
-            raise error_for_status(
-                resp.status_code,
-                f"downloading {url.split('?')[0]}: {resp.status_code} {resp.reason_phrase}",
-            )
-        return resp.content
+    def fetch(self, url: str, retries: int = _RETRIES) -> bytes:
+        """Download a signed storage URL (no API key is sent). A GET, so a dropped
+        connection or a busy store (429, 5xx) is retried, with backoff."""
+        where = url.split("?")[0]
+        for attempt in range(retries + 1):
+            last = attempt == retries
+            try:
+                resp = self._storage.get(url)
+            except httpx.TransportError as e:
+                if last:
+                    raise APIConnectionError(f"downloading {where}: {e}") from e
+            else:
+                if resp.is_success:
+                    return resp.content
+                if last or not (resp.status_code == 429 or resp.status_code >= 500):
+                    raise error_for_status(
+                        resp.status_code,
+                        f"downloading {where}: {resp.status_code} {resp.reason_phrase}",
+                    )
+            time.sleep(min(0.5 * 2**attempt, 8.0))
+        raise AssertionError("unreachable")
 
     def close(self) -> None:
         self.closed = True
         self._http.close()
         self._storage.close()
+
+
+class _RedactSignedURLs(logging.Filter):
+    """Keeps signed storage URLs' credentials out of httpx's request log."""
+
+    _SIGNED = ("X-Amz-Signature", "X-Amz-Credential", "Signature=", "sig=")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple) and any(
+            any(k in str(a) for k in self._SIGNED) for a in record.args
+        ):
+            record.args = tuple(
+                str(a).split("?")[0] + "?<signed>"
+                if any(k in str(a) for k in self._SIGNED)
+                else a
+                for a in record.args
+            )
+        return True
+
+
+logging.getLogger("httpx").addFilter(_RedactSignedURLs())
 
 
 def _retry_after(resp: httpx.Response) -> Optional[float]:

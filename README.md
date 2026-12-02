@@ -193,7 +193,7 @@ Differences from Tinker:
 | Sampling after a save | Samples the adapter just saved | The same; `SampleResponse.policy_version` says which save answered |
 | Sampling a saved path | Any saved sampler path | Unnamed saves (`mc://…/adapters/rollout-N`) from this client's open training sessions; `save_weights_and_get_sampling_client` always saves unnamed |
 | Models per session | Many | One; each training client opens its own session |
-| Loss functions | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`, `stable_reinforce`, custom | `cross_entropy`, `importance_sampling`, `ppo`, `cispo` (and `grpo`); not yet `dro`, `gspo`, `stable_reinforce` or custom |
+| Loss functions | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`, `stable_reinforce`, custom | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`; not yet `dro`, `gspo`, `stable_reinforce` or custom |
 | Optimizer | Adam, Dimuon | Adam; another raises `NotSupportedError` |
 | Checkpoints | `save_state`, `create_training_client_from_state` | `save_state` saves the adapter only; resuming is not supported yet |
 | Inputs | Text, images | Text |

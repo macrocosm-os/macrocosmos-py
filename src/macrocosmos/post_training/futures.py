@@ -116,8 +116,17 @@ class APIFuture(Generic[T]):
         the same one on every call."""
         with _FUTURE_LOCK:
             if self._concurrent is None:
-                self._concurrent = _WAITERS.submit(self.result)
+                self._concurrent = _WAITERS.submit(self._result_through_hiccups)
             return self._concurrent
+
+    def _result_through_hiccups(self) -> T:
+        # `.result()` recovers from a network error or a busy gateway when asked
+        # again; this one is asked once, so it asks again itself.
+        while True:
+            try:
+                return self.result()
+            except _TRANSIENT:
+                time.sleep(1.0)
 
     def then(self, fn: Callable[[T], U], *, label: str = "") -> "APIFuture[U]":
         """A future of `fn(result)`, resolved when it's asked for."""
