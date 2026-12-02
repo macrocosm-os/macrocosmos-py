@@ -208,8 +208,9 @@ class Gateway:
             return self._config
 
     def fetch(self, url: str, retries: int = _RETRIES) -> bytes:
-        """Download a signed storage URL (no API key is sent). A GET, so a dropped
-        connection or a busy store (429, 5xx) is retried, with backoff."""
+        """Download a signed storage URL (no API key is sent). A GET, retried as
+        the gateway's idempotent requests are: 429, 503, 502, 504 and dropped
+        connections, honouring `Retry-After`."""
         where = url.split("?")[0]
         for attempt in range(retries + 1):
             last = attempt == retries
@@ -221,11 +222,15 @@ class Gateway:
             else:
                 if resp.is_success:
                     return resp.content
-                if last or not (resp.status_code == 429 or resp.status_code >= 500):
+                status = resp.status_code
+                if last or status not in _NOT_ACCEPTED | _MAYBE_DONE:
                     raise error_for_status(
-                        resp.status_code,
-                        f"downloading {where}: {resp.status_code} {resp.reason_phrase}",
+                        status, f"downloading {where}: {status} {resp.reason_phrase}"
                     )
+                wait = _retry_after(resp)
+                if wait is not None:
+                    time.sleep(wait)
+                    continue
             time.sleep(min(0.5 * 2**attempt, 8.0))
         raise AssertionError("unreachable")
 

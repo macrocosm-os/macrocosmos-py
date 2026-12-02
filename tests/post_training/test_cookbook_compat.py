@@ -281,11 +281,13 @@ def test_close_and_future_as_on_tinker(gw, trainer):
         assert service.close("success", detail="done").result() is None
 
 
-def test_optim_step_takes_one_of_its_two_params(trainer):
-    with pytest.raises(ValueError, match="not both"):
+def test_optim_step_takes_exactly_one_of_its_two_params(trainer):
+    with pytest.raises(TypeError, match="one of them"):
         trainer.optim_step(
             tinker.DimuonParams(), adam_params=tinker.AdamParams(learning_rate=1e-4)
         )
+    with pytest.raises(TypeError, match="one of them"):
+        trainer.optim_step()  # as on Tinker 0.41
 
 
 def test_stop_empty_is_refused_rather_than_read_as_no_stop(trainer):
@@ -370,3 +372,70 @@ def test_signed_urls_are_kept_out_of_httpx_logs():
     )
     _http._RedactSignedURLs().filter(record)
     assert "secret" not in record.getMessage()
+
+
+def test_a_call_turned_down_when_resent_says_so_to_its_future(
+    picky, trainer, monkeypatch
+):
+    good = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    flaky = trainer.forward_backward([sft_datum(6)], "cross_entropy")  # accepted once
+    monkeypatch.setattr(trainer, "_job_failed", lambda h: False)
+    picky.restart_trainer()
+    # When the step resends it, the trainer turns it down.
+    picky.reject = lambda body: len(body["data"][0]["tokens"]) == 6
+    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+    assert good.result().loss_fn_outputs
+    with pytest.raises(tinker.RequestFailedError):
+        flaky.result()  # its gradients were dropped: no false success
+
+
+def test_a_null_optimizer_metric_is_nan_and_nan_wins_min_and_max(trainer):
+    from macrocosmos.post_training import training_client
+
+    assert math.isnan(
+        training_client._optim_metrics({"grad_norm:mean": None})["grad_norm:mean"]
+    )
+    for order in ([None, 3.0], [3.0, None]):
+        out = training_client._merge(
+            [{"metrics": {"x:max": v, "x:min": v}} for v in order],
+            batches=[[{}], [{}]],
+            loss_fn="cross_entropy",
+        )
+        assert math.isnan(out.metrics["x:max"]) and math.isnan(out.metrics["x:min"])
+
+
+def test_future_ends_on_the_operations_own_timeout_but_rides_out_hiccups():
+    calls = {"n": 0}
+
+    def resolve(_timeout):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise tinker.APIConnectionError("blip")  # a hiccup: asked again
+        raise tinker.APITimeoutError("not finished after 1800s")  # its own timeout
+
+    future = tinker.APIFuture(resolve)
+    with pytest.raises(tinker.APITimeoutError):
+        future.future().result(timeout=10)
+    assert calls["n"] == 2
+
+
+def test_a_client_whose_first_open_fails_isnt_kept_for_exit(gw):
+    from macrocosmos.post_training import service_client
+
+    service = tinker.ServiceClient(
+        api_key="wrong", base_url="http://gw.test", transport=gw.transport
+    )
+    with pytest.raises(tinker.AuthenticationError):
+        service.create_lora_training_client(base_model=MODEL)
+    assert service not in service_client._OPEN_CLIENTS
+
+
+def test_a_402_on_a_resent_sample_stays_a_billing_error(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    future = sampler.sample([1, 2, 3], num_samples=1)
+    gw.fail_next(None, 402)
+    with pytest.raises(tinker.BillingError):
+        future.result()
+    with pytest.raises(tinker.BillingError):
+        future.result()  # stays ended: nothing sent again

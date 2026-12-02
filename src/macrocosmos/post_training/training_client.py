@@ -155,6 +155,8 @@ class TrainingClient:
                 # make the trainer's count differ; the step's replay drops them.
                 call.fail(partial=len(call.handles) > 1)
                 raise
+            if call.error is not None:  # turned down when a replay resent it
+                raise call.error
             results = [self._with_logprobs(r) for r in results]
             return _merge(results, batches=[b for b, _ in batches], loss_fn=loss_fn)
 
@@ -174,9 +176,9 @@ class TrainingClient:
         first, so for reliable recovery wait for each `optim_step` before
         queuing the next step's data.
         """
-        if optim_params is not None and adam_params is not None:
-            raise ValueError("pass optim_params or adam_params, not both")
-        params = _asdict(adam_params or optim_params or AdamParams())
+        if (optim_params is None) == (adam_params is None):
+            raise TypeError("optim_step takes optim_params or adam_params: one of them")
+        params = _asdict(adam_params or optim_params)
         with self._lock:
             at_step, step_data = self._step, list(self._unstepped)
             handle = self._submit_step(params, at_step, step_data)
@@ -205,10 +207,11 @@ class TrainingClient:
                     for h, call in resent:
                         try:
                             self._wait(h, _remaining(deadline))
-                        except RequestFailedError:
-                            # Turned down this time: the call fails, and the step's
-                            # count makes the trainer drop any part it kept.
-                            call.fail(partial=len(call.bodies) > 1)
+                        except RequestFailedError as e:
+                            # Turned down this time: the call fails, its future says
+                            # so, and the step's count makes the trainer drop any
+                            # part it kept.
+                            call.fail(partial=len(call.bodies) > 1, error=e)
                     with self._lock:
                         handle = self._submit_step(params, at_step, step_data)
                     resent = None
@@ -619,10 +622,13 @@ class _Call:
     failed: bool = False
     partial: bool = False
     on_trainer: bool = True
+    error: Optional[BaseException] = None
+    """Why a step's replay turned it down: what its future raises."""
 
-    def fail(self, *, partial: bool) -> None:
+    def fail(self, *, partial: bool, error: Optional[BaseException] = None) -> None:
         self.failed = True
         self.partial = self.partial or partial
+        self.error = self.error or error
 
 
 class _Slot:
@@ -650,7 +656,8 @@ def _live(step_data: List[_Call]) -> List[Dict[str, Any]]:
 def _optim_metrics(raw: Optional[Dict[str, float]]) -> Dict[str, float]:
     """The trainer's optim_step metrics, with the gradient norm also under
     Tinker's name for it."""
-    metrics = dict(raw or {})
+    # The trainer sends a non-finite value as null.
+    metrics = {k: math.nan if v is None else v for k, v in (raw or {}).items()}
     if "grad_norm:mean" in metrics:
         metrics.setdefault("unclipped_grad_l2:mean", metrics["grad_norm:mean"])
     return metrics
@@ -677,10 +684,12 @@ def _merge(
                 value = math.nan
             if key.endswith(":mean"):
                 metrics[key] = metrics.get(key, 0.0) + value * share / total
-            elif key.endswith(":max"):
-                metrics[key] = max(metrics.get(key, value), value)
-            elif key.endswith(":min"):
-                metrics[key] = min(metrics.get(key, value), value)
+            elif key.endswith((":max", ":min")):
+                best = max if key.endswith(":max") else min
+                seen = metrics.get(key, value)
+                # NaN wins whichever request it came in, as for :sum and :mean.
+                nan = math.isnan(seen) or math.isnan(value)
+                metrics[key] = math.nan if nan else best(seen, value)
             else:  # ":sum" and counts add up
                 metrics[key] = metrics.get(key, 0.0) + value
     outputs: List[Dict[str, TensorData]] = []

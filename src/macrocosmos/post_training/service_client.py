@@ -300,6 +300,8 @@ class PostTrainingClient:
                 self._opening -= 1
                 if session is not None:
                     self._sessions.append(session["session_id"])
+                elif not self._sessions and not self._opening:
+                    _OPEN_CLIENTS.discard(self)  # nothing of this client to close
                 self._opened.notify_all()
         return session["session_id"]
 

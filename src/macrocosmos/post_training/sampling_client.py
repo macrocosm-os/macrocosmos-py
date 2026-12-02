@@ -10,7 +10,9 @@ from typing import Any, Dict, Generator, NoReturn, Optional
 
 from ._http import Gateway, encode
 from .errors import (
+    APIStatusError,
     APITimeoutError,
+    InternalServerError,
     NotSupportedError,
     PayloadTooLargeError,
     RequestFailedError,
@@ -277,15 +279,23 @@ class SamplingClient:
             try:
                 attempt["handle"] = self._submit(body)
             except Exception as e:
-                # The gateway may have taken it anyway: sending it again could
-                # pay for it twice, so this sample ends here.
-                failed = RequestFailedError(
-                    f"sampling failed, and sending it again failed too: {e}",
-                    handle=handle,
+                # Either the gateway turned it down (a typed error, kept as is) or
+                # it may have taken it anyway: sending it again could pay for it
+                # twice. Either way this sample ends here.
+                definite = isinstance(e, APIStatusError) and not isinstance(
+                    e, InternalServerError
+                )
+                failed = (
+                    e
+                    if definite
+                    else RequestFailedError(
+                        f"sampling failed, and sending it again failed too: {e}",
+                        handle=handle,
+                    )
                 )
                 attempt["handle"] = None
                 attempt["error"] = failed
-                raise failed from e
+                raise failed from (None if definite else e)
         return SampleResponse(
             sequences=[
                 SampledSequence(
