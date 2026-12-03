@@ -200,14 +200,6 @@ def test_no_api_key_is_a_clear_error(monkeypatch):
         post_training.PostTrainingClient()
 
 
-def test_no_api_url_is_a_clear_error(monkeypatch):
-    monkeypatch.delenv("MACROCOSMOS_POST_TRAINING_BASE_URL", raising=False)
-    with pytest.raises(
-        post_training.PostTrainingError, match="MACROCOSMOS_POST_TRAINING_BASE_URL"
-    ):
-        post_training.PostTrainingClient(api_key="test-key")
-
-
 def test_the_top_level_name_and_tinkers_name_are_the_same_client():
     import macrocosmos as mc
 
@@ -264,3 +256,16 @@ def test_get_tokenizer_is_transformers_tokenizer_for_the_models_tokenizer_id(
     assert trainer.get_tokenizer() == f"<tokenizer {MODEL}>"
     assert loaded == [MODEL]  # the gateway's tokenizer_id
     tokenizer.load_tokenizer.cache_clear()
+
+
+def test_the_url_defaults_to_the_macrocosmos_gateway(monkeypatch):
+    monkeypatch.delenv("MACROCOSMOS_POST_TRAINING_BASE_URL", raising=False)
+    client = post_training.PostTrainingClient(api_key="test-key")
+    assert (
+        client._gw.base_url == "https://iota-post-training-gateway.api.macrocosmos.ai"
+    )
+    client.close()
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_BASE_URL", "http://other.test/")
+    client = post_training.PostTrainingClient(api_key="test-key")
+    assert client._gw.base_url == "http://other.test"
+    client.close()

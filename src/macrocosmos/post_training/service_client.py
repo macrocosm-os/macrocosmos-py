@@ -31,7 +31,8 @@ class PostTrainingClient:
     and so does the interpreter exiting.
 
     The API key comes from `api_key=` or `MACROCOSMOS_POST_TRAINING_API_KEY`, the URL from
-    `base_url=` or `MACROCOSMOS_POST_TRAINING_BASE_URL`.
+    `base_url=` or `MACROCOSMOS_POST_TRAINING_BASE_URL`, else the Macrocosmos
+    gateway (`https://iota-post-training-gateway.api.macrocosmos.ai`).
 
     Training data goes out in requests of at most `max_request_bytes` (bigger
     batches are split), with at most `max_inflight_bytes` of a session's data

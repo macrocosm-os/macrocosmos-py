@@ -141,8 +141,9 @@ Fine-tune LoRA adapters with supervised learning or reinforcement learning on Ma
 ```bash
 pip install "macrocosmos[post-training]"         # Python 3.9+
 export MACROCOSMOS_POST_TRAINING_API_KEY=...     # from your Macrocosmos organization
-export MACROCOSMOS_POST_TRAINING_BASE_URL=...    # the API URL you were given for the preview
 ```
+
+The client talks to `https://iota-post-training-gateway.api.macrocosmos.ai`; set `MACROCOSMOS_POST_TRAINING_BASE_URL` (or pass `base_url=`) to use another gateway.
 
 ```python
 import macrocosmos as mc

@@ -23,6 +23,9 @@ API_PREFIX_ENV = "MACROCOSMOS_POST_TRAINING_API_PREFIX"
 MAX_REQUEST_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES"
 MAX_INFLIGHT_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES"
 
+# Used when neither base_url= nor MACROCOSMOS_POST_TRAINING_BASE_URL is given.
+DEFAULT_BASE_URL = "https://iota-post-training-gateway.api.macrocosmos.ai"
+
 # Every post-training route sits under this prefix on the gateway.
 API_PREFIX = (os.environ.get(API_PREFIX_ENV) or "/v1").rstrip("/")
 
@@ -113,9 +116,9 @@ class Gateway:
                 "The API key has characters a header can't carry (a line break, "
                 "say, from pasting it); check it"
             )
-        base_url = (base_url or os.environ.get(BASE_URL_ENV) or "").strip().rstrip("/")
-        if not base_url:
-            raise PostTrainingError(f"No API URL: pass base_url= or set {BASE_URL_ENV}")
+        base_url = (
+            (base_url or os.environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
+        ).rstrip("/")
         headers = {
             "X-API-Key": api_key,
             "x-client-id": __package_name__,
