@@ -4,22 +4,7 @@ import pytest
 
 from macrocosmos import post_training as tinker
 
-from .fake_gateway import FakeGateway
-
-MODEL = "Qwen/Qwen3-4B"
-
-
-@pytest.fixture
-def gw():
-    return FakeGateway()
-
-
-@pytest.fixture
-def service(gw):
-    with tinker.ServiceClient(
-        api_key="test-key", base_url="http://gw.test", transport=gw.transport
-    ) as client:
-        yield client
+from .helpers import MODEL
 
 
 def test_list_sessions_lists_open_and_closed_newest_first(gw, service):

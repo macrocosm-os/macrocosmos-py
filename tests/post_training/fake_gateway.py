@@ -51,6 +51,7 @@ class FakeGateway:
         self._ids = itertools.count(1)
         self._restart_next = False
         self._fail_next: List[Optional[int]] = []
+        self._rng = random.Random(0)  # made-up losses and samples, the same every run
         # The next sampling calls fail with these: (error, retryable flag or None).
         self.fail_next_samples: List[Any] = []
         self.pin_adapters = True  # False: samplers answer with their newest adapter
@@ -66,7 +67,9 @@ class FakeGateway:
         self._restart_next = True
 
     def fail_next(self, *statuses: Optional[int]) -> None:
-        """Answer the next requests with these statuses; `None` lets one through."""
+        """Answer the next requests with these statuses; `None` lets one through.
+        The limits read (GET /v1/client/config) is never failed: when a client
+        makes it depends on what it does first, not on the test."""
         self._fail_next.extend(statuses)
 
     def release(self) -> None:
@@ -88,7 +91,7 @@ class FakeGateway:
         if request.url.host == "storage.test":
             return self._storage(request)
         self.requests.append(request)
-        if self._fail_next:
+        if self._fail_next and request.url.path != "/v1/client/config":
             status = self._fail_next.pop(0)
             if status is not None:
                 return _err(status, "injected failure")
@@ -238,7 +241,7 @@ class FakeGateway:
             n_tokens = sum(len(d["tokens"]) for d in body["data"])
             result = {
                 "metrics": {
-                    "loss:sum": round(random.uniform(0.5, 2.0) * n_tokens, 3),
+                    "loss:sum": round(self._rng.uniform(0.5, 2.0) * n_tokens, 3),
                     "clip_frac:mean": 0.1,
                 },
                 "logprobs": [[-1.0] * len(d["tokens"]) for d in body["data"]],
@@ -338,10 +341,10 @@ class FakeGateway:
         for i, p in enumerate(body["prompts"]):
             seqs = []
             for _ in range(p.get("n", 1)):
-                n = random.randint(1, p.get("max_tokens") or 8)
+                n = self._rng.randint(1, p.get("max_tokens") or 8)
                 seq = {
-                    "tokens": [random.randint(10, 1000) for _ in range(n)],
-                    "stop_reason": random.choice(["stop", "length"]),
+                    "tokens": [self._rng.randint(10, 1000) for _ in range(n)],
+                    "stop_reason": self._rng.choice(["stop", "length"]),
                 }
                 if p.get("logprobs"):
                     seq["logprobs"] = [-0.5] * n

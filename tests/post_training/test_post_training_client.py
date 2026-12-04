@@ -6,41 +6,17 @@ import pytest
 from macrocosmos import post_training
 from macrocosmos.post_training import types
 
-from .fake_gateway import FakeGateway
-
-MODEL = "Qwen/Qwen3-4B"
-
-
-@pytest.fixture
-def gw():
-    return FakeGateway()
+from .helpers import MODEL, client, datum
 
 
 @pytest.fixture
 def service(gw):
-    with post_training.PostTrainingClient(
-        api_key="test-key",
-        base_url="http://gw.test",
-        transport=gw.transport,
-        max_request_bytes=15 * 1024,  # small, so tests split batches
-    ) as client:
-        yield client
+    with client(gw, max_request_bytes=15 * 1024) as service:  # small: batches split
+        yield service
 
 
 def body(request):
     return json.loads(request.content)
-
-
-def datum(n_tokens: int) -> types.Datum:
-    tokens = list(range(1, n_tokens + 1))
-    return types.Datum(
-        model_input=types.ModelInput.from_ints(tokens),
-        loss_fn_inputs={
-            "target_tokens": types.TensorData(tokens, "int64"),
-            "logprobs": types.TensorData([-0.5] * n_tokens),
-            "advantages": types.TensorData([0.25] * n_tokens),
-        },
-    )
 
 
 def test_create_opens_a_session_then_builds_the_model(gw, service):

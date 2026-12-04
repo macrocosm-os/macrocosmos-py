@@ -8,14 +8,7 @@ import pytest
 from macrocosmos import post_training
 from macrocosmos.post_training import types
 
-from .fake_gateway import FakeGateway
-
-MODEL = "Qwen/Qwen3-4B"
-
-
-@pytest.fixture
-def gw():
-    return FakeGateway()
+from .helpers import MODEL
 
 
 @pytest.fixture
@@ -94,11 +87,3 @@ def test_a_path_that_isnt_an_adapter_is_refused(trainer):
     client, _ = trainer
     with pytest.raises(ValueError, match="mc://"):
         client.create_rest_client().get_external_weights_urls("s3://bucket/key")
-
-
-def test_the_rest_of_tinkers_rest_client_says_not_supported(trainer):
-    client, _ = trainer
-    rest = client.create_rest_client()
-    with pytest.raises(post_training.NotSupportedError):
-        rest.list_user_checkpoints()
-    assert not hasattr(rest, "made_up_method")

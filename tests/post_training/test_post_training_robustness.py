@@ -6,29 +6,11 @@ import json
 import pytest
 
 from macrocosmos import post_training
-from macrocosmos.post_training import _http, types
+from macrocosmos.post_training import types
 
-from .fake_gateway import FakeGateway
+from .helpers import MODEL
 
-MODEL = "Qwen/Qwen3-4B"
-
-
-@pytest.fixture(autouse=True)
-def no_backoff(monkeypatch):
-    monkeypatch.setattr(_http.time, "sleep", lambda _s: None)
-
-
-@pytest.fixture
-def gw():
-    return FakeGateway()
-
-
-@pytest.fixture
-def service(gw):
-    with post_training.PostTrainingClient(
-        api_key="test-key", base_url="http://gw.test", transport=gw.transport
-    ) as client:
-        yield client
+pytestmark = pytest.mark.usefixtures("no_backoff")
 
 
 def test_reads_and_idempotent_writes_are_retried_on_503(gw, service):
@@ -54,7 +36,6 @@ def test_submitting_samples_is_not_retried_after_a_502_so_nothing_is_paid_for_tw
     gw, service
 ):
     sampler = service.create_sampling_client(base_model=MODEL)
-    service._gw.max_request_bytes  # noqa: B018 - read the limits before the failure
     gw.fail_next(502)
     with pytest.raises(post_training.InternalServerError):
         sampler.sample([1, 2, 3], num_samples=2)
@@ -141,6 +122,12 @@ def test_save_state_saves_the_adapter_and_warns_once(service):
         lambda s, t: t.create_sampling_client().compute_logprobs([1]),
         lambda s, t: s.create_training_client_from_state("mc://x"),
         lambda s, t: s.create_rest_client().list_user_checkpoints(),
+        lambda s, t: s.create_rest_client().delete_checkpoint_from_tinker_path(
+            "mc://x/y"
+        ),
+        lambda s, t: s.create_rest_client().publish_checkpoint_from_tinker_path(
+            "mc://x/y"
+        ),
     ],
 )
 def test_unsupported_features_say_so(service, call):

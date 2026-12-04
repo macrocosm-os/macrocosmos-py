@@ -8,16 +8,10 @@ import pytest
 from macrocosmos import post_training
 
 from .fake_gateway import FakeGateway
-from .test_post_training_client import MODEL, datum
+from .helpers import MODEL, client, datum
 
 REQUEST_ENV = "MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES"
 INFLIGHT_ENV = "MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES"
-
-
-def client(gw, **limits):
-    return post_training.PostTrainingClient(
-        api_key="test-key", base_url="http://gw.test", transport=gw.transport, **limits
-    )
 
 
 @pytest.fixture(autouse=True)
@@ -60,11 +54,11 @@ def test_a_gateway_without_the_limits_is_an_error():
     gw.client_config = {"max_request_bytes": 5 << 20}
     with client(gw) as c:
         with pytest.raises(post_training.PostTrainingError, match="max_inflight_bytes"):
-            c._gw.max_inflight_bytes  # noqa: B018
+            _ = c._gw.max_inflight_bytes
     gw.client_config = {"max_request_bytes": "5MB", "max_inflight_bytes": 0}
     with client(gw) as c:
         with pytest.raises(ValueError, match="gateway's max_request_bytes"):
-            c._gw.max_request_bytes  # noqa: B018
+            _ = c._gw.max_request_bytes
 
 
 def test_bad_limits_fail_early(monkeypatch):
@@ -112,8 +106,12 @@ def test_sending_waits_while_the_in_flight_limit_is_full():
 
         worker = threading.Thread(target=train)
         worker.start()
-        time.sleep(1.0)
-        assert len(gw.calls("POST", r".+/forward_backward")) == 3  # the rest wait
+        sent = lambda: len(gw.calls("POST", r".+/forward_backward"))  # noqa: E731
+        deadline = time.monotonic() + 10
+        while sent() < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)  # time for a fourth to go out, if it wrongly would
+        assert sent() == 3  # the rest wait for room
 
         gw.release()
         worker.join(timeout=30)
