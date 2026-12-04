@@ -100,7 +100,8 @@ import macrocosmos as mc
 client = mc.GravityClient(api_key="<your-api-key>", app_name="my_app")
 
 response = client.gravity.BuildDataset(
-    crawler_id="<your-crawler-id>"
+    crawler_id="<your-crawler-id>",
+    max_rows=1000,
 )
 
 # Print the dataset ID
@@ -109,7 +110,7 @@ print(response)
 
 
 ### Build All Datasets
-If a Gravity task was launched with multiple crawlers, you can build multiple datasets simultaneously with this function call. Simply supply the the maximum rows to retrieve from each crawler's dataset via `build_crawlers_config` (you can obtain the crawler IDs via the `GetGravityTasks` call above). Example below for a two-crawler gravity task:
+If a Gravity task was launched with multiple crawlers, you can build multiple datasets simultaneously with this function call. Simply supply the maximum rows to retrieve from each crawler's dataset via `build_crawlers_config` (you can obtain the crawler IDs via the `GetGravityTasks` call above). Example below for a two-crawler gravity task:
 
 ```py
 import macrocosmos as mc
@@ -120,11 +121,11 @@ response = client.gravity.BuildAllDatasets(
     gravity_task_id="your-gravity-task-id",
     build_crawlers_config=[
         {
-            "crawler_id": f"crawler-0-your-gravity-task-id",
+            "crawler_id": "crawler-0-your-gravity-task-id",
             "max_rows": 100,
         },
         {
-            "crawler_id": f"crawler-1-your-gravity-task-id",
+            "crawler_id": "crawler-1-your-gravity-task-id",
             "max_rows": 200,
         },
         ],

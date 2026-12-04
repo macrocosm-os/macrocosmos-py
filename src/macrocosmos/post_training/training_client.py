@@ -14,7 +14,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
-from ._http import _ENVELOPE_BYTES, Gateway, encode
+from ._http import Gateway, encode
 from .errors import (
     APIStatusError,
     APITimeoutError,
@@ -648,11 +648,7 @@ class TrainingClient:
             {"adam_params": params, "at_step": at_step, "pending": pending},
         )
 
-    def _wait(
-        self, handle: str, timeout: Optional[float], slot: Optional["_Slot"] = None
-    ) -> Dict[str, Any]:
-        if slot is not None and slot.result is not None:
-            return slot.result
+    def _wait(self, handle: str, timeout: Optional[float]) -> Dict[str, Any]:
         try:
             result = wait_for_job(
                 self._gw,
@@ -767,7 +763,7 @@ def check_adam(params: Any, where: str) -> None:
 
 
 def _split(
-    data: List[Dict[str, Any]], max_bytes: int, envelope: int = _ENVELOPE_BYTES
+    data: List[Dict[str, Any]], max_bytes: int, envelope: int
 ) -> List[Tuple[List[Dict[str, Any]], int]]:
     """Pack datums into as few requests as fit under `max_bytes`, keeping their
     order; `envelope` is the size of a request around its datums. Returns each
