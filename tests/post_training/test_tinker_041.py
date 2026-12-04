@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 import warnings
 
 import httpx
@@ -11,27 +10,9 @@ import pytest
 from macrocosmos import post_training as tinker
 from macrocosmos.post_training import _http
 
-from .fake_gateway import FakeGateway
+from .helpers import MODEL
 
-MODEL = "Qwen/Qwen3-4B"
-
-
-@pytest.fixture(autouse=True)
-def no_backoff(monkeypatch):
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-
-
-@pytest.fixture
-def gw():
-    return FakeGateway()
-
-
-@pytest.fixture
-def service(gw):
-    with tinker.ServiceClient(
-        api_key="test-key", base_url="http://gw.test", transport=gw.transport
-    ) as client:
-        yield client
+pytestmark = pytest.mark.usefixtures("no_backoff")
 
 
 @pytest.fixture
@@ -124,22 +105,40 @@ class _AdamW:
     type = "adamw"
 
 
-def test_a_dimuon_optimizer_is_refused_before_a_session_opens(gw, service):
+class _SGD:  # e.g. torch.optim.SGD(lr=0.1)
+    def __init__(self):
+        self.defaults = {"lr": 0.1}
+
+
+@pytest.mark.parametrize(
+    "optimizer",
+    [_Dimuon(), tinker.DimuonOptimizerConfig(), {"type": "dimuon"}, _SGD()],
+    ids=["dimuon-like", "DimuonOptimizerConfig", "dict", "sgd"],
+)
+def test_a_non_adam_optimizer_is_refused_before_a_session_opens(gw, service, optimizer):
     with pytest.raises(tinker.NotSupportedError, match="only Adam"):
-        service.create_lora_training_client(base_model=MODEL, optimizer=_Dimuon())
+        service.create_lora_training_client(base_model=MODEL, optimizer=optimizer)
     assert gw.calls("POST", r"/v1/sessions") == []
 
 
-def test_adam_is_accepted_as_the_optimizer(service):
+@pytest.mark.parametrize(
+    "optimizer", [_AdamW(), tinker.AdamOptimizerConfig()], ids=["adamw-like", "config"]
+)
+def test_adam_is_accepted_as_the_optimizer(service, optimizer):
     trainer = service.create_lora_training_client(
-        base_model=MODEL, optimizer=_AdamW(), user_metadata={"run": "x"}
+        base_model=MODEL, optimizer=optimizer, user_metadata={"run": "x"}
     ).result()
     assert trainer.model_id
 
 
-def test_dimuon_params_are_refused_by_optim_step(trainer):
-    with pytest.raises(tinker.NotSupportedError, match="only Adam"):
-        trainer.optim_step(_Dimuon())
+@pytest.mark.parametrize(
+    "params",
+    [_Dimuon(), _SGD(), {"lr": 0.1}, {"learning_rate": 1e-4, "momentum": 0.9}],
+    ids=["dimuon-like", "sgd", "torch-style-dict", "unknown-field"],
+)
+def test_anything_but_adam_is_refused_by_optim_step(trainer, params):
+    with pytest.raises(tinker.NotSupportedError):
+        trainer.optim_step(params)
 
 
 # --- the gateway turning a request away (429, 503) ----------------------------------
@@ -147,7 +146,6 @@ def test_dimuon_params_are_refused_by_optim_step(trainer):
 
 def test_a_turned_away_sampling_call_is_sent_again(gw, service):
     sampler = service.create_sampling_client(base_model=MODEL)
-    service._gw.max_request_bytes  # noqa: B018 - read the limits before the failure
     gw.fail_next(429, 503)
     assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
     assert len(gw.calls("POST", r"/v1/sampling")) == 3

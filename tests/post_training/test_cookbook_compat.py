@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import math
+import threading
 import time
 
 import pytest
@@ -10,21 +11,9 @@ import pytest
 from macrocosmos import post_training as tinker
 from macrocosmos.post_training import types
 
-from .fake_gateway import FakeGateway
-from .test_post_training_client import datum
-from .test_request_limits import client
+from .helpers import MODEL, client, datum
 
-MODEL = "Qwen/Qwen3-4B"
-
-
-@pytest.fixture(autouse=True)
-def no_backoff(monkeypatch):
-    monkeypatch.setattr(time, "sleep", lambda _s: None)
-
-
-@pytest.fixture
-def gw():
-    return FakeGateway()
+pytestmark = pytest.mark.usefixtures("no_backoff")
 
 
 @pytest.fixture
@@ -188,22 +177,7 @@ def test_a_wait_too_short_for_a_sample_retry_times_out_and_can_carry_on(
     assert len(future.result().sequences) == 1  # the retry still happens
 
 
-def test_tinker_optimizer_configs_exist_and_only_adam_trains(gw):
-    with client(gw) as service:
-        with pytest.raises(tinker.NotSupportedError, match="only Adam"):
-            service.create_lora_training_client(
-                base_model=MODEL, optimizer=tinker.DimuonOptimizerConfig()
-            )
-        with pytest.raises(tinker.NotSupportedError, match="only Adam"):
-            service.create_lora_training_client(
-                base_model=MODEL, optimizer={"type": "dimuon"}
-            )
-        service.create_lora_training_client(
-            base_model=MODEL, optimizer=tinker.AdamOptimizerConfig()
-        ).result()
-
-
-def test_split_means_are_weighted_by_trained_tokens(trainer, gw, monkeypatch):
+def test_split_means_are_weighted_by_trained_tokens():
     from macrocosmos.post_training import training_client
 
     out = training_client._merge(
@@ -223,9 +197,7 @@ def test_a_step_nobody_waits_on_still_settles_and_lets_go_of_its_data(trainer):
     step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
     deadline = time.monotonic() + 5
     while not step.done() and time.monotonic() < deadline:
-        time.sleep(
-            0.01
-        )  # the fixture's no_backoff patches time.sleep; this is real time
+        threading.Event().wait(0.01)  # real time: no_backoff stubs time.sleep
     assert step.done() and step._resolve is None  # settled, its closure released
 
 
@@ -302,7 +274,6 @@ def test_a_retry_whose_sending_fails_ends_the_sample_without_paying_twice(gw, tr
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
     future = sampler.sample([1, 2, 3], num_samples=1)
-    sampler._gw.max_request_bytes  # noqa: B018 - read the limits before the failure
     gw.fail_next(*([None] * 1), 502)  # the poll answers; the resend's POST is lost
     with pytest.raises(tinker.RequestFailedError, match="sending it again failed"):
         future.result()
@@ -314,7 +285,6 @@ def test_a_retry_whose_sending_fails_ends_the_sample_without_paying_twice(gw, tr
 
 def test_402_is_a_billing_error(gw):
     with client(gw) as service:
-        service._gw.max_request_bytes  # noqa: B018
         gw.fail_next(402)
         with pytest.raises(tinker.BillingError):
             service.create_lora_training_client(base_model=MODEL)
@@ -527,18 +497,18 @@ def test_after_a_replay_a_calls_future_waits_on_the_resent_jobs(gw, trainer):
     assert call.handles and call.handles != lost  # the resent jobs, not the lost ones
 
 
-def test_optim_step_takes_adam_as_a_dict_or_tinkers_config(trainer):
+def test_optim_step_takes_adam_as_a_dict_or_tinkers_config(gw, trainer):
     for params in (
         {"learning_rate": 1e-4, "type": "adam"},
         tinker.AdamOptimizerConfig(learning_rate=1e-4),
     ):
         trainer.forward_backward([sft_datum(5)], "cross_entropy")
         trainer.optim_step(params).result()
+        sent = json.loads(gw.calls("POST", r".+/optim_step")[-1].content)["adam_params"]
+        assert sent["learning_rate"] == 1e-4 and "type" not in sent
 
 
 def test_short_waits_still_get_a_sample_retried(gw, trainer):
-    import threading
-
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
     future = sampler.sample([1, 2, 3], num_samples=1)
@@ -638,16 +608,6 @@ def test_a_submit_reply_without_a_handle_is_an_sdk_error():
             training_client._handle_of(reply, "forward_backward")
 
 
-def test_anything_but_adam_is_refused_by_optim_step(trainer):
-    class SGD:  # e.g. torch.optim.SGD(lr=0.1)
-        def __init__(self):
-            self.defaults = {"lr": 0.1}
-
-    for params in (SGD(), {"lr": 0.1}, {"learning_rate": 1e-4, "momentum": 0.9}):
-        with pytest.raises(tinker.NotSupportedError):
-            trainer.optim_step(params)
-
-
 def test_a_replay_during_a_logprobs_download_isnt_published(gw, trainer, monkeypatch):
     first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
     call = trainer._unstepped[-1]
@@ -731,17 +691,6 @@ def test_a_retired_jobs_failure_is_retried_on_the_replayed_job(
     monkeypatch.setattr(trainer, "_with_logprobs", lost_logprobs)
     loss = first.result().metrics["loss:sum"]  # not the 404
     assert loss == gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
-
-
-def test_a_non_adam_optimizer_is_refused_before_a_session_opens(gw):
-    class SGD:
-        def __init__(self):
-            self.defaults = {"lr": 0.1}
-
-    with client(gw) as service:
-        with pytest.raises(tinker.NotSupportedError, match="only Adam"):
-            service.create_lora_training_client(base_model=MODEL, optimizer=SGD())
-        assert gw.calls("POST", r"/v1/sessions") == []
 
 
 def test_a_create_job_that_vanishes_releases_the_session(gw):

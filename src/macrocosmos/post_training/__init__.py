@@ -22,11 +22,6 @@ themselves, such as Tinker's cookbook, call `post_training.compat.install()` fir
 Install with `pip install "macrocosmos[post-training]"`.
 """
 
-import sys
-
-if sys.version_info < (3, 9):  # pragma: no cover
-    raise ImportError("macrocosmos.post_training needs Python 3.9 or newer")
-
 try:
     import httpx  # noqa: F401
 except ImportError as e:  # pragma: no cover
