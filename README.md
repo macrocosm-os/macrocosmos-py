@@ -15,7 +15,7 @@ uv add macrocosmos
 ```
 
 # Usage
-For a comprehensive overview of available functionality and integration patterns, refer to the [Macrocosmos SDK guide](https://docs.macrocosmos.ai/developers/macrocosmos-sdk).
+The sections below show each client. Product documentation is at [docs.macrocosmos.ai](https://docs.macrocosmos.ai).
 
 ## SN13 OnDemandAPI
 
