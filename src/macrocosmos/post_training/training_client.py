@@ -8,7 +8,6 @@ import math
 import re
 import threading
 import time
-import warnings
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +34,7 @@ from .types import (
     OptimStepResponse,
     SaveWeightsForSamplerResponse,
     SaveWeightsExternalResponse,
+    LoadWeightsResponse,
     SaveWeightsResponse,
     TensorData,
     datum_to_wire,
@@ -87,7 +87,6 @@ class TrainingClient:
         self._settler = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="macrocosmos-post-training-steps"
         )
-        self._warned_state = False
         # Named saves, by path, and the step each was made at: sampled through an
         # unnamed save of the same weights (samplers load unnamed saves only).
         self._named_saves: Dict[str, int] = {}
@@ -433,17 +432,50 @@ class TrainingClient:
         return await run_in(self._submitter, self.save_weights_external, name, **kw)
 
     def save_state(self, name: str, **_: Any) -> APIFuture[SaveWeightsResponse]:
-        """Save the adapter's weights. The optimizer's state isn't saved yet, so a
-        run can't be resumed from this; it's here so checkpointing code runs."""
-        if not self._warned_state:
-            self._warned_state = True
-            warnings.warn(
-                "save_state saves the adapter weights only; resuming from a checkpoint is not supported yet",
-                stacklevel=2,
-            )
-        return self.save_weights_for_sampler(f"state-{name}").then(
-            lambda saved: SaveWeightsResponse(path=saved.path),
-            label=f"save_state({name})",
+        """Save the trainer's state: the LoRA's weights, AdamW's moments and the
+        step. Resolves to its path, `mc://{model_id}/states/{name}`, which
+        `load_state` and `create_training_client_from_state` take.
+
+        The trainer also keeps one after every step and when the session closes,
+        at `mc://{model_id}/latest`, so a run that stopped can resume without one."""
+        with self._lock:
+            handle = self._submit("save_state", {"name": name})
+
+        def resolve(timeout: Optional[float]) -> SaveWeightsResponse:
+            return SaveWeightsResponse(path=self._wait(handle, timeout)["path"])
+
+        return APIFuture(resolve, label=f"save_state({name})")
+
+    def load_state(self, path: str) -> APIFuture[LoadWeightsResponse]:
+        """Load a saved state's weights and step; AdamW starts fresh. `path` is one
+        `save_state` returned, or `mc://{model_id}/latest`, of this model or of
+        another session's (open or closed) on the same base model and LoRA rank."""
+        return self._load_state(path, optimizer=False)
+
+    def load_state_with_optimizer(self, path: str) -> APIFuture[LoadWeightsResponse]:
+        """Load a saved state exactly: weights, step and AdamW's moments."""
+        return self._load_state(path, optimizer=True)
+
+    def _load_state(
+        self, path: str, *, optimizer: bool
+    ) -> APIFuture[LoadWeightsResponse]:
+        # The model's step becomes the state's, and each optim_step says which step
+        # it applies at: so the load is waited on here, and the step taken from it.
+        previous = self._last_step
+        if previous is not None:
+            previous.result()  # a step still settling could replay over the loaded state
+        with self._lock:
+            if self._unstepped:
+                raise ValueError(
+                    "load_state would drop the gradients of the forward_backward calls "
+                    "sent since the last optim_step; call optim_step first"
+                )
+            handle = self._submit("load_state", {"path": path, "optimizer": optimizer})
+            result = self._wait(handle, None)
+            step = self._step = int(result["step"])
+            self._named_saves.clear()  # their step numbers no longer mean these weights
+        return APIFuture.completed(
+            LoadWeightsResponse(path=path, step=step), label=f"load_state({path})"
         )
 
     # --- async variants, shaped like Tinker's: await once to submit, again for the result
@@ -479,6 +511,14 @@ class TrainingClient:
     ) -> APIFuture[SaveWeightsResponse]:
         return await run_in(self._submitter, self.save_state, name, **kw)
 
+    async def load_state_async(self, path: str) -> APIFuture[LoadWeightsResponse]:
+        return await run_in(self._submitter, self.load_state, path)
+
+    async def load_state_with_optimizer_async(
+        self, path: str
+    ) -> APIFuture[LoadWeightsResponse]:
+        return await run_in(self._submitter, self.load_state_with_optimizer, path)
+
     async def save_weights_and_get_sampling_client_async(
         self, name: Optional[str] = None, **kw: Any
     ) -> SamplingClient:
@@ -510,11 +550,6 @@ class TrainingClient:
             "custom loss functions are not supported yet; pick a built-in loss_fn"
         )
 
-    def load_state(self, *_: Any, **__: Any) -> NoReturn:
-        raise NotSupportedError("loading a checkpoint is not supported yet")
-
-    load_state_with_optimizer = load_state
-
     async def forward_async(self, *args: Any, **kwargs: Any) -> NoReturn:
         self.forward(*args, **kwargs)
 
@@ -522,11 +557,6 @@ class TrainingClient:
         self, *args: Any, **kwargs: Any
     ) -> NoReturn:
         self.forward_backward_custom(*args, **kwargs)
-
-    async def load_state_async(self, *args: Any, **kwargs: Any) -> NoReturn:
-        self.load_state(*args, **kwargs)
-
-    load_state_with_optimizer_async = load_state_async
 
     def __repr__(self) -> str:
         return f"TrainingClient(model_id={self.model_id!r}, step={self._step})"

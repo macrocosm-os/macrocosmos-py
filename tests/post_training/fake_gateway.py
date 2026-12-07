@@ -18,6 +18,9 @@ import httpx
 MAX_BODY = 16 * 1024
 
 
+_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"  # a save's name, as the gateway takes it
+
+
 class FakeGateway:
     def __init__(
         self,
@@ -48,6 +51,8 @@ class FakeGateway:
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self.requests: List[httpx.Request] = []
         self.trainer: Dict[str, Dict[str, Any]] = {}  # model_id -> {step, pending}
+        self.states: Dict[str, int] = {}  # save_state's path -> the step it saved
+        self.loads: List[Dict[str, Any]] = []  # load_state calls the trainer ran
         self._ids = itertools.count(1)
         self._restart_next = False
         self._fail_next: List[Optional[int]] = []
@@ -121,7 +126,7 @@ class FakeGateway:
             (r"/v1/sessions/([^/]+)/models", "POST", self._create_model),
             (r"/v1/models/([^/]+)", "GET", self._model_info),
             (
-                r"/v1/models/([^/]+)/(forward_backward|optim_step|save_weights_for_sampler)",
+                r"/v1/models/([^/]+)/(forward_backward|optim_step|save_weights_for_sampler|save_state|load_state)",
                 "POST",
                 self._op,
             ),
@@ -229,6 +234,8 @@ class FakeGateway:
         if handle in self.jobs:  # a reused seq_id returns the old job
             return _ok({"handle": handle}, 202)
         t = self.trainer[model_id]
+        if op == "load_state":
+            return self._load_state(body, model_id, s, t, handle)
         if op == "forward_backward" and self.reject(body):
             # The trainer turns it down: the job fails and adds no gradients.
             self._queue(handle, None)
@@ -275,6 +282,12 @@ class FakeGateway:
                     "step": t["step"],
                     "metrics": {"grad_norm:mean": 0.42, "learning_rate:mean": 1e-4},
                 }
+        elif op == "save_state":
+            if not re.fullmatch(_NAME, body.get("name") or ""):
+                return _err(422, "name: bad state name")
+            path = f"mc://{model_id}/states/{body['name']}"
+            self.states[path] = t["step"]
+            result = {"path": path}
         else:
             suffix = (
                 f"named/{body['name']}"
@@ -287,6 +300,51 @@ class FakeGateway:
             }
             self._store_adapter(result["path"])
         self._queue(handle, result, held=op in self.hold)
+        return _ok({"handle": handle}, 202)
+
+    def _load_state(self, body, model_id, s, t, handle):
+        """As the gateway: the state's model must be the caller's, on the same base
+        model and rank; another model's state must exist (404), this model's is
+        found when the job runs (the trainer runs the model's calls in order)."""
+        m = re.fullmatch(
+            rf"mc://({_NAME})/(latest|states/{_NAME})", body.get("path") or ""
+        )
+        if m is None:
+            return _err(422, "not a saved state")
+        source_id, state_id = m.groups()
+        source = self._session(source_id.rsplit("-m", 1)[0])
+        if source is None or source["model"] != source_id:
+            return _err(404, "model not found")
+        if source["base_model"] != s["base_model"]:
+            return _err(
+                409,
+                f"the state is of {source['base_model']}, this model is {s['base_model']}",
+            )
+        rank, source_rank = (
+            s["requirements"]["max_lora_rank"],
+            source["requirements"]["max_lora_rank"],
+        )
+        if source_rank != rank:
+            return _err(
+                409, f"the state's LoRA rank is {source_rank}, this model's is {rank}"
+            )
+        step = (
+            self.trainer[source_id]["step"]
+            if state_id == "latest"
+            else self.states.get(body["path"])
+        )
+        if step is None:
+            if source_id != model_id:
+                return _err(404, "state not found")
+            self._queue(handle, None)
+            self.jobs[handle].update(
+                state="failed",
+                error=f"FileNotFoundError: no trainer state saved under {state_id!r}",
+            )
+            return _ok({"handle": handle}, 202)
+        self.loads.append({"model_id": model_id, **body})
+        t.update(step=step, pending=0)
+        self._queue(handle, {"step": step, "lora": {"rank": rank}})
         return _ok({"handle": handle}, 202)
 
     def _job(self, _body, handle):
