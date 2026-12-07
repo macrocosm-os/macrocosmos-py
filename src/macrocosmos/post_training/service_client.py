@@ -13,6 +13,9 @@ from .rest_client import RestClient, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
 
+#: The LoRA rank when none is given, as on Tinker.
+DEFAULT_LORA_RANK = 32
+
 
 class PostTrainingClient:
     """The entry point. Owns every session it opens. Also available as
@@ -78,7 +81,7 @@ class PostTrainingClient:
     def create_lora_training_client(
         self,
         base_model: str,
-        rank: int = 32,
+        rank: int = DEFAULT_LORA_RANK,
         seed: Optional[int] = None,
         train_mlp: bool = True,
         train_attn: bool = True,
@@ -185,7 +188,7 @@ class PostTrainingClient:
         )
 
     async def create_lora_training_client_async(
-        self, base_model: str, rank: int = 32, **kw: Any
+        self, base_model: str, rank: int = DEFAULT_LORA_RANK, **kw: Any
     ) -> TrainingClient:
         future = await run_in(
             _WAITERS, self.create_lora_training_client, base_model, rank, **kw
@@ -228,15 +231,12 @@ class PostTrainingClient:
         source = fetch_model_info(self._gw, parse_path(path)[0])
         created = self.create_lora_training_client(
             source.model_data.model_name or source.model_name or "",
-            rank=source.lora_rank or 32,
+            rank=source.lora_rank or DEFAULT_LORA_RANK,
         )
 
         def resolve(timeout: Optional[float]) -> TrainingClient:
             trainer = created.result(timeout)
-            load = (
-                trainer.load_state_with_optimizer if optimizer else trainer.load_state
-            )
-            load(path).result()
+            trainer._load_state(path, optimizer=optimizer).result()
             return trainer
 
         return ClientFuture(resolve, label=f"create_training_client_from_state({path})")

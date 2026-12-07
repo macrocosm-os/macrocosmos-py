@@ -472,10 +472,10 @@ class TrainingClient:
                 )
             handle = self._submit("load_state", {"path": path, "optimizer": optimizer})
             result = self._wait(handle, None)
-            self._step = int(result["step"])
+            step = self._step = int(result["step"])
             self._named_saves.clear()  # their step numbers no longer mean these weights
         return APIFuture.completed(
-            LoadWeightsResponse(path=path, step=self._step), label=f"load_state({path})"
+            LoadWeightsResponse(path=path, step=step), label=f"load_state({path})"
         )
 
     # --- async variants, shaped like Tinker's: await once to submit, again for the result
