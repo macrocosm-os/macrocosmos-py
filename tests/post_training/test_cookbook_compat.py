@@ -751,3 +751,46 @@ def test_a_call_being_replayed_doesnt_report_its_lost_jobs_result(
     assert early == [None]
     resent = gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
     assert first.result().metrics["loss:sum"] == resent
+
+
+def test_a_replay_that_cant_resend_a_call_whole_fails_it_and_the_rest(gw, monkeypatch):
+    from macrocosmos.post_training import training_client
+
+    # Only the step's own .result() resolves it, so the test sees the error.
+    monkeypatch.setattr(training_client, "_settle", lambda future: None)
+    # Room for one of the two datums per request.
+    with client(gw, max_request_bytes=850) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        good = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+        good_call = trainer._unstepped[-1]
+        split = trainer.forward_backward(
+            [sft_datum(40), sft_datum(40)], "cross_entropy"
+        )
+        later = trainer.forward_backward([sft_datum(6)], "cross_entropy")
+        real = trainer._submit_data
+        sends = []
+
+        def down_partway(body, size, owner):  # the split call's second part fails
+            sends.append(body)
+            if len(sends) == 3:
+                raise tinker.InternalServerError("gateway down", status_code=503)
+            return real(body, size, owner)
+
+        monkeypatch.setattr(trainer, "_submit_data", down_partway)
+        gw.restart_trainer()
+        step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
+        with pytest.raises(tinker.InternalServerError):
+            step.result()
+        # Neither call was resent whole: their futures say so, not a lost result.
+        for future in (split, later):
+            with pytest.raises(tinker.InternalServerError):
+                future.result()
+        monkeypatch.setattr(trainer, "_submit_data", real)
+        assert step.result().step == 1
+        # Part of the split call reached the trainer, so the step's count was one
+        # it couldn't hold: it dropped the step's data, and only `good` was resent.
+        steps = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]
+        assert [s["pending"] for s in steps] == [4, 4, 1]
+        assert len(gw.calls("POST", r".*/forward_backward")) == 4 + 2 + 1
+        resent = gw.jobs[good_call.handles[0]]["result"]["metrics"]["loss:sum"]
+        assert good.result().metrics["loss:sum"] == resent

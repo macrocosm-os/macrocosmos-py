@@ -301,32 +301,41 @@ class TrainingClient:
                         self._done(h)
                 with self._lock:
                     resent = []
-                    try:
-                        for call in step_data:
-                            if not call.failed:
-                                call.on_trainer = True
-                                # Its future waits on these now: the old jobs went
-                                # with the trainer and may never finish.
-                                sent = [
+                    for i, call in enumerate(step_data):
+                        if call.failed:
+                            continue
+                        call.on_trainer = True
+                        # Its future waits on these now: the old jobs went with
+                        # the trainer and may never finish.
+                        sent: List[Tuple[str, _Slot]] = []
+                        try:
+                            for body in call.bodies:
+                                sent.append(
                                     self._submit_data(
                                         body, len(encode(body)), call.owner
                                     )
-                                    for body in call.bodies
-                                ]
-                                handles, slots = map(list, zip(*sent))
-                                # New slots too: an old one may hold a lost job's
-                                # result. All change at once, under the lock readers
-                                # take, so no one sees a new job with an old slot.
-                                with self._inflight_lock:
-                                    call.handles, call.slots = handles, slots
-                                    call.replaying = False
-                                resent += [(h, call) for h in handles]
-                    except BaseException:
-                        # The replay stopped: no future waits on it.
+                                )
+                        except Exception as e:
+                            # The replay stops here. This call and those not yet
+                            # resent fail with the error, so their futures don't
+                            # wait on it or return a lost result. A part of this
+                            # one that reached the trainer makes the step's count
+                            # one it can't hold, so the step, asked again, has the
+                            # trainer drop it and resends only the calls above.
+                            with self._inflight_lock:
+                                for left in step_data[i:]:
+                                    if not left.failed:
+                                        partial = left is call and bool(sent)
+                                        left.fail(partial=partial, error=e)
+                            raise
+                        handles, slots = map(list, zip(*sent))
+                        # New slots too: an old one may hold a lost job's result.
+                        # All change at once, under the lock readers take, so no
+                        # one sees a new job with an old slot.
                         with self._inflight_lock:
-                            for call in step_data:
-                                call.replaying = False
-                        raise
+                            call.handles, call.slots = handles, slots
+                            call.replaying = False
+                        resent += [(h, call) for h in handles]
 
         with self._lock:
             at_step, step_data = self._step, list(self._unstepped)
@@ -630,6 +639,8 @@ class TrainingClient:
         delay = 0.2
         while True:
             with self._inflight_lock:  # a job and its slot, as a replay left them
+                if call.error is not None:  # failed by a replay; its jobs may be lost
+                    raise call.error
                 handles, slots = list(call.handles), list(call.slots)
                 replaying = call.replaying  # its jobs are lost: wait for the new ones
             results: List[Dict[str, Any]] = []
