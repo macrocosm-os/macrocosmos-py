@@ -134,11 +134,9 @@ def test_the_cookbook_rl_loop_calls_work_unchanged(tinker_on_macrocosmos):
             results = {k: await v for k, v in futures.items()}
             return {k + "_path": v.path for k, v in results.items()}
 
-        with pytest.warns(UserWarning):
-            paths = asyncio.run(save_checkpoint("final"))
-        assert paths["sampler_path"].startswith("mc://") and paths[
-            "state_path"
-        ].startswith("mc://")
+        paths = asyncio.run(save_checkpoint("final"))
+        assert paths["sampler_path"].startswith("mc://")
+        assert paths["state_path"] == f"mc://{training_client.model_id}/states/final"
 
     assert training_client.get_info().model_data.tokenizer_id == "Qwen/Qwen3-4B"
     assert [s["state"] for s in gw.sessions.values()] == ["closed"]

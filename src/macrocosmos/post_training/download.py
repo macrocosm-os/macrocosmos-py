@@ -6,15 +6,18 @@ import hashlib
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Dict, Optional
 
 from .errors import PostTrainingError
+from .service_client import PostTrainingClient
 
 # A file name the gateway may hand back: one path segment, nothing that climbs out.
-_SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
-def download(path: str, output_dir: str, *, client: Optional[Any] = None) -> str:
+def download(
+    path: str, output_dir: str, *, client: Optional[PostTrainingClient] = None
+) -> str:
     """Download the adapter saved at `path` (an `mc://` path) into `output_dir`.
 
     Writes its PEFT files (`adapter_config.json`, `adapter_model.safetensors`),
@@ -22,15 +25,13 @@ def download(path: str, output_dir: str, *, client: Optional[Any] = None) -> str
     written. Returns `output_dir`. `client` is a `PostTrainingClient`; one is made
     from the environment if not given.
     """
-    from .service_client import PostTrainingClient
-
     own = client is None
     client = client or PostTrainingClient()
     try:
         response = client.create_rest_client().get_external_weights_urls(path).result()
         files: Dict[str, bytes] = {}
         for name, url in response.urls.items():
-            if not _SAFE_NAME.fullmatch(name) or name in (".", ".."):
+            if not _SAFE_NAME.fullmatch(name):  # so never "." or ".."
                 raise PostTrainingError(f"refusing to write a file named {name!r}")
             files[name] = client._gw.fetch(url)
     finally:

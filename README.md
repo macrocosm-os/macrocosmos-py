@@ -100,7 +100,8 @@ import macrocosmos as mc
 client = mc.GravityClient(api_key="<your-api-key>", app_name="my_app")
 
 response = client.gravity.BuildDataset(
-    crawler_id="<your-crawler-id>"
+    crawler_id="<your-crawler-id>",
+    max_rows=1000,
 )
 
 # Print the dataset ID
@@ -109,7 +110,7 @@ print(response)
 
 
 ### Build All Datasets
-If a Gravity task was launched with multiple crawlers, you can build multiple datasets simultaneously with this function call. Simply supply the the maximum rows to retrieve from each crawler's dataset via `build_crawlers_config` (you can obtain the crawler IDs via the `GetGravityTasks` call above). Example below for a two-crawler gravity task:
+If a Gravity task was launched with multiple crawlers, you can build multiple datasets simultaneously with this function call. Simply supply the maximum rows to retrieve from each crawler's dataset via `build_crawlers_config` (you can obtain the crawler IDs via the `GetGravityTasks` call above). Example below for a two-crawler gravity task:
 
 ```py
 import macrocosmos as mc
@@ -120,11 +121,11 @@ response = client.gravity.BuildAllDatasets(
     gravity_task_id="your-gravity-task-id",
     build_crawlers_config=[
         {
-            "crawler_id": f"crawler-0-your-gravity-task-id",
+            "crawler_id": "crawler-0-your-gravity-task-id",
             "max_rows": 100,
         },
         {
-            "crawler_id": f"crawler-1-your-gravity-task-id",
+            "crawler_id": "crawler-1-your-gravity-task-id",
             "max_rows": 200,
         },
         ],
@@ -196,7 +197,7 @@ Differences from Tinker:
 | Models per session | Many | One; each training client opens its own session |
 | Loss functions | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`, `stable_reinforce`, custom | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`; not yet `dro`, `gspo`, `stable_reinforce` or custom |
 | Optimizer | Adam, Dimuon | Adam; another raises `NotSupportedError` |
-| Checkpoints | `save_state`, `create_training_client_from_state` | `save_state` saves the adapter only; resuming is not supported yet |
+| Checkpoints | `save_state`, `load_state(_with_optimizer)`, `create_training_client_from_state(_with_optimizer)` | The same. A state is `mc://{model_id}/states/{name}`; the trainer also keeps `mc://{model_id}/latest` after every step and at close, so a stopped run resumes without a save. Loading needs the same base model and LoRA rank; `list_checkpoints` lists adapters only |
 | Inputs | Text, images | Text |
 | Downloading weights | `save_weights_external`, then `RestClient.get_external_weights_urls` (sampler weights can't be downloaded) | The same calls, for any saved adapter, plus `RestClient.list_checkpoints(model_id)` and `post_training.download(path, output_dir)`, which checks each file's sha256. Adapters are kept for 7 days |
 | `forward`, `forward_backward_custom`, `compute_logprobs`, prompt logprobs, `get_server_capabilities`, the rest of the REST client | Supported | Not supported yet (`NotSupportedError`) |

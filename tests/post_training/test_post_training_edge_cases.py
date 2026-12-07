@@ -8,22 +8,12 @@ import time
 import pytest
 
 from macrocosmos import post_training
-from macrocosmos.post_training import _http, service_client as service_module, types
+from macrocosmos.post_training import service_client as service_module, types
 from macrocosmos.post_training.futures import APIFuture
 
-from .fake_gateway import FakeGateway
+from .helpers import MODEL
 
-MODEL = "Qwen/Qwen3-4B"
-
-
-@pytest.fixture(autouse=True)
-def no_backoff(monkeypatch):
-    monkeypatch.setattr(_http.time, "sleep", lambda _s: None)
-
-
-@pytest.fixture
-def gw():
-    return FakeGateway()
+pytestmark = pytest.mark.usefixtures("no_backoff")
 
 
 def client(gw):
@@ -66,7 +56,6 @@ def test_a_split_batch_that_fails_halfway_is_reconciled_by_the_next_step(gw):
     with client(gw) as service:
         trainer = service.create_lora_training_client(base_model=MODEL).result()
         big = [datum(300) for _ in range(6)]  # two requests
-        service._gw.max_inflight_bytes  # noqa: B018 - read the limits before the failures
         gw.fail_next(None, 500)  # the first request lands, the second doesn't
         with pytest.raises(post_training.InternalServerError):
             trainer.forward_backward(big, "importance_sampling")

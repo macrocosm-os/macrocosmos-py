@@ -30,7 +30,7 @@ def score(
     """
     prompt_tokens = prompt.to_ints()
     rewards = [reward(seq.tokens) for seq in result.sequences]
-    mean = sum(rewards) / len(rewards) if rewards else 0.0
+    baseline = mean(rewards)
     n_prompt = len(prompt_tokens) - 1  # targets are next tokens, so one position fewer
     data = []
     for seq, r in zip(result.sequences, rewards):
@@ -47,7 +47,7 @@ def score(
                     "target_tokens": TensorData(tokens[1:], "int64"),
                     "logprobs": TensorData([0.0] * n_prompt + list(seq.logprobs)),
                     "advantages": TensorData(
-                        [0.0] * n_prompt + [r - mean] * len(seq.tokens)
+                        [0.0] * n_prompt + [r - baseline] * len(seq.tokens)
                     ),
                 },
             )

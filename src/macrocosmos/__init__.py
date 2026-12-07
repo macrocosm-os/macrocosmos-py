@@ -2,20 +2,12 @@
 
 __package_name__ = "macrocosmos-py-sdk"
 
+from importlib.metadata import PackageNotFoundError, version
+
 try:
-    from importlib.metadata import PackageNotFoundError, version
-
-    try:
-        __version__ = version("macrocosmos")
-    except PackageNotFoundError:
-        __version__ = "unknown"
-except ImportError:
-    try:
-        import pkg_resources
-
-        __version__ = pkg_resources.get_distribution("macrocosmos").version
-    except Exception:
-        __version__ = "unknown"
+    __version__ = version("macrocosmos")
+except PackageNotFoundError:
+    __version__ = "unknown"
 
 # Import clients from separate files
 from .gravity_client import AsyncGravityClient, GravityClient

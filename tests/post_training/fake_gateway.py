@@ -18,6 +18,9 @@ import httpx
 MAX_BODY = 16 * 1024
 
 
+_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"  # a save's name, as the gateway takes it
+
+
 class FakeGateway:
     def __init__(
         self,
@@ -48,13 +51,20 @@ class FakeGateway:
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self.requests: List[httpx.Request] = []
         self.trainer: Dict[str, Dict[str, Any]] = {}  # model_id -> {step, pending}
+        self.states: Dict[str, int] = {}  # save_state's path -> the step it saved
+        self.loads: List[Dict[str, Any]] = []  # load_state calls the trainer ran
         self._ids = itertools.count(1)
         self._restart_next = False
         self._fail_next: List[Optional[int]] = []
+        self._rng = random.Random(0)  # made-up losses and samples, the same every run
         # The next sampling calls fail with these: (error, retryable flag or None).
         self.fail_next_samples: List[Any] = []
         self.pin_adapters = True  # False: samplers answer with their newest adapter
         self.hold: set = set()  # ops whose new jobs stay pending until release()
+        # A finished training job answers once (the gateway removes it shortly
+        # after a read); `jobs` keeps what it answered, for tests to look at.
+        self.forget_read_jobs = True
+        self.read_jobs: set = set()
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
         self.adapter_sha256: Dict[str, Dict[str, str]] = {}
         self.storage_requests: List[httpx.Request] = []
@@ -66,7 +76,9 @@ class FakeGateway:
         self._restart_next = True
 
     def fail_next(self, *statuses: Optional[int]) -> None:
-        """Answer the next requests with these statuses; `None` lets one through."""
+        """Answer the next requests with these statuses; `None` lets one through.
+        The limits read (GET /v1/client/config) is never failed: when a client
+        makes it depends on what it does first, not on the test."""
         self._fail_next.extend(statuses)
 
     def release(self) -> None:
@@ -88,7 +100,7 @@ class FakeGateway:
         if request.url.host == "storage.test":
             return self._storage(request)
         self.requests.append(request)
-        if self._fail_next:
+        if self._fail_next and request.url.path != "/v1/client/config":
             status = self._fail_next.pop(0)
             if status is not None:
                 return _err(status, "injected failure")
@@ -114,7 +126,7 @@ class FakeGateway:
             (r"/v1/sessions/([^/]+)/models", "POST", self._create_model),
             (r"/v1/models/([^/]+)", "GET", self._model_info),
             (
-                r"/v1/models/([^/]+)/(forward_backward|optim_step|save_weights_for_sampler)",
+                r"/v1/models/([^/]+)/(forward_backward|optim_step|save_weights_for_sampler|save_state|load_state)",
                 "POST",
                 self._op,
             ),
@@ -222,6 +234,8 @@ class FakeGateway:
         if handle in self.jobs:  # a reused seq_id returns the old job
             return _ok({"handle": handle}, 202)
         t = self.trainer[model_id]
+        if op == "load_state":
+            return self._load_state(body, model_id, s, t, handle)
         if op == "forward_backward" and self.reject(body):
             # The trainer turns it down: the job fails and adds no gradients.
             self._queue(handle, None)
@@ -238,7 +252,7 @@ class FakeGateway:
             n_tokens = sum(len(d["tokens"]) for d in body["data"])
             result = {
                 "metrics": {
-                    "loss:sum": round(random.uniform(0.5, 2.0) * n_tokens, 3),
+                    "loss:sum": round(self._rng.uniform(0.5, 2.0) * n_tokens, 3),
                     "clip_frac:mean": 0.1,
                 },
                 "logprobs": [[-1.0] * len(d["tokens"]) for d in body["data"]],
@@ -268,6 +282,12 @@ class FakeGateway:
                     "step": t["step"],
                     "metrics": {"grad_norm:mean": 0.42, "learning_rate:mean": 1e-4},
                 }
+        elif op == "save_state":
+            if not re.fullmatch(_NAME, body.get("name") or ""):
+                return _err(422, "name: bad state name")
+            path = f"mc://{model_id}/states/{body['name']}"
+            self.states[path] = t["step"]
+            result = {"path": path}
         else:
             suffix = (
                 f"named/{body['name']}"
@@ -282,13 +302,60 @@ class FakeGateway:
         self._queue(handle, result, held=op in self.hold)
         return _ok({"handle": handle}, 202)
 
+    def _load_state(self, body, model_id, s, t, handle):
+        """As the gateway: the state's model must be the caller's, on the same base
+        model and rank; another model's state must exist (404), this model's is
+        found when the job runs (the trainer runs the model's calls in order)."""
+        m = re.fullmatch(
+            rf"mc://({_NAME})/(latest|states/{_NAME})", body.get("path") or ""
+        )
+        if m is None:
+            return _err(422, "not a saved state")
+        source_id, state_id = m.groups()
+        source = self._session(source_id.rsplit("-m", 1)[0])
+        if source is None or source["model"] != source_id:
+            return _err(404, "model not found")
+        if source["base_model"] != s["base_model"]:
+            return _err(
+                409,
+                f"the state is of {source['base_model']}, this model is {s['base_model']}",
+            )
+        rank, source_rank = (
+            s["requirements"]["max_lora_rank"],
+            source["requirements"]["max_lora_rank"],
+        )
+        if source_rank != rank:
+            return _err(
+                409, f"the state's LoRA rank is {source_rank}, this model's is {rank}"
+            )
+        step = (
+            self.trainer[source_id]["step"]
+            if state_id == "latest"
+            else self.states.get(body["path"])
+        )
+        if step is None:
+            if source_id != model_id:
+                return _err(404, "state not found")
+            self._queue(handle, None)
+            self.jobs[handle].update(
+                state="failed",
+                error=f"FileNotFoundError: no trainer state saved under {state_id!r}",
+            )
+            return _ok({"handle": handle}, 202)
+        self.loads.append({"model_id": model_id, **body})
+        t.update(step=step, pending=0)
+        self._queue(handle, {"step": step, "lora": {"rank": rank}})
+        return _ok({"handle": handle}, 202)
+
     def _job(self, _body, handle):
         job = self.jobs.get(handle)
-        if job is None:
+        if job is None or handle in self.read_jobs:
             return _err(404, "job not found")
         job["polls"] += 1
         if job["polls"] < self.polls_until_done or job.get("held"):
             return _ok({"state": "pending", "result": None, "error": None})
+        if self.forget_read_jobs:
+            self.read_jobs.add(handle)
         return _ok(
             {
                 "state": job.get("state", "done"),
@@ -338,10 +405,10 @@ class FakeGateway:
         for i, p in enumerate(body["prompts"]):
             seqs = []
             for _ in range(p.get("n", 1)):
-                n = random.randint(1, p.get("max_tokens") or 8)
+                n = self._rng.randint(1, p.get("max_tokens") or 8)
                 seq = {
-                    "tokens": [random.randint(10, 1000) for _ in range(n)],
-                    "stop_reason": random.choice(["stop", "length"]),
+                    "tokens": [self._rng.randint(10, 1000) for _ in range(n)],
+                    "stop_reason": self._rng.choice(["stop", "length"]),
                 }
                 if p.get("logprobs"):
                     seq["logprobs"] = [-0.5] * n

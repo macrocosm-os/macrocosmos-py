@@ -8,13 +8,12 @@ import math
 import re
 import threading
 import time
-import warnings
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
-from ._http import _ENVELOPE_BYTES, Gateway, encode
+from ._http import Gateway, encode
 from .errors import (
     APIStatusError,
     APITimeoutError,
@@ -35,6 +34,7 @@ from .types import (
     OptimStepResponse,
     SaveWeightsForSamplerResponse,
     SaveWeightsExternalResponse,
+    LoadWeightsResponse,
     SaveWeightsResponse,
     TensorData,
     datum_to_wire,
@@ -48,8 +48,6 @@ _MAX_REPLAYS = 3
 SUPPORTED_LOSSES = frozenset({"cross_entropy", "importance_sampling", "ppo", "cispo"})
 logger = logging.getLogger(__name__)
 
-#: How long one look at a job waits before checking whether a replay replaced it.
-_ROOM_POLL_S = 5.0
 _ROLLOUT_PATH = re.compile(r"mc://(?P<model_id>[^/]+)/adapters/rollout-(?P<n>\d+)")
 
 
@@ -89,7 +87,6 @@ class TrainingClient:
         self._settler = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="macrocosmos-post-training-steps"
         )
-        self._warned_state = False
         # Named saves, by path, and the step each was made at: sampled through an
         # unnamed save of the same weights (samplers load unnamed saves only).
         self._named_saves: Dict[str, int] = {}
@@ -141,20 +138,6 @@ class TrainingClient:
             [datum_to_wire(d) for d in data], self._gw.max_request_bytes, envelope
         )
         call = _Call()
-        with self._lock:
-            self._unstepped.append(call)
-            try:
-                for batch, size in batches:
-                    body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
-                    call.bodies.append(body)
-                    handle = self._submit_data(body, size)
-                    call.handles.append(handle)
-                    call.slots.append(self._slot_for(handle))
-            except BaseException:
-                # Not sent whole: the call fails, as on Tinker, and none of it is
-                # part of the step (the step drops any part that reached the trainer).
-                call.fail(partial=True)
-                raise
 
         def resolve(timeout: Optional[float]) -> ForwardBackwardOutput:
             deadline = time.monotonic() + (
@@ -195,15 +178,31 @@ class TrainingClient:
                     if call.handles != used:
                         continue
                     call.reported = True
+                    for slot in call.slots:  # the output has them now
+                        slot.result = None
                 return output
 
         future = APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
         # Results are kept for a job only while this future exists to read them.
+        # Set before sending: making room for a later request can fetch an earlier
+        # one's result, which the gateway won't answer for long once it's read.
         call.owner = weakref.ref(
             future, functools.partial(_forget_results, weakref.ref(call))
         )
-        for slot in call.slots:
-            slot.owner = call.owner
+        with self._lock:
+            self._unstepped.append(call)
+            try:
+                for batch, size in batches:
+                    body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
+                    call.bodies.append(body)
+                    handle, slot = self._submit_data(body, size, call.owner)
+                    call.handles.append(handle)
+                    call.slots.append(slot)
+            except BaseException:
+                # Not sent whole: the call fails, as on Tinker, and none of it is
+                # part of the step (the step drops any part that reached the trainer).
+                call.fail(partial=True)
+                raise
         return future
 
     def optim_step(
@@ -250,7 +249,7 @@ class TrainingClient:
                 if resent is not None:
                     for h, call in resent:
                         try:
-                            self._wait(h, _remaining(deadline))
+                            self._wait_data(h, _remaining(deadline))
                         except RequestFailedError as e:
                             # Turned down this time: the call fails, its future says
                             # so, and the step's count makes the trainer drop any
@@ -301,14 +300,14 @@ class TrainingClient:
                             call.on_trainer = True
                             # Its future waits on these now: the old jobs went with
                             # the trainer and may never finish.
-                            handles = [
-                                self._submit_data(body, len(encode(body)))
+                            sent = [
+                                self._submit_data(body, len(encode(body)), call.owner)
                                 for body in call.bodies
                             ]
+                            handles, slots = map(list, zip(*sent))
                             # New slots too: an old one may hold a lost job's
                             # result. Both change at once, under the lock readers
                             # take, so no one sees a new job with an old slot.
-                            slots = [self._slot_for(h, call.owner) for h in handles]
                             with self._inflight_lock:
                                 call.handles, call.slots = handles, slots
                             resent += [(h, call) for h in handles]
@@ -433,17 +432,50 @@ class TrainingClient:
         return await run_in(self._submitter, self.save_weights_external, name, **kw)
 
     def save_state(self, name: str, **_: Any) -> APIFuture[SaveWeightsResponse]:
-        """Save the adapter's weights. The optimizer's state isn't saved yet, so a
-        run can't be resumed from this; it's here so checkpointing code runs."""
-        if not self._warned_state:
-            self._warned_state = True
-            warnings.warn(
-                "save_state saves the adapter weights only; resuming from a checkpoint is not supported yet",
-                stacklevel=2,
-            )
-        return self.save_weights_for_sampler(f"state-{name}").then(
-            lambda saved: SaveWeightsResponse(path=saved.path),
-            label=f"save_state({name})",
+        """Save the trainer's state: the LoRA's weights, AdamW's moments and the
+        step. Resolves to its path, `mc://{model_id}/states/{name}`, which
+        `load_state` and `create_training_client_from_state` take.
+
+        The trainer also keeps one after every step and when the session closes,
+        at `mc://{model_id}/latest`, so a run that stopped can resume without one."""
+        with self._lock:
+            handle = self._submit("save_state", {"name": name})
+
+        def resolve(timeout: Optional[float]) -> SaveWeightsResponse:
+            return SaveWeightsResponse(path=self._wait(handle, timeout)["path"])
+
+        return APIFuture(resolve, label=f"save_state({name})")
+
+    def load_state(self, path: str) -> APIFuture[LoadWeightsResponse]:
+        """Load a saved state's weights and step; AdamW starts fresh. `path` is one
+        `save_state` returned, or `mc://{model_id}/latest`, of this model or of
+        another session's (open or closed) on the same base model and LoRA rank."""
+        return self._load_state(path, optimizer=False)
+
+    def load_state_with_optimizer(self, path: str) -> APIFuture[LoadWeightsResponse]:
+        """Load a saved state exactly: weights, step and AdamW's moments."""
+        return self._load_state(path, optimizer=True)
+
+    def _load_state(
+        self, path: str, *, optimizer: bool
+    ) -> APIFuture[LoadWeightsResponse]:
+        # The model's step becomes the state's, and each optim_step says which step
+        # it applies at: so the load is waited on here, and the step taken from it.
+        previous = self._last_step
+        if previous is not None:
+            previous.result()  # a step still settling could replay over the loaded state
+        with self._lock:
+            if self._unstepped:
+                raise ValueError(
+                    "load_state would drop the gradients of the forward_backward calls "
+                    "sent since the last optim_step; call optim_step first"
+                )
+            handle = self._submit("load_state", {"path": path, "optimizer": optimizer})
+            result = self._wait(handle, None)
+            step = self._step = int(result["step"])
+            self._named_saves.clear()  # their step numbers no longer mean these weights
+        return APIFuture.completed(
+            LoadWeightsResponse(path=path, step=step), label=f"load_state({path})"
         )
 
     # --- async variants, shaped like Tinker's: await once to submit, again for the result
@@ -479,6 +511,14 @@ class TrainingClient:
     ) -> APIFuture[SaveWeightsResponse]:
         return await run_in(self._submitter, self.save_state, name, **kw)
 
+    async def load_state_async(self, path: str) -> APIFuture[LoadWeightsResponse]:
+        return await run_in(self._submitter, self.load_state, path)
+
+    async def load_state_with_optimizer_async(
+        self, path: str
+    ) -> APIFuture[LoadWeightsResponse]:
+        return await run_in(self._submitter, self.load_state_with_optimizer, path)
+
     async def save_weights_and_get_sampling_client_async(
         self, name: Optional[str] = None, **kw: Any
     ) -> SamplingClient:
@@ -510,11 +550,6 @@ class TrainingClient:
             "custom loss functions are not supported yet; pick a built-in loss_fn"
         )
 
-    def load_state(self, *_: Any, **__: Any) -> NoReturn:
-        raise NotSupportedError("loading a checkpoint is not supported yet")
-
-    load_state_with_optimizer = load_state
-
     async def forward_async(self, *args: Any, **kwargs: Any) -> NoReturn:
         self.forward(*args, **kwargs)
 
@@ -522,11 +557,6 @@ class TrainingClient:
         self, *args: Any, **kwargs: Any
     ) -> NoReturn:
         self.forward_backward_custom(*args, **kwargs)
-
-    async def load_state_async(self, *args: Any, **kwargs: Any) -> NoReturn:
-        self.load_state(*args, **kwargs)
-
-    load_state_with_optimizer_async = load_state_async
 
     def __repr__(self) -> str:
         return f"TrainingClient(model_id={self.model_id!r}, step={self._step})"
@@ -543,15 +573,20 @@ class TrainingClient:
         )
         return _handle_of(reply, op)
 
-    def _submit_data(self, body: Dict[str, Any], size: int) -> str:
+    def _submit_data(
+        self, body: Dict[str, Any], size: int, owner: Any
+    ) -> Tuple[str, "_Slot"]:
         """Queue one forward_backward request of `size` bytes, first waiting for
-        room under the in-flight limit. Call with the lock held."""
+        room under the in-flight limit, and return its job and the slot its
+        result is kept in for `owner` (a weak reference to the future that reads
+        it), made before the job counts as in flight. Call with the lock held."""
         self._make_room(size)
         handle = self._submit("forward_backward", body)
+        slot = self._slot_of(handle, owner)
         if self._gw.max_inflight_bytes:
             with self._inflight_lock:
                 self._inflight[handle] = size
-        return handle
+        return handle, slot
 
     def _make_room(self, size: int) -> None:
         """Wait for the oldest requests to finish until `size` more bytes fit.
@@ -562,39 +597,41 @@ class TrainingClient:
                 if not self._inflight or sum(self._inflight.values()) + size <= limit:
                     return
                 oldest = next(iter(self._inflight))
-            result = self._wait_for_room(oldest)
-            with self._inflight_lock:
-                self._inflight.pop(oldest, None)
-                slot = self._slots.get(oldest)
-                owner = slot.owner() if slot is not None and slot.owner else None
-                if owner is not None and result is not None:  # its future is still kept
-                    slot.result = result
+            self._wait_for_room(oldest)
+            self._done(oldest)  # also when it timed out, was retired or is gone
 
-    def _wait_for_room(self, oldest: str) -> Optional[Dict[str, Any]]:
-        """The oldest request's result once it finishes, or None: it failed (its
-        future reports it), a replay retired it (a lost job), or it never
-        finished within DEFAULT_TRAIN_TIMEOUT_S."""
-        give_up = time.monotonic() + DEFAULT_TRAIN_TIMEOUT_S
-        while True:
-            try:
-                return wait_for_job(self._gw, oldest, _ROOM_POLL_S)
-            except RequestFailedError:
-                return None
-            except APITimeoutError:
-                with self._inflight_lock:
-                    retired = oldest not in self._inflight
-                if retired or time.monotonic() >= give_up:
-                    return None
+    def _wait_for_room(self, oldest: str) -> None:
+        """Wait until the oldest request finishes (its outcome is kept in its slot
+        for its future), a replay retires it (a lost job), or
+        DEFAULT_TRAIN_TIMEOUT_S passes."""
+        slot = self._slot_of(oldest)
+
+        def finished() -> bool:
+            with self._inflight_lock:
+                if oldest not in self._inflight:  # retired
+                    return True
+            return self._read(oldest, slot)
+
+        try:
+            futures.poll(finished, bool, timeout=DEFAULT_TRAIN_TIMEOUT_S, what=oldest)
+        except (APITimeoutError, APIStatusError):
+            return  # e.g. lost with a trainer (404): its own future reports it
+        self._fetch_logprobs(slot)
 
     def _replaced(self, call: "_Call", handles: List[str]) -> bool:
         """Whether a replay has given the call new jobs since `handles`."""
         with self._inflight_lock:
             return call.handles != handles
 
-    def _slot_for(self, handle: str, owner: Any = None) -> "_Slot":
-        slot = _Slot()
-        slot.owner = owner
-        self._slots[handle] = slot
+    def _slot_of(self, handle: str, owner: Any = None) -> "_Slot":
+        """The job's slot, made if none is kept (as for a job no future reads any
+        more), so its one read is shared by its readers."""
+        with self._inflight_lock:
+            slot = self._slots.get(handle)
+            if slot is None:
+                slot = self._slots[handle] = _Slot()
+            if owner is not None:
+                slot.owner = owner
         return slot
 
     def _wait_call(
@@ -610,19 +647,10 @@ class TrainingClient:
                 handles, slots = list(call.handles), list(call.slots)
             results: List[Dict[str, Any]] = []
             for handle, slot in zip(handles, slots):
-                if slot.result is None:
-                    job = fetch_job(self._gw, handle)
-                    if job.get("state") == "failed":
-                        self._done(handle)
-                        raise RequestFailedError(
-                            f"{handle} failed: {job.get('error') or 'no reason given'}",
-                            handle=handle,
-                        )
-                    if job.get("state") != "done":
-                        break
-                    self._done(handle)
-                    slot.result = job.get("result") or {}
-                results.append(slot.result)
+                if not self._read(handle, slot):
+                    break
+                _raise_if_failed(handle, slot)
+                results.append(slot.result or {})
             else:
                 return results, handles
             if time.monotonic() + delay > deadline:
@@ -648,33 +676,80 @@ class TrainingClient:
             {"adam_params": params, "at_step": at_step, "pending": pending},
         )
 
-    def _wait(
-        self, handle: str, timeout: Optional[float], slot: Optional["_Slot"] = None
-    ) -> Dict[str, Any]:
-        if slot is not None and slot.result is not None:
-            return slot.result
-        try:
-            result = wait_for_job(
-                self._gw,
-                handle,
-                DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
-            )
-        except RequestFailedError:
-            self._done(handle)
-            raise
-        self._done(handle)
-        return result
+    def _wait(self, handle: str, timeout: Optional[float]) -> Dict[str, Any]:
+        """Wait for a job its own future reads once (not a forward_backward)."""
+        return wait_for_job(
+            self._gw, handle, DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout
+        )
 
     def _job_failed(self, handle: str) -> bool:
-        """Whether a training job has finished as failed, from one look (no waiting:
-        a call lost with a trainer may never finish). Best effort: a job not yet
-        final, or a failed look, counts as not failed, and is resent."""
+        """Whether a forward_backward job has finished as failed, from one look (no
+        waiting: a call lost with a trainer may never finish). Best effort: a job
+        not yet final, or a failed look, counts as not failed, and is resent."""
+        slot = self._slot_of(handle)
         for attempt in range(3):
             try:
-                return fetch_job(self._gw, handle).get("state") == "failed"
+                return self._read(handle, slot, wait=False) and slot.error is not None
             except Exception:  # noqa: BLE001 - try again, then count it as not failed
                 time.sleep(0.5 * 2**attempt)
         return False
+
+    def _read(self, handle: str, slot: "_Slot", wait: bool = True) -> bool:
+        """Whether a forward_backward job has finished. The gateway removes a
+        finished job shortly after it is read, so it is read once, by one reader
+        at a time, into `slot`. With `wait=False`, a job another reader is
+        looking at counts as not finished yet."""
+        if slot.done:
+            return True
+        if not slot.lock.acquire(blocking=wait):
+            return False
+        try:
+            if slot.done:
+                return True
+            job = fetch_job(self._gw, handle)
+            if job.get("state") not in ("done", "failed"):
+                return False
+            kept = slot.owner is not None and slot.owner() is not None
+            with self._inflight_lock:
+                self._inflight.pop(handle, None)
+                if job["state"] == "failed":
+                    slot.error = job.get("error") or "no reason given"
+                elif kept:
+                    slot.result = job.get("result") or {}
+                slot.done = True
+        finally:
+            slot.lock.release()
+        return True
+
+    def _fetch_logprobs(self, slot: "_Slot") -> None:
+        """Fetch a kept result's log-probs now: their link lasts an hour, and the
+        future may read the result later than that. Its future tries again if
+        this fails."""
+        result = slot.result
+        if result is None:
+            return
+        try:
+            fetched = self._with_logprobs(result)
+        except PostTrainingError:
+            return
+        # Kept only if no one dropped the result meanwhile (its future reported
+        # it, under this lock, or was garbage-collected): else it would stay in
+        # memory for nothing.
+        with self._inflight_lock:
+            alive = slot.owner is not None and slot.owner() is not None
+            if slot.result is result and alive:
+                slot.result = fetched
+
+    def _wait_data(self, handle: str, timeout: Optional[float]) -> None:
+        """Wait for a forward_backward job; RequestFailedError if it failed."""
+        slot = self._slot_of(handle)
+        futures.poll(
+            lambda: self._read(handle, slot),
+            bool,
+            timeout=DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
+            what=handle,
+        )
+        _raise_if_failed(handle, slot)
 
     def _with_logprobs(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """A forward_backward result with its log-probs. Over the trainer's inline
@@ -697,6 +772,11 @@ def _handle_of(reply: Any, what: str) -> str:
     raise PostTrainingError(
         f"{what}: the gateway's reply has no job handle: {reply!r:.200}"
     )
+
+
+def _raise_if_failed(handle: str, slot: "_Slot") -> None:
+    if slot.error is not None:
+        raise RequestFailedError(f"{handle} failed: {slot.error}", handle=handle)
 
 
 def _forget_results(call_ref: "weakref.ref[_Call]", _dead: Any) -> None:
@@ -767,7 +847,7 @@ def check_adam(params: Any, where: str) -> None:
 
 
 def _split(
-    data: List[Dict[str, Any]], max_bytes: int, envelope: int = _ENVELOPE_BYTES
+    data: List[Dict[str, Any]], max_bytes: int, envelope: int
 ) -> List[Tuple[List[Dict[str, Any]], int]]:
     """Pack datums into as few requests as fit under `max_bytes`, keeping their
     order; `envelope` is the size of a request around its datums. Returns each
@@ -821,12 +901,15 @@ class _Call:
 
 
 class _Slot:
-    """A forward_backward request's result, fetched before its future read it."""
+    """A forward_backward request's outcome, kept from the one read of its job."""
 
-    __slots__ = ("result", "owner", "__weakref__")
+    __slots__ = ("done", "result", "error", "owner", "lock", "__weakref__")
 
     def __init__(self) -> None:
-        self.result: Optional[Dict[str, Any]] = None
+        self.lock = threading.Lock()  # held while its job is read
+        self.done = False  # its job has finished and been read
+        self.result: Optional[Dict[str, Any]] = None  # kept while `owner` lives
+        self.error: Optional[str] = None  # why it failed
         self.owner: Any = None  # a weak reference to the future that reads it
 
 
