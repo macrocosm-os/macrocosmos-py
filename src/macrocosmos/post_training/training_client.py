@@ -294,18 +294,22 @@ class TrainingClient:
                     )
                 # Until each call's resent jobs are in, its future waits: its old
                 # jobs' results are about to be read, and are lost.
-                with self._inflight_lock:
+                try:
+                    with self._inflight_lock:
+                        for call in step_data:
+                            call.replaying = not call.failed
                     for call in step_data:
-                        call.replaying = not call.failed
-                for call in step_data:
-                    if not call.failed and any(map(self._job_failed, call.handles)):
-                        # Turned down, even if nobody read the error.
-                        call.fail(partial=len(call.handles) > 1)
-                    # The trainer dropped what it had of the step; its original
-                    # requests no longer count towards the in-flight limit.
-                    call.on_trainer = False
-                    for h in call.handles:
-                        self._done(h)
+                        if not call.failed and any(map(self._job_failed, call.handles)):
+                            # Turned down, even if nobody read the error.
+                            call.fail(partial=len(call.handles) > 1)
+                        # The trainer dropped what it had of the step; its original
+                        # requests no longer count towards the in-flight limit.
+                        call.on_trainer = False
+                        for h in call.handles:
+                            self._done(h)
+                except BaseException as e:  # a Ctrl-C too: don't leave them waiting
+                    self._abandon(step_data, at_step, e)
+                    raise
                 with self._lock:
                     resent = []
                     for i, call in enumerate(step_data):
@@ -320,7 +324,7 @@ class TrainingClient:
                                 size = len(encode(body))
                                 self._make_room(size)
                                 sent.append(self._submit_data(body, size, call.owner))
-                        except Exception as e:
+                        except BaseException as e:
                             # The replay stops here. This call and those not yet
                             # resent fail for good (a network error alone would
                             # leave their futures unsettled), so they don't wait
@@ -328,18 +332,16 @@ class TrainingClient:
                             # without them: a part of this one that reached the
                             # trainer makes its count one the trainer can't hold,
                             # so it drops the step's data and asks again, and
-                            # only the calls above are resent.
-                            failure = RequestFailedError(
-                                f"forward_backward: not resent when a trainer restart "
-                                f"replayed step {at_step}: {type(e).__name__}: {e}",
-                                retryable=isinstance(e, futures._TRANSIENT),
+                            # only the calls above are resent. A Ctrl-C fails
+                            # them the same way, then stops the step.
+                            self._abandon(
+                                step_data[i:],
+                                at_step,
+                                e,
+                                partial=call if sent else None,
                             )
-                            failure.__cause__ = e
-                            with self._inflight_lock:
-                                for left in step_data[i:]:
-                                    if not left.failed:
-                                        partial = left is call and bool(sent)
-                                        left.fail(partial=partial, error=failure)
+                            if not isinstance(e, Exception):
+                                raise
                             break
                         handles, slots = map(list, zip(*sent))
                         # New slots too: an old one may hold a lost job's result.
@@ -669,6 +671,27 @@ class TrainingClient:
                 )
             time.sleep(delay)
             delay = min(delay * 1.5, futures.MAX_POLL_DELAY_S)
+
+    def _abandon(
+        self,
+        calls: List["_Call"],
+        at_step: int,
+        e: BaseException,
+        partial: Optional["_Call"] = None,
+    ) -> None:
+        """Fail for good the calls a step's replay didn't resend, because of `e`, so
+        their futures raise instead of waiting on jobs the trainer lost. `partial`
+        is one that got part of itself onto the trainer."""
+        failure = RequestFailedError(
+            f"forward_backward: not resent when a trainer restart "
+            f"replayed step {at_step}: {type(e).__name__}: {e}",
+            retryable=isinstance(e, futures._TRANSIENT),
+        )
+        failure.__cause__ = e
+        with self._inflight_lock:
+            for call in calls:
+                if not call.failed:
+                    call.fail(partial=call is partial, error=failure)
 
     def _submit_step(
         self, params: Dict[str, float], at_step: int, step_data: List["_Call"]

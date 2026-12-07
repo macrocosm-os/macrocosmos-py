@@ -794,3 +794,33 @@ def test_a_replay_that_cant_resend_a_call_whole_fails_it_and_the_rest(gw, monkey
         assert len(gw.calls("POST", r".*/forward_backward")) == 4 + 2 + 1
         resent = gw.jobs[good_call.handles[0]]["result"]["metrics"]["loss:sum"]
         assert good.result().metrics["loss:sum"] == resent
+
+
+@pytest.mark.parametrize("where", ["checking", "resending"])
+def test_a_replay_cut_short_by_ctrl_c_fails_the_calls_it_didnt_resend(
+    gw, monkeypatch, where
+):
+    from macrocosmos.post_training import training_client
+
+    monkeypatch.setattr(training_client, "_settle", lambda future: None)
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+        later = trainer.forward_backward([sft_datum(6)], "cross_entropy")
+
+        def interrupt(*_):
+            raise KeyboardInterrupt
+
+        # While it checks which old jobs were turned down, or on its first resend.
+        target = "_job_failed" if where == "checking" else "_submit_data"
+        monkeypatch.setattr(trainer, target, interrupt)
+        gw.restart_trainer()
+        step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
+        with pytest.raises(KeyboardInterrupt):
+            step.result()
+        # Their futures raise at once, not wait on jobs the trainer lost.
+        for future in (first, later):
+            with pytest.raises(tinker.RequestFailedError, match="not resent") as e:
+                future.result(timeout=2)
+            assert not e.value.retryable
+            assert isinstance(e.value.__cause__, KeyboardInterrupt)
