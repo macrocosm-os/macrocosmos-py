@@ -30,12 +30,14 @@ The package supports Python 3.9+. Follow the existing style: `from __future__ im
 - `post_training.compat.install()` registers this package as `tinker` in `sys.modules`, so libraries that import `tinker` (the Tinker cookbook) run unchanged. If such code imports a module path we don't register yet, add it to `src/macrocosmos/post_training/compat.py` and cover it in `tests/post_training/test_cookbook_compat.py`.
 - A Tinker feature Macrocosmos doesn't offer raises `NotSupportedError` (`src/macrocosmos/post_training/errors.py`) with a message naming what is missing. Never accept and silently ignore an argument, and never return a placeholder result.
 - When support for a Tinker feature changes, update the "Differences from Tinker" table in README.md in the same PR.
+- An SDK change that needs a new gateway route stays a draft PR until the route is live on staging and the change has been run against it there.
 - Retries are already handled: 429/503 in `src/macrocosmos/post_training/_http.py`, failed samples in `src/macrocosmos/post_training/sampling_client.py`. Don't add retry loops or timeouts around them elsewhere.
 
 ## Tests
 
 - Post-training tests run against `tests/post_training/fake_gateway.py`, an in-memory gateway that follows the `/v1` contract. Use the existing `gw` / `service` fixtures rather than building clients by hand.
 - A new gateway call needs its route in `FakeGateway` and a test that goes through it. Tests never use the network or a real key.
+- The gateway removes a finished training job a minute after it is read, and `FakeGateway` answers one only once. Read each job once and keep the result: a second read is a 404.
 - Tinker parity lives in `tests/post_training/test_tinker_041.py` (calling conventions) and `tests/post_training/test_cookbook_compat.py` (the cookbook's RL loop through `compat.install()`). Extend them when you add Tinker surface.
 
 ## Public repo, secrets and cost
