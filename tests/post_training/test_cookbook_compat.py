@@ -779,14 +779,14 @@ def test_a_replay_that_cant_resend_a_call_whole_fails_it_and_the_rest(gw, monkey
         monkeypatch.setattr(trainer, "_submit_data", down_partway)
         gw.restart_trainer()
         step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
-        with pytest.raises(tinker.InternalServerError):
-            step.result()
-        # Neither call was resent whole: their futures say so, not a lost result.
+        assert step.result().step == 1  # it went on without them
+        # Neither call was resent whole: their futures fail for good, not with a
+        # network error they'd keep raising unsettled, nor with a lost result.
         for future in (split, later):
-            with pytest.raises(tinker.InternalServerError):
+            with pytest.raises(tinker.RequestFailedError, match="not resent") as e:
                 future.result()
-        monkeypatch.setattr(trainer, "_submit_data", real)
-        assert step.result().step == 1
+            assert future.done() and e.value.retryable
+            assert isinstance(e.value.__cause__, tinker.InternalServerError)
         # Part of the split call reached the trainer, so the step's count was one
         # it couldn't hold: it dropped the step's data, and only `good` was resent.
         steps = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]

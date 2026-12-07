@@ -322,17 +322,25 @@ class TrainingClient:
                                 sent.append(self._submit_data(body, size, call.owner))
                         except Exception as e:
                             # The replay stops here. This call and those not yet
-                            # resent fail with the error, so their futures don't
-                            # wait on it or return a lost result. A part of this
-                            # one that reached the trainer makes the step's count
-                            # one it can't hold, so the step, asked again, has the
-                            # trainer drop it and resends only the calls above.
+                            # resent fail for good (a network error alone would
+                            # leave their futures unsettled), so they don't wait
+                            # on it or return a lost result. The step goes on
+                            # without them: a part of this one that reached the
+                            # trainer makes its count one the trainer can't hold,
+                            # so it drops the step's data and asks again, and
+                            # only the calls above are resent.
+                            failure = RequestFailedError(
+                                f"forward_backward: not resent when a trainer restart "
+                                f"replayed step {at_step}: {type(e).__name__}: {e}",
+                                retryable=isinstance(e, futures._TRANSIENT),
+                            )
+                            failure.__cause__ = e
                             with self._inflight_lock:
                                 for left in step_data[i:]:
                                     if not left.failed:
                                         partial = left is call and bool(sent)
-                                        left.fail(partial=partial, error=e)
-                            raise
+                                        left.fail(partial=partial, error=failure)
+                            break
                         handles, slots = map(list, zip(*sent))
                         # New slots too: an old one may hold a lost job's result.
                         # All change at once, under the lock readers take, so no
