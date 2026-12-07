@@ -176,7 +176,7 @@ class TrainingClient:
                 with self._inflight_lock:
                     if call.error is not None:  # turned down when a replay resent it
                         raise call.error
-                    if call.handles != used or call.replaying:
+                    if call.superseded(used):
                         continue
                     call.reported = True
                     for slot in call.slots:  # the output has them now
@@ -194,14 +194,13 @@ class TrainingClient:
             self._unstepped.append(call)
             try:
                 for batch, size in batches:
-                    if call.slots:
-                        # Making room may read an earlier part: if the trainer
-                        # turned it down, the call fails as a whole, so the rest
-                        # isn't sent. Its future raises the trainer's error.
-                        self._make_room(size)
-                        if any(slot.error is not None for slot in call.slots):
-                            call.fail(partial=len(call.handles) > 1)
-                            break
+                    # Making room may read an earlier part: if the trainer turned
+                    # it down, the call fails as a whole, so the rest isn't sent.
+                    # Its future raises the trainer's error.
+                    self._make_room(size)
+                    if any(slot.error is not None for slot in call.slots):
+                        call.fail(partial=len(call.handles) > 1)
+                        break
                     body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
                     call.bodies.append(body)
                     handle, slot = self._submit_data(body, size, call.owner)
@@ -318,11 +317,9 @@ class TrainingClient:
                         sent: List[Tuple[str, _Slot]] = []
                         try:
                             for body in call.bodies:
-                                sent.append(
-                                    self._submit_data(
-                                        body, len(encode(body)), call.owner
-                                    )
-                                )
+                                size = len(encode(body))
+                                self._make_room(size)
+                                sent.append(self._submit_data(body, size, call.owner))
                         except Exception as e:
                             # The replay stops here. This call and those not yet
                             # resent fail with the error, so their futures don't
@@ -578,11 +575,10 @@ class TrainingClient:
     def _submit_data(
         self, body: Dict[str, Any], size: int, owner: Any
     ) -> Tuple[str, "_Slot"]:
-        """Queue one forward_backward request of `size` bytes, first waiting for
-        room under the in-flight limit, and return its job and the slot its
-        result is kept in for `owner` (a weak reference to the future that reads
-        it), made before the job counts as in flight. Call with the lock held."""
-        self._make_room(size)
+        """Queue one forward_backward request of `size` bytes, once `_make_room`
+        has made room for it, and return its job and the slot its result is kept
+        in for `owner` (a weak reference to the future that reads it), made
+        before the job counts as in flight. Call with the lock held."""
         handle = self._submit("forward_backward", body)
         slot = self._slot_of(handle, owner)
         if self._gw.max_inflight_bytes:
@@ -624,7 +620,7 @@ class TrainingClient:
         """Whether a replay has given the call new jobs since `handles`, or is
         about to."""
         with self._inflight_lock:
-            return call.handles != handles or call.replaying
+            return call.superseded(handles)
 
     def _slot_of(self, handle: str, owner: Any = None) -> "_Slot":
         """The job's slot, made if none is kept (as for a job no future reads any
@@ -901,6 +897,11 @@ class _Call:
     """Its future has returned its output."""
     replaying: bool = False
     """A step's replay is replacing its jobs: its future waits for the new ones."""
+
+    def superseded(self, handles: List[str]) -> bool:
+        """Whether a replay has replaced `handles`, or is about to. Call under
+        the client's `_inflight_lock`."""
+        return self.handles != handles or self.replaying
 
     def fail(self, *, partial: bool, error: Optional[BaseException] = None) -> None:
         self.failed = True
