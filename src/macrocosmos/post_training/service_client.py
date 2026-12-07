@@ -130,14 +130,20 @@ class PostTrainingClient:
             self._release(session_id)  # don't hold GPUs for a model that won't exist
             raise
 
+        # The create job's result, kept: the gateway removes a finished job shortly
+        # after it is read, so waiting again (to retry the model's info) can't.
+        read: Dict[str, Any] = {}
+
         def resolve(timeout: Optional[float]) -> TrainingClient:
             try:
-                result = wait_for_job(
-                    self._gw,
-                    created["handle"],
-                    DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
-                    what=f"creating the LoRA on {base_model}",
-                )
+                if "result" not in read:
+                    read["result"] = wait_for_job(
+                        self._gw,
+                        created["handle"],
+                        DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
+                        what=f"creating the LoRA on {base_model}",
+                    )
+                result = read["result"]
             except _TRANSIENT:
                 raise  # wait again to retry
             except BaseException:  # failed for good (the job, or a 404 on it)

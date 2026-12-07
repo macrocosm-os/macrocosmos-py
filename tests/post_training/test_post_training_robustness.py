@@ -50,6 +50,16 @@ def test_a_failed_model_create_releases_its_session_at_once(gw, service):
     assert session["state"] == "closed"
 
 
+def test_a_model_create_waited_on_again_doesnt_read_its_job_again(gw, service):
+    # The create job is read, then the model's info fails for now (503s).
+    future = service.create_lora_training_client(base_model=MODEL)
+    gw.fail_next(None, 503, 503, 503, 503, 503)
+    with pytest.raises(post_training.InternalServerError):
+        future.result()
+    trainer = future.result()  # the job's answer was kept: it's gone once read
+    assert trainer.model_id
+
+
 def test_a_failed_job_raises_with_the_trainers_reason(gw, service):
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     future = trainer.save_weights_for_sampler("x")

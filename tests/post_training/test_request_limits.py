@@ -121,6 +121,104 @@ def test_sending_waits_while_the_in_flight_limit_is_full():
         assert trainer._inflight == {}
 
 
+def test_a_call_bigger_than_the_in_flight_limit_keeps_the_results_it_waited_for():
+    # The gateway removes a finished job soon after reading it, so a result read
+    # while making room for the call's next request must be kept for its future.
+    gw = FakeGateway(max_body=20_000)
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=35_000) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(600) for _ in range(6)], loss_fn="importance_sampling"
+        )
+        assert len(future.result().loss_fn_outputs) == 6
+        assert trainer._inflight == {}
+
+
+def test_a_failure_read_while_making_room_is_the_calls_error():
+    gw = FakeGateway(max_body=20_000)
+    gw.reject = lambda body: len(body["data"][0]["tokens"]) == 601
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(601), datum(600), datum(600)], loss_fn="importance_sampling"
+        )
+        with pytest.raises(post_training.RequestFailedError, match="turned this"):
+            future.result()
+
+
+def test_a_resent_call_bigger_than_the_in_flight_limit_keeps_the_results_it_waited_for():
+    gw = FakeGateway(max_body=20_000)
+    # Room for one request at a time: resending each part waits for the one before.
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(600) for _ in range(3)], loss_fn="importance_sampling"
+        )
+        call = trainer._unstepped[-1]
+        first = list(call.handles)
+        gw.restart_trainer()
+        trainer.optim_step(post_training.AdamParams(learning_rate=1e-4)).result()
+        assert call.handles != first  # resent
+        assert len(future.result().loss_fn_outputs) == 3
+
+
+def test_a_job_two_threads_wait_for_is_read_once():
+    gw = FakeGateway(max_body=20_000)
+    slow = threading.Event()
+    job = gw._job
+
+    def slow_read(body, handle):  # the first read of a finished job takes a while
+        reply = job(body, handle)
+        if handle in gw.read_jobs and not slow.is_set():
+            slow.set()
+            time.sleep(0.3)
+        return reply
+
+    gw._job = slow_read
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        slow.set()  # not the create job's read
+        first = trainer.forward_backward([datum(600)], loss_fn="importance_sampling")
+        slow.clear()
+        # Sending the second waits for the first's job, and reads it slowly...
+        second = threading.Thread(
+            target=trainer.forward_backward,
+            args=([datum(600)],),
+            kwargs={"loss_fn": "importance_sampling"},
+        )
+        second.start()
+        assert slow.wait(5)
+        # ...while the first's future reads it too: from the slot, not again.
+        assert len(first.result().loss_fn_outputs) == 1
+        second.join(5)
+
+
+def test_a_lost_job_in_the_way_doesnt_fail_the_next_call():
+    gw = FakeGateway(max_body=20_000)
+    gw.hold.add("forward_backward")
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        lost = trainer.forward_backward([datum(600)], loss_fn="importance_sampling")
+        del gw.jobs[trainer._unstepped[-1].handles[0]]  # gone with its trainer: 404
+        gw.release()
+        later = trainer.forward_backward([datum(600)], loss_fn="importance_sampling")
+        assert len(later.result().loss_fn_outputs) == 1
+        with pytest.raises(post_training.NotFoundError):
+            lost.result()
+
+
+def test_log_probs_read_while_making_room_are_fetched_then():
+    # Their signed link lasts an hour; the future may read them later than that.
+    gw = FakeGateway(max_body=20_000, inline_logprobs_bytes=1_000)
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(600), datum(600)], loss_fn="importance_sampling"
+        )
+        assert len(gw.storage_requests) == 1  # the first part's, while sending
+        assert len(future.result().loss_fn_outputs) == 2
+
+
 def test_no_in_flight_limit_sends_everything_at_once():
     gw = FakeGateway(max_body=20_000)
     gw.hold.add("forward_backward")
