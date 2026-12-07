@@ -176,7 +176,7 @@ class TrainingClient:
                 with self._inflight_lock:
                     if call.error is not None:  # turned down when a replay resent it
                         raise call.error
-                    if call.handles != used:
+                    if call.handles != used or call.replaying:
                         continue
                     call.reported = True
                     for slot in call.slots:  # the output has them now
@@ -285,6 +285,11 @@ class TrainingClient:
                         f"optim_step at step {at_step}: the trainer asked for the step's data {replays} times",
                         handle=handle,
                     )
+                # Until each call's resent jobs are in, its future waits: its old
+                # jobs' results are about to be read, and are lost.
+                with self._inflight_lock:
+                    for call in step_data:
+                        call.replaying = not call.failed
                 for call in step_data:
                     if not call.failed and any(map(self._job_failed, call.handles)):
                         # Turned down, even if nobody read the error.
@@ -296,22 +301,32 @@ class TrainingClient:
                         self._done(h)
                 with self._lock:
                     resent = []
-                    for call in step_data:
-                        if not call.failed:
-                            call.on_trainer = True
-                            # Its future waits on these now: the old jobs went with
-                            # the trainer and may never finish.
-                            sent = [
-                                self._submit_data(body, len(encode(body)), call.owner)
-                                for body in call.bodies
-                            ]
-                            handles, slots = map(list, zip(*sent))
-                            # New slots too: an old one may hold a lost job's
-                            # result. Both change at once, under the lock readers
-                            # take, so no one sees a new job with an old slot.
-                            with self._inflight_lock:
-                                call.handles, call.slots = handles, slots
-                            resent += [(h, call) for h in handles]
+                    try:
+                        for call in step_data:
+                            if not call.failed:
+                                call.on_trainer = True
+                                # Its future waits on these now: the old jobs went
+                                # with the trainer and may never finish.
+                                sent = [
+                                    self._submit_data(
+                                        body, len(encode(body)), call.owner
+                                    )
+                                    for body in call.bodies
+                                ]
+                                handles, slots = map(list, zip(*sent))
+                                # New slots too: an old one may hold a lost job's
+                                # result. All change at once, under the lock readers
+                                # take, so no one sees a new job with an old slot.
+                                with self._inflight_lock:
+                                    call.handles, call.slots = handles, slots
+                                    call.replaying = False
+                                resent += [(h, call) for h in handles]
+                    except BaseException:
+                        # The replay stopped: no future waits on it.
+                        with self._inflight_lock:
+                            for call in step_data:
+                                call.replaying = False
+                        raise
 
         with self._lock:
             at_step, step_data = self._step, list(self._unstepped)
@@ -589,9 +604,10 @@ class TrainingClient:
         self._fetch_logprobs(slot)
 
     def _replaced(self, call: "_Call", handles: List[str]) -> bool:
-        """Whether a replay has given the call new jobs since `handles`."""
+        """Whether a replay has given the call new jobs since `handles`, or is
+        about to."""
         with self._inflight_lock:
-            return call.handles != handles
+            return call.handles != handles or call.replaying
 
     def _slot_of(self, handle: str, owner: Any = None) -> "_Slot":
         """The job's slot, made if none is kept (as for a job no future reads any
@@ -615,9 +631,10 @@ class TrainingClient:
         while True:
             with self._inflight_lock:  # a job and its slot, as a replay left them
                 handles, slots = list(call.handles), list(call.slots)
+                replaying = call.replaying  # its jobs are lost: wait for the new ones
             results: List[Dict[str, Any]] = []
             for handle, slot in zip(handles, slots):
-                if not self._read(handle, slot):
+                if replaying or not self._read(handle, slot):
                     break
                 _raise_if_failed(handle, slot)
                 results.append(slot.result or {})
@@ -863,9 +880,12 @@ class _Call:
     """Why a step's replay turned it down: what its future raises."""
     reported: bool = False
     """Its future has returned its output."""
+    replaying: bool = False
+    """A step's replay is replacing its jobs: its future waits for the new ones."""
 
     def fail(self, *, partial: bool, error: Optional[BaseException] = None) -> None:
         self.failed = True
+        self.replaying = False
         self.partial = self.partial or partial
         self.error = self.error or error
 

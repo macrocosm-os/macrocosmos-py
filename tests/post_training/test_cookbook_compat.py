@@ -728,3 +728,26 @@ def test_a_404_on_a_retired_jobs_status_is_retried_on_the_replayed_job(
     monkeypatch.setattr(training_client, "fetch_job", status)
     loss = first.result().metrics["loss:sum"]  # not the 404
     assert loss == gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
+
+
+def test_a_call_being_replayed_doesnt_report_its_lost_jobs_result(
+    gw, trainer, monkeypatch
+):
+    first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    call = trainer._unstepped[-1]
+    real = trainer._submit_data
+    early = []
+
+    def resend(body, size, owner):  # the replay has read the lost job, not swapped yet
+        try:
+            early.append(first.result(timeout=0.1))
+        except tinker.APITimeoutError:
+            early.append(None)  # still waiting: the resent job isn't there yet
+        return real(body, size, owner)
+
+    monkeypatch.setattr(trainer, "_submit_data", resend)
+    gw.restart_trainer()
+    trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+    assert early == [None]
+    resent = gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
+    assert first.result().metrics["loss:sum"] == resent
