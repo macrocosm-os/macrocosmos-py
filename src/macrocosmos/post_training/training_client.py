@@ -582,8 +582,13 @@ class TrainingClient:
         while True:
             with self._inflight_lock:
                 retired = oldest not in self._inflight
-            if retired or time.monotonic() >= give_up or self._read(oldest):
+            if retired or time.monotonic() >= give_up:
                 return
+            try:
+                if self._read(oldest, self._slot_of(oldest)):
+                    return
+            except APIStatusError:
+                return  # e.g. lost with a trainer (404): its own future reports it
             time.sleep(delay)
             delay = min(delay * 1.5, futures.MAX_POLL_DELAY_S)
 
@@ -595,7 +600,17 @@ class TrainingClient:
     def _slot_for(self, handle: str, owner: Any = None) -> "_Slot":
         slot = _Slot()
         slot.owner = owner
-        self._slots[handle] = slot
+        with self._inflight_lock:
+            self._slots[handle] = slot
+        return slot
+
+    def _slot_of(self, handle: str) -> "_Slot":
+        """The job's slot: a new one, without an owner, if none is kept (no future
+        reads it any more), so its one read is still shared by its readers."""
+        with self._inflight_lock:
+            slot = self._slots.get(handle)
+            if slot is None:
+                slot = self._slots[handle] = _Slot()
         return slot
 
     def _wait_call(
@@ -660,39 +675,52 @@ class TrainingClient:
         """Whether a forward_backward job has finished as failed, from one look (no
         waiting: a call lost with a trainer may never finish). Best effort: a job
         not yet final, or a failed look, counts as not failed, and is resent."""
-        slot = self._slots.get(handle) or _Slot()
+        slot = self._slot_of(handle)
         for attempt in range(3):
             try:
-                return self._read(handle, slot) and slot.error is not None
+                return self._read(handle, slot, wait=False) and slot.error is not None
             except Exception:  # noqa: BLE001 - try again, then count it as not failed
                 time.sleep(0.5 * 2**attempt)
         return False
 
-    def _read(self, handle: str, slot: Optional["_Slot"] = None) -> bool:
+    def _read(self, handle: str, slot: "_Slot", wait: bool = True) -> bool:
         """Whether a forward_backward job has finished, from its slot or else one
         look at the gateway, which keeps a finished job only a minute after it is
-        read: its outcome goes in the slot, so it is read once. A job without a
-        slot (one no future reads any more) is still looked at."""
-        if slot is None:
-            slot = self._slots.get(handle)
-        if slot is not None and slot.done:
+        read: its outcome goes in the slot, so it is read once. One reader looks
+        at a time, so two can't both read it; with `wait=False`, a job another
+        reader is looking at counts as not finished yet."""
+        if slot.done:
             return True
-        job = fetch_job(self._gw, handle)
-        if job.get("state") not in ("done", "failed"):
+        if not slot.lock.acquire(blocking=wait):
             return False
-        self._done(handle)
-        if slot is not None:
+        try:
+            if slot.done:
+                return True
+            job = fetch_job(self._gw, handle)
+            if job.get("state") not in ("done", "failed"):
+                return False
+            kept = slot.owner is not None and slot.owner() is not None
             with self._inflight_lock:
+                self._inflight.pop(handle, None)
                 if job["state"] == "failed":
                     slot.error = job.get("error") or "no reason given"
-                elif slot.owner is not None and slot.owner() is not None:
+                elif kept:
                     slot.result = job.get("result") or {}
                 slot.done = True
+        finally:
+            slot.lock.release()
+        result = slot.result
+        if result is not None and result.get("logprobs_url"):
+            # Now, as their link lasts an hour and the future may read them later.
+            try:
+                slot.result = self._with_logprobs(result)
+            except PostTrainingError:
+                pass  # the future tries again
         return True
 
     def _wait_data(self, handle: str, timeout: Optional[float]) -> None:
         """Wait for a forward_backward job; RequestFailedError if it failed."""
-        slot = self._slots.get(handle) or _Slot()
+        slot = self._slot_of(handle)
         futures.poll(
             lambda: self._read(handle, slot),
             bool,
@@ -849,9 +877,10 @@ class _Call:
 class _Slot:
     """A forward_backward request's outcome, kept from the one read of its job."""
 
-    __slots__ = ("done", "result", "error", "owner", "__weakref__")
+    __slots__ = ("done", "result", "error", "owner", "lock", "__weakref__")
 
     def __init__(self) -> None:
+        self.lock = threading.Lock()  # held while its job is read
         self.done = False  # its job has finished and been read
         self.result: Optional[Dict[str, Any]] = None  # kept while `owner` lives
         self.error: Optional[str] = None  # why it failed
