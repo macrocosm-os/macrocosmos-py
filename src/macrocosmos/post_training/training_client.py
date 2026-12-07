@@ -141,20 +141,6 @@ class TrainingClient:
             [datum_to_wire(d) for d in data], self._gw.max_request_bytes, envelope
         )
         call = _Call()
-        with self._lock:
-            self._unstepped.append(call)
-            try:
-                for batch, size in batches:
-                    body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
-                    call.bodies.append(body)
-                    handle = self._submit_data(body, size)
-                    call.handles.append(handle)
-                    call.slots.append(self._slot_for(handle))
-            except BaseException:
-                # Not sent whole: the call fails, as on Tinker, and none of it is
-                # part of the step (the step drops any part that reached the trainer).
-                call.fail(partial=True)
-                raise
 
         def resolve(timeout: Optional[float]) -> ForwardBackwardOutput:
             deadline = time.monotonic() + (
@@ -199,11 +185,25 @@ class TrainingClient:
 
         future = APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
         # Results are kept for a job only while this future exists to read them.
+        # Set before sending: making room for a later request can fetch an earlier
+        # one's result, which the gateway won't answer for long once it's read.
         call.owner = weakref.ref(
             future, functools.partial(_forget_results, weakref.ref(call))
         )
-        for slot in call.slots:
-            slot.owner = call.owner
+        with self._lock:
+            self._unstepped.append(call)
+            try:
+                for batch, size in batches:
+                    body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
+                    call.bodies.append(body)
+                    handle, slot = self._submit_data(body, size, call.owner)
+                    call.handles.append(handle)
+                    call.slots.append(slot)
+            except BaseException:
+                # Not sent whole: the call fails, as on Tinker, and none of it is
+                # part of the step (the step drops any part that reached the trainer).
+                call.fail(partial=True)
+                raise
         return future
 
     def optim_step(
@@ -301,14 +301,15 @@ class TrainingClient:
                             call.on_trainer = True
                             # Its future waits on these now: the old jobs went with
                             # the trainer and may never finish.
-                            handles = [
-                                self._submit_data(body, len(encode(body)))
-                                for body in call.bodies
-                            ]
                             # New slots too: an old one may hold a lost job's
                             # result. Both change at once, under the lock readers
                             # take, so no one sees a new job with an old slot.
-                            slots = [self._slot_for(h, call.owner) for h in handles]
+                            sent = [
+                                self._submit_data(body, len(encode(body)), call.owner)
+                                for body in call.bodies
+                            ]
+                            handles = [h for h, _ in sent]
+                            slots = [slot for _, slot in sent]
                             with self._inflight_lock:
                                 call.handles, call.slots = handles, slots
                             resent += [(h, call) for h in handles]
@@ -543,15 +544,24 @@ class TrainingClient:
         )
         return _handle_of(reply, op)
 
-    def _submit_data(self, body: Dict[str, Any], size: int) -> str:
+    def _submit_data(
+        self, body: Dict[str, Any], size: int, owner: Any
+    ) -> Tuple[str, "_Slot"]:
         """Queue one forward_backward request of `size` bytes, first waiting for
-        room under the in-flight limit. Call with the lock held."""
+        room under the in-flight limit, and return its job and the slot its
+        result is kept in for `owner` (a weak reference to the future that reads
+        it). Call with the lock held.
+
+        The slot is made before the job counts as in flight: making room for a
+        later request of the same call waits for this one and keeps its result
+        there, as the gateway removes a finished job soon after it is read."""
         self._make_room(size)
         handle = self._submit("forward_backward", body)
+        slot = self._slot_for(handle, owner)
         if self._gw.max_inflight_bytes:
             with self._inflight_lock:
                 self._inflight[handle] = size
-        return handle
+        return handle, slot
 
     def _make_room(self, size: int) -> None:
         """Wait for the oldest requests to finish until `size` more bytes fit.

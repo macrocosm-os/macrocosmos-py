@@ -121,6 +121,38 @@ def test_sending_waits_while_the_in_flight_limit_is_full():
         assert trainer._inflight == {}
 
 
+def test_a_call_bigger_than_the_in_flight_limit_keeps_the_results_it_waited_for():
+    # The gateway removes a finished job soon after reading it, so a result read
+    # while making room for the call's next request must be kept for its future.
+    gw = FakeGateway(max_body=20_000)
+    gw.forget_read_jobs = True
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=35_000) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(600) for _ in range(6)], loss_fn="importance_sampling"
+        )
+        assert len(future.result().loss_fn_outputs) == 6
+        assert trainer._inflight == {}
+
+
+def test_a_resent_call_bigger_than_the_in_flight_limit_keeps_the_results_it_waited_for():
+    gw = FakeGateway(max_body=20_000)
+    # Room for one request at a time: resending each part waits for the one before.
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(600) for _ in range(3)], loss_fn="importance_sampling"
+        )
+        call = trainer._unstepped[-1]
+        first = list(call.handles)
+        gw.restart_trainer()
+        trainer.optim_step(post_training.AdamParams(learning_rate=1e-4)).result()
+        assert call.handles != first  # resent
+        # Kept in the resent jobs' slots, for the future, while making room.
+        assert all(slot.result is not None for slot in call.slots[:-1])
+        assert len(future.result().loss_fn_outputs) == 3
+
+
 def test_no_in_flight_limit_sends_everything_at_once():
     gw = FakeGateway(max_body=20_000)
     gw.hold.add("forward_backward")
