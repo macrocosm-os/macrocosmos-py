@@ -194,6 +194,14 @@ class TrainingClient:
             self._unstepped.append(call)
             try:
                 for batch, size in batches:
+                    if call.slots:
+                        # Making room may read an earlier part: if the trainer
+                        # turned it down, the call fails as a whole, so the rest
+                        # isn't sent. Its future raises the trainer's error.
+                        self._make_room(size)
+                        if any(slot.error is not None for slot in call.slots):
+                            call.fail(partial=len(call.handles) > 1)
+                            break
                     body = {"data": batch, "loss_fn": loss_fn, "loss_fn_config": config}
                     call.bodies.append(body)
                     handle, slot = self._submit_data(body, size, call.owner)
