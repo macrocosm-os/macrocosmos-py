@@ -728,3 +728,99 @@ def test_a_404_on_a_retired_jobs_status_is_retried_on_the_replayed_job(
     monkeypatch.setattr(training_client, "fetch_job", status)
     loss = first.result().metrics["loss:sum"]  # not the 404
     assert loss == gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
+
+
+def test_a_call_being_replayed_doesnt_report_its_lost_jobs_result(
+    gw, trainer, monkeypatch
+):
+    first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+    call = trainer._unstepped[-1]
+    real = trainer._submit_data
+    early = []
+
+    def resend(body, size, owner):  # the replay has read the lost job, not swapped yet
+        try:
+            early.append(first.result(timeout=0.1))
+        except tinker.APITimeoutError:
+            early.append(None)  # still waiting: the resent job isn't there yet
+        return real(body, size, owner)
+
+    monkeypatch.setattr(trainer, "_submit_data", resend)
+    gw.restart_trainer()
+    trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+    assert early == [None]
+    resent = gw.jobs[call.handles[0]]["result"]["metrics"]["loss:sum"]
+    assert first.result().metrics["loss:sum"] == resent
+
+
+def test_a_replay_that_cant_resend_a_call_whole_fails_it_and_the_rest(gw, monkeypatch):
+    from macrocosmos.post_training import training_client
+
+    # Only the step's own .result() resolves it, so the test sees the error.
+    monkeypatch.setattr(training_client, "_settle", lambda future: None)
+    # Room for one of the two datums per request.
+    with client(gw, max_request_bytes=850) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        good = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+        good_call = trainer._unstepped[-1]
+        split = trainer.forward_backward(
+            [sft_datum(40), sft_datum(40)], "cross_entropy"
+        )
+        later = trainer.forward_backward([sft_datum(6)], "cross_entropy")
+        real = trainer._submit_data
+        sends = []
+
+        def down_partway(body, size, owner):  # the split call's second part fails
+            sends.append(body)
+            if len(sends) == 3:
+                raise tinker.InternalServerError("gateway down", status_code=503)
+            return real(body, size, owner)
+
+        monkeypatch.setattr(trainer, "_submit_data", down_partway)
+        gw.restart_trainer()
+        step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
+        assert step.result().step == 1  # it went on without them
+        # Neither call was resent whole: their futures fail for good, not with a
+        # network error they'd keep raising unsettled, nor with a lost result.
+        for future in (split, later):
+            with pytest.raises(tinker.RequestFailedError, match="not resent") as e:
+                future.result()
+            assert future.done() and e.value.retryable
+            assert isinstance(e.value.__cause__, tinker.InternalServerError)
+        # Part of the split call reached the trainer, so the step's count was one
+        # it couldn't hold: it dropped the step's data, and only `good` was resent.
+        steps = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]
+        assert [s["pending"] for s in steps] == [4, 4, 1]
+        assert len(gw.calls("POST", r".*/forward_backward")) == 4 + 2 + 1
+        resent = gw.jobs[good_call.handles[0]]["result"]["metrics"]["loss:sum"]
+        assert good.result().metrics["loss:sum"] == resent
+
+
+@pytest.mark.parametrize("where", ["checking", "resending"])
+def test_a_replay_cut_short_by_ctrl_c_fails_the_calls_it_didnt_resend(
+    gw, monkeypatch, where
+):
+    from macrocosmos.post_training import training_client
+
+    monkeypatch.setattr(training_client, "_settle", lambda future: None)
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(base_model=MODEL).result()
+        first = trainer.forward_backward([sft_datum(5)], "cross_entropy")
+        later = trainer.forward_backward([sft_datum(6)], "cross_entropy")
+
+        def interrupt(*_):
+            raise KeyboardInterrupt
+
+        # While it checks which old jobs were turned down, or on its first resend.
+        target = "_job_failed" if where == "checking" else "_submit_data"
+        monkeypatch.setattr(trainer, target, interrupt)
+        gw.restart_trainer()
+        step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
+        with pytest.raises(KeyboardInterrupt):
+            step.result()
+        # Their futures raise at once, not wait on jobs the trainer lost.
+        for future in (first, later):
+            with pytest.raises(tinker.RequestFailedError, match="not resent") as e:
+                future.result(timeout=2)
+            assert not e.value.retryable
+            assert isinstance(e.value.__cause__, KeyboardInterrupt)

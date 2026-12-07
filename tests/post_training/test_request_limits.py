@@ -146,6 +146,28 @@ def test_a_failure_read_while_making_room_is_the_calls_error():
             future.result()
 
 
+def test_a_split_call_stops_sending_once_a_part_is_turned_down():
+    import json
+
+    gw = FakeGateway(max_body=20_000)
+    gw.reject = lambda body: len(body["data"][0]["tokens"]) == 601
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(601), datum(600), datum(600)], loss_fn="importance_sampling"
+        )
+        # Making room for the second part read the first: turned down, so the
+        # rest isn't sent.
+        assert len(gw.calls("POST", r".*/forward_backward")) == 1
+        with pytest.raises(post_training.RequestFailedError, match="turned this"):
+            future.result()
+        step = trainer.optim_step(post_training.AdamParams(learning_rate=1e-4))
+        assert step.result().step == 1
+        # Nothing of the call reached the trainer, so the step holds nothing.
+        sent = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]
+        assert [s["pending"] for s in sent] == [0]
+
+
 def test_a_resent_call_bigger_than_the_in_flight_limit_keeps_the_results_it_waited_for():
     gw = FakeGateway(max_body=20_000)
     # Room for one request at a time: resending each part waits for the one before.
