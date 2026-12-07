@@ -208,19 +208,54 @@ class PostTrainingClient:
             'e.g. "Qwen/Qwen3-4B"'
         )
 
-    def create_training_client_from_state(self, *_: Any, **__: Any) -> NoReturn:
-        raise NotSupportedError("resuming from a checkpoint is not supported yet")
+    def create_training_client_from_state(
+        self, path: str, user_metadata: Optional[Dict[str, str]] = None, **_: Any
+    ) -> APIFuture[TrainingClient]:
+        """A new training session from a saved state (`save_state`'s path, or
+        `mc://{model_id}/latest`): on the state's base model and LoRA rank, with
+        its weights and step; AdamW starts fresh. `user_metadata` is accepted, as
+        on Tinker, and not stored."""
+        return self._from_state(path, optimizer=False)
 
-    create_training_client_from_state_with_optimizer = create_training_client_from_state
+    def create_training_client_from_state_with_optimizer(
+        self, path: str, user_metadata: Optional[Dict[str, str]] = None, **_: Any
+    ) -> APIFuture[TrainingClient]:
+        """As `create_training_client_from_state`, with AdamW's moments too: the
+        run resumes exactly where the state was saved."""
+        return self._from_state(path, optimizer=True)
+
+    def _from_state(self, path: str, *, optimizer: bool) -> APIFuture[TrainingClient]:
+        source = fetch_model_info(self._gw, parse_path(path)[0])
+        created = self.create_lora_training_client(
+            source.model_data.model_name or source.model_name or "",
+            rank=source.lora_rank or 32,
+        )
+
+        def resolve(timeout: Optional[float]) -> TrainingClient:
+            trainer = created.result(timeout)
+            load = (
+                trainer.load_state_with_optimizer if optimizer else trainer.load_state
+            )
+            load(path).result()
+            return trainer
+
+        return ClientFuture(resolve, label=f"create_training_client_from_state({path})")
 
     async def create_training_client_from_state_async(
-        self, *args: Any, **kwargs: Any
-    ) -> NoReturn:
-        self.create_training_client_from_state(*args, **kwargs)
+        self, path: str, **kw: Any
+    ) -> TrainingClient:
+        future = await run_in(
+            _WAITERS, self.create_training_client_from_state, path, **kw
+        )
+        return await future
 
-    create_training_client_from_state_with_optimizer_async = (
-        create_training_client_from_state_async
-    )
+    async def create_training_client_from_state_with_optimizer_async(
+        self, path: str, **kw: Any
+    ) -> TrainingClient:
+        future = await run_in(
+            _WAITERS, self.create_training_client_from_state_with_optimizer, path, **kw
+        )
+        return await future
 
     def create_rest_client(self) -> RestClient:
         """Tinker's `RestClient`: here, signed download URLs for saved adapters."""

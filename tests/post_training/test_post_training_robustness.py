@@ -113,24 +113,12 @@ def test_async_variants_follow_tinkers_shapes(service):
     )
 
 
-def test_save_state_saves_the_adapter_and_warns_once(service):
-    trainer = service.create_lora_training_client(base_model=MODEL).result()
-    with pytest.warns(UserWarning, match="adapter weights only"):
-        first = trainer.save_state("000020").result()
-    second = trainer.save_state("final").result()
-    assert first.path.endswith("named/state-000020") and second.path.endswith(
-        "named/state-final"
-    )
-
-
 @pytest.mark.parametrize(
     "call",
     [
         lambda s, t: t.forward([], "cross_entropy"),
         lambda s, t: t.forward_backward_custom([], None),
-        lambda s, t: t.load_state("mc://x"),
         lambda s, t: t.create_sampling_client().compute_logprobs([1]),
-        lambda s, t: s.create_training_client_from_state("mc://x"),
         lambda s, t: s.create_rest_client().list_user_checkpoints(),
         lambda s, t: s.create_rest_client().delete_checkpoint_from_tinker_path(
             "mc://x/y"

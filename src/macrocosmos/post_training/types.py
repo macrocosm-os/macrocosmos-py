@@ -273,6 +273,14 @@ class SaveWeightsResponse:
 
 
 @dataclass(frozen=True)
+class LoadWeightsResponse:
+    path: Optional[str] = None
+    """The `mc://` state that was loaded."""
+    step: Optional[int] = None
+    """The step the model is at now: the saved state's (not on Tinker's response)."""
+
+
+@dataclass(frozen=True)
 class SaveWeightsExternalResponse:
     path: str
     """An `mc://` path; download its files with `download()`."""
