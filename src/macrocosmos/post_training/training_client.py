@@ -179,6 +179,8 @@ class TrainingClient:
                     if call.handles != used:
                         continue
                     call.reported = True
+                    for slot in call.slots:  # the output has them now
+                        slot.result = None
                 return output
 
         future = APIFuture(resolve, label=f"forward_backward({len(data)} datums)")
@@ -299,15 +301,14 @@ class TrainingClient:
                             call.on_trainer = True
                             # Its future waits on these now: the old jobs went with
                             # the trainer and may never finish.
-                            # New slots too: an old one may hold a lost job's
-                            # result. Both change at once, under the lock readers
-                            # take, so no one sees a new job with an old slot.
                             sent = [
                                 self._submit_data(body, len(encode(body)), call.owner)
                                 for body in call.bodies
                             ]
-                            handles = [h for h, _ in sent]
-                            slots = [slot for _, slot in sent]
+                            handles, slots = map(list, zip(*sent))
+                            # New slots too: an old one may hold a lost job's
+                            # result. Both change at once, under the lock readers
+                            # take, so no one sees a new job with an old slot.
                             with self._inflight_lock:
                                 call.handles, call.slots = handles, slots
                             resent += [(h, call) for h in handles]
@@ -548,14 +549,10 @@ class TrainingClient:
         """Queue one forward_backward request of `size` bytes, first waiting for
         room under the in-flight limit, and return its job and the slot its
         result is kept in for `owner` (a weak reference to the future that reads
-        it). Call with the lock held.
-
-        The slot is made before the job counts as in flight: making room for a
-        later request of the same call waits for this one and keeps its result
-        there, as the gateway removes a finished job soon after it is read."""
+        it), made before the job counts as in flight. Call with the lock held."""
         self._make_room(size)
         handle = self._submit("forward_backward", body)
-        slot = self._slot_for(handle, owner)
+        slot = self._slot_of(handle, owner)
         if self._gw.max_inflight_bytes:
             with self._inflight_lock:
                 self._inflight[handle] = size
@@ -571,46 +568,40 @@ class TrainingClient:
                     return
                 oldest = next(iter(self._inflight))
             self._wait_for_room(oldest)
-            self._done(oldest)
+            self._done(oldest)  # also when it timed out, was retired or is gone
 
     def _wait_for_room(self, oldest: str) -> None:
         """Wait until the oldest request finishes (its outcome is kept in its slot
         for its future), a replay retires it (a lost job), or
         DEFAULT_TRAIN_TIMEOUT_S passes."""
-        give_up = time.monotonic() + DEFAULT_TRAIN_TIMEOUT_S
-        delay = 0.2
-        while True:
+        slot = self._slot_of(oldest)
+
+        def finished() -> bool:
             with self._inflight_lock:
-                retired = oldest not in self._inflight
-            if retired or time.monotonic() >= give_up:
-                return
-            try:
-                if self._read(oldest, self._slot_of(oldest)):
-                    return
-            except APIStatusError:
-                return  # e.g. lost with a trainer (404): its own future reports it
-            time.sleep(delay)
-            delay = min(delay * 1.5, futures.MAX_POLL_DELAY_S)
+                if oldest not in self._inflight:  # retired
+                    return True
+            return self._read(oldest, slot)
+
+        try:
+            futures.poll(finished, bool, timeout=DEFAULT_TRAIN_TIMEOUT_S, what=oldest)
+        except (APITimeoutError, APIStatusError):
+            return  # e.g. lost with a trainer (404): its own future reports it
+        self._fetch_logprobs(slot)
 
     def _replaced(self, call: "_Call", handles: List[str]) -> bool:
         """Whether a replay has given the call new jobs since `handles`."""
         with self._inflight_lock:
             return call.handles != handles
 
-    def _slot_for(self, handle: str, owner: Any = None) -> "_Slot":
-        slot = _Slot()
-        slot.owner = owner
-        with self._inflight_lock:
-            self._slots[handle] = slot
-        return slot
-
-    def _slot_of(self, handle: str) -> "_Slot":
-        """The job's slot: a new one, without an owner, if none is kept (no future
-        reads it any more), so its one read is still shared by its readers."""
+    def _slot_of(self, handle: str, owner: Any = None) -> "_Slot":
+        """The job's slot, made if none is kept (as for a job no future reads any
+        more), so its one read is shared by its readers."""
         with self._inflight_lock:
             slot = self._slots.get(handle)
             if slot is None:
                 slot = self._slots[handle] = _Slot()
+            if owner is not None:
+                slot.owner = owner
         return slot
 
     def _wait_call(
@@ -628,10 +619,7 @@ class TrainingClient:
             for handle, slot in zip(handles, slots):
                 if not self._read(handle, slot):
                     break
-                if slot.error is not None:
-                    raise RequestFailedError(
-                        f"{handle} failed: {slot.error}", handle=handle
-                    )
+                _raise_if_failed(handle, slot)
                 results.append(slot.result or {})
             else:
                 return results, handles
@@ -659,17 +647,10 @@ class TrainingClient:
         )
 
     def _wait(self, handle: str, timeout: Optional[float]) -> Dict[str, Any]:
-        try:
-            result = wait_for_job(
-                self._gw,
-                handle,
-                DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
-            )
-        except RequestFailedError:
-            self._done(handle)
-            raise
-        self._done(handle)
-        return result
+        """Wait for a job its own future reads once (not a forward_backward)."""
+        return wait_for_job(
+            self._gw, handle, DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout
+        )
 
     def _job_failed(self, handle: str) -> bool:
         """Whether a forward_backward job has finished as failed, from one look (no
@@ -684,11 +665,10 @@ class TrainingClient:
         return False
 
     def _read(self, handle: str, slot: "_Slot", wait: bool = True) -> bool:
-        """Whether a forward_backward job has finished, from its slot or else one
-        look at the gateway, which keeps a finished job only a minute after it is
-        read: its outcome goes in the slot, so it is read once. One reader looks
-        at a time, so two can't both read it; with `wait=False`, a job another
-        reader is looking at counts as not finished yet."""
+        """Whether a forward_backward job has finished. The gateway removes a
+        finished job shortly after it is read, so it is read once, by one reader
+        at a time, into `slot`. With `wait=False`, a job another reader is
+        looking at counts as not finished yet."""
         if slot.done:
             return True
         if not slot.lock.acquire(blocking=wait):
@@ -709,14 +689,18 @@ class TrainingClient:
                 slot.done = True
         finally:
             slot.lock.release()
+        return True
+
+    def _fetch_logprobs(self, slot: "_Slot") -> None:
+        """Fetch a kept result's log-probs now: their link lasts an hour, and the
+        future may read the result later than that. Its future tries again if
+        this fails."""
         result = slot.result
-        if result is not None and result.get("logprobs_url"):
-            # Now, as their link lasts an hour and the future may read them later.
+        if result is not None:
             try:
                 slot.result = self._with_logprobs(result)
             except PostTrainingError:
-                pass  # the future tries again
-        return True
+                pass
 
     def _wait_data(self, handle: str, timeout: Optional[float]) -> None:
         """Wait for a forward_backward job; RequestFailedError if it failed."""
@@ -727,8 +711,7 @@ class TrainingClient:
             timeout=DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
             what=handle,
         )
-        if slot.error is not None:
-            raise RequestFailedError(f"{handle} failed: {slot.error}", handle=handle)
+        _raise_if_failed(handle, slot)
 
     def _with_logprobs(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """A forward_backward result with its log-probs. Over the trainer's inline
@@ -751,6 +734,11 @@ def _handle_of(reply: Any, what: str) -> str:
     raise PostTrainingError(
         f"{what}: the gateway's reply has no job handle: {reply!r:.200}"
     )
+
+
+def _raise_if_failed(handle: str, slot: "_Slot") -> None:
+    if slot.error is not None:
+        raise RequestFailedError(f"{handle} failed: {slot.error}", handle=handle)
 
 
 def _forget_results(call_ref: "weakref.ref[_Call]", _dead: Any) -> None:

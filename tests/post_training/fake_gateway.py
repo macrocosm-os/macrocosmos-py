@@ -56,10 +56,8 @@ class FakeGateway:
         self.fail_next_samples: List[Any] = []
         self.pin_adapters = True  # False: samplers answer with their newest adapter
         self.hold: set = set()  # ops whose new jobs stay pending until release()
-        # A finished training job is gone once read, as on the gateway, whose read
-        # acknowledges the job so the mesh deletes it a minute later. Strictest
-        # here: the client must read each finished job once. Tests can still look
-        # at what it answered in `jobs`.
+        # A finished training job answers once (the gateway removes it shortly
+        # after a read); `jobs` keeps what it answered, for tests to look at.
         self.forget_read_jobs = True
         self.read_jobs: set = set()
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
