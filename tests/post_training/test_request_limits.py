@@ -242,3 +242,22 @@ def test_big_log_probs_are_fetched_from_their_signed_url():
     assert [len(o["logprobs"].tolist()) for o in out.loss_fn_outputs] == [300] * 4
     [fetched] = gw.storage_requests
     assert "x-api-key" not in fetched.headers  # signed links never get the API key
+
+
+def test_log_probs_fetched_after_the_future_reported_arent_kept():
+    # The future reports (and drops its results) while the early fetch downloads.
+    gw = FakeGateway(max_body=20_000, inline_logprobs_bytes=1_000)
+    with client(gw, max_request_bytes=20_000) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward([datum(600)], loss_fn="importance_sampling")
+        [slot] = trainer._unstepped[-1].slots
+        future.result()
+        slot.result = {"logprobs_url": "https://storage.test/lp"}  # read before it
+
+        def report_meanwhile(result):
+            slot.result = None  # what the future does once it has its output
+            return {**result, "logprobs": [-0.5]}
+
+        trainer._with_logprobs = report_meanwhile
+        trainer._fetch_logprobs(slot)
+        assert slot.result is None

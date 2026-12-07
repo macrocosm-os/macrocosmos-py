@@ -696,11 +696,19 @@ class TrainingClient:
         future may read the result later than that. Its future tries again if
         this fails."""
         result = slot.result
-        if result is not None:
-            try:
-                slot.result = self._with_logprobs(result)
-            except PostTrainingError:
-                pass
+        if result is None:
+            return
+        try:
+            fetched = self._with_logprobs(result)
+        except PostTrainingError:
+            return
+        # Kept only if no one dropped the result meanwhile (its future reported
+        # it, under this lock, or was garbage-collected): else it would stay in
+        # memory for nothing.
+        with self._inflight_lock:
+            alive = slot.owner is not None and slot.owner() is not None
+            if slot.result is result and alive:
+                slot.result = fetched
 
     def _wait_data(self, handle: str, timeout: Optional[float]) -> None:
         """Wait for a forward_backward job; RequestFailedError if it failed."""
