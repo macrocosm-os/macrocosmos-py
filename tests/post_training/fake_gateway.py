@@ -59,6 +59,8 @@ class FakeGateway:
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
         self.adapter_sha256: Dict[str, Dict[str, str]] = {}
         self.storage_requests: List[httpx.Request] = []
+        # POST /v1/sessions/{id}/heartbeat: False answers 404, as a gateway without it.
+        self.heartbeats_supported = True
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -71,6 +73,10 @@ class FakeGateway:
         The limits read (GET /v1/client/config) is never failed: when a client
         makes it depends on what it does first, not on the test."""
         self._fail_next.extend(statuses)
+
+    def expire(self, sid: str) -> None:
+        """Close a session as the gateway does when its heartbeats stop."""
+        self.sessions[sid]["state"] = "expired"
 
     def release(self) -> None:
         """Let held jobs finish."""
@@ -114,6 +120,7 @@ class FakeGateway:
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
             (r"/v1/sessions/([^/]+)/close", "POST", self._close),
+            (r"/v1/sessions/([^/]+)/heartbeat", "POST", self._heartbeat),
             (r"/v1/sessions/([^/]+)/models", "POST", self._create_model),
             (r"/v1/models/([^/]+)", "GET", self._model_info),
             (
@@ -160,6 +167,16 @@ class FakeGateway:
             return _err(404, "session not found")
         self.sessions[sid]["state"] = "closed"
         return _ok(self.sessions[sid])
+
+    def _heartbeat(self, _body, sid):
+        if not self.heartbeats_supported:
+            return _err(404, "Not Found")
+        s = self._session(sid)
+        if s is None:
+            return _err(404, "session not found")
+        if s["state"] != "open":
+            return _err(410, f"session is {s['state']}")
+        return _ok({"session_id": sid})
 
     # The real one takes ?state=open|all; this one lists all of them.
     def _list_sessions(self, _body):

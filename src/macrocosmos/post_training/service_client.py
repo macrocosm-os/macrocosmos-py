@@ -1,17 +1,35 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import threading
+import time
 from typing import Any, Dict, List, NoReturn, Optional, Set
 
 import httpx
 
 from ._http import Gateway
-from .errors import NotSupportedError, PostTrainingError, RequestFailedError
+from .errors import (
+    APIStatusError,
+    NotSupportedError,
+    PostTrainingError,
+    RequestFailedError,
+)
 from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
 from .rest_client import RestClient, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
+
+logger = logging.getLogger(__name__)
+
+# While a session is open the client tells the gateway it's still there, so a
+# session whose script died (a hard kill, a laptop gone to sleep) is closed
+# instead of holding GPUs. Same period and warning as Tinker.
+HEARTBEAT_PERIOD_S = 10.0
+HEARTBEAT_WARN_AFTER_S = 120.0
+# The session is gone (410), or the gateway has no heartbeat route (404/405):
+# stop sending for that session.
+_STOP_BEATING = (404, 405, 410)
 
 
 class PostTrainingClient:
@@ -72,6 +90,9 @@ class PostTrainingClient:
         self._opening = 0
         self._opened = threading.Condition(self._lock)
         self._closing = False
+        self._stop_beating = threading.Event()
+        self._unbeaten: Set[str] = set()  # sessions the heartbeat has given up on
+        self._heartbeat: Optional[threading.Thread] = None
 
     # --- clients --------------------------------------------------------------------
 
@@ -235,6 +256,7 @@ class PostTrainingClient:
         `status` and `detail` are accepted, as on Tinker (`close("success")`),
         and not used. Returns a finished future, so `.result()` and `await` work.
         """
+        self._stop_beating.set()
         with self._opened:
             self._closing = True
             while self._opening:
@@ -312,10 +334,70 @@ class PostTrainingClient:
                 self._opening -= 1
                 if session is not None:
                     self._sessions.append(session["session_id"])
+                    self._start_heartbeat()
                 elif not self._sessions and not self._opening:
                     _OPEN_CLIENTS.discard(self)  # nothing of this client to close
                 self._opened.notify_all()
         return session["session_id"]
+
+    def _start_heartbeat(self) -> None:
+        # Called with the lock held. A daemon thread: it never keeps the
+        # interpreter alive, and exit closes the sessions anyway.
+        if self._heartbeat is None:
+            self._heartbeat = threading.Thread(
+                target=self._beat, name="post-training-heartbeat", daemon=True
+            )
+            self._heartbeat.start()
+
+    def _beat(self) -> None:
+        """Every HEARTBEAT_PERIOD_S, tell the gateway each open session is alive.
+
+        One try per beat, short timeout: a missed beat is made up by the next.
+        """
+        last_ok = time.monotonic()
+        warned = False
+        while not self._stop_beating.wait(HEARTBEAT_PERIOD_S):
+            with self._lock:
+                beating = [
+                    s
+                    for s in self._sessions
+                    if s not in self._closed and s not in self._unbeaten
+                ]
+            failed: Optional[Exception] = None
+            for session_id in beating:
+                if self._stop_beating.is_set():
+                    return
+                try:
+                    self._gw.request(
+                        "POST",
+                        f"/sessions/{session_id}/heartbeat",
+                        retries=0,
+                        timeout=10.0,
+                    )
+                except APIStatusError as e:
+                    if e.status_code in _STOP_BEATING:
+                        with self._lock:
+                            self._unbeaten.add(session_id)
+                        if e.status_code == 410:
+                            logger.warning(
+                                "session %s was closed by the gateway: %s",
+                                session_id,
+                                e,
+                            )
+                        continue
+                    failed = e
+                except Exception as e:  # noqa: BLE001 - a network blip; next beat retries
+                    failed = e
+            if failed is None:
+                last_ok, warned = time.monotonic(), False
+            elif not warned and time.monotonic() - last_ok > HEARTBEAT_WARN_AFTER_S:
+                warned = True
+                logger.warning(
+                    "session heartbeats have failed for %.0f s (%s). Your connection "
+                    "may be unreliable; if this persists, the gateway closes the session.",
+                    time.monotonic() - last_ok,
+                    failed,
+                )
 
     def _close_session(self, session_id: str) -> None:
         # Short and retried once: this runs on Ctrl-C and at exit, where waiting

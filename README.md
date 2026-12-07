@@ -181,7 +181,7 @@ As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches 
 Tinker scripts refer to `tinker.ServiceClient`, `tinker.types.Datum` and so on throughout. To keep all of those lines as they are:
 
 1. Change the import: `import tinker` becomes `from macrocosmos import post_training as tinker`. Every name the script uses exists there; `tinker.ServiceClient` is `mc.PostTrainingClient` under Tinker's name.
-2. Put the training loop inside `with tinker.ServiceClient() as service_client:`. A session reserves GPUs for you while it's open, and leaving the block releases them.
+2. Put the training loop inside `with tinker.ServiceClient() as service_client:`. A session reserves GPUs for you while it's open, and leaving the block releases them. As on Tinker, the client sends the gateway a heartbeat every 10 seconds while a session is open, so a session whose script was killed is closed for you.
 
 For libraries that import `tinker` themselves, such as Tinker's cookbook, call `mc.post_training.compat.install()` before importing them.
 
