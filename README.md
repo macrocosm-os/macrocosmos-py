@@ -1,150 +1,32 @@
 # Macrocosmos Python SDK
 
-The official Python SDK for [Macrocosmos](https://www.macrocosmos.ai/).
+The official Python SDK for [Macrocosmos](https://www.macrocosmos.ai/) post-training. Fine-tune LoRA adapters with supervised learning or reinforcement learning on Macrocosmos GPUs. The API is [Tinker's](https://tinker-docs.thinkingmachines.ai/) (checked against Tinker 0.41), so code written for Tinker ports with two changes.
+
+Post-training is in beta (`3.2.0b2`); until 3.2.0 is released, install it as a pre-release. Product documentation is at [docs.macrocosmos.ai](https://docs.macrocosmos.ai).
 
 # Installation
 
 ## Using `pip`
 ```bash
-pip install macrocosmos
+pip install --pre "macrocosmos[post-training]"   # Python 3.9+
 ```
 
 ## Using `uv`
 ```bash
-uv add macrocosmos
+uv add --prerelease=allow "macrocosmos[post-training]"
 ```
 
-# Usage
-For a comprehensive overview of available functionality and integration patterns, refer to the [Macrocosmos SDK guide](https://docs.macrocosmos.ai/developers/macrocosmos-sdk).
-
-## SN13 OnDemandAPI
-
-SN13 is focused on large-scale data collection. With the OnDemandAPI, you can run precise, real-time queries against platforms like X (Twitter), Reddit and YouTube.
-
-As of the latest data-universe [release](https://github.com/macrocosm-os/data-universe/releases/):
-- Users may select two post-filtering modes via the `keyword_mode` parameter: 
-    - `"any"`: Returns posts that contain any combination of the listed keywords.
-    - `"all"`: Returns posts that contain all of the keywords (default).
-- For Reddit requests, the first keyword in the list corresponds to the requested subreddit, and subsequent keywords are treated as normal.
-- For YouTube requests, only one of the following should be applied: One username (corresponding to YouTube channel name) or one keyword (corresponding to one YouTube video URL).
-- URL mode is mutually exclusive with `usernames` and `keywords` fields. If `url` is provided, `usernames` and `keywords` must be empty or omitted.
-
-Use the synchronous `Sn13Client` to query historical or current data based on users, keywords, and time range.
-
-### Query Example
-
-```py
-import macrocosmos as mc
-
-client = mc.Sn13Client(api_key="<your-api-key>", app_name="my_app")
-
-response = client.sn13.OnDemandData(
-    source='X',                 # or 'Reddit'
-    usernames=["@nasa"],        # Optional, up to 5 users
-    keywords=["galaxy"],        # Optional, up to 5 keywords
-    start_date='2025-04-15',    # Defaults to 24h range if not specified
-    end_date='2025-05-15',      # Defaults to current time if not specified
-    limit=1000,                 # Optional, up to 1000 results
-    keyword_mode='any'          # Optional, "any" or "all"
-)
-
-print(response)
-```
-
-## Gravity
-Gravity is a decentralized data collection platform powered by Subnet 13 (Data Universe) on the Bittensor network.  You can read more about this subnet on the [Macrocosmos Data Universe page](https://www.macrocosmos.ai/sn13).
-
-Use the synchronous `GravityClient` or asynchronous `AsyncGravityClient` for creating and monitoring data collection tasks.  See the [examples/gravity_workflow_example.py](https://github.com/macrocosm-os/macrocosmos-py/blob/main/examples/gravity_workflow_example.py) for a complete working example of a data collection CLI you can use for your next big project or to plug right into your favorite data product.
-
-### Creating a Gravity Task for Data Collection
-Gravity tasks will immediately be registered on the network for miners to start working on your job.  The job will stay registered for 7 days.  After which, it will automatically generate a dataset of the data that was collected and an email will be sent to the email address you specify.
-
-```py
-import macrocosmos as mc
-
-client = mc.GravityClient(api_key="<your-api-key>", app_name="my_app")
-
-gravity_tasks = [
-    {"topic": "#ai", "platform": "x"},
-    {"topic": "r/MachineLearning", "platform": "reddit"},
-]
-
-response =  client.gravity.CreateGravityTask(
-    gravity_tasks=gravity_tasks, name="My First Gravity Task"
-)
-
-# Print the gravity task ID
-print(response)
-```
-
-### Get the status of a Gravity Task and its Crawlers
-If you wish to get further information about the crawlers, you can use the `include_crawlers` flag or make separate `GetCrawler()` calls since returning in bulk can be slow.
-
-```py
-import macrocosmos as mc
-
-client = mc.GravityClient(api_key="<your-api-key>", app_name="my_app")
-
-response = client.gravity.GetGravityTasks(gravity_task_id="<your-gravity-task-id>", include_crawlers=False)
-
-# Print the details about the gravity task and crawler IDs
-print(response)
-```
-
-### Build Dataset
-If you do not want to wait 7-days for your data, you can request it earlier. Once the dataset is built, you will receive a notification email to your Macrcocosmos sign-up address, and the gravity task will be de-registered.  Calling `CancelDataset()` will cancel a build in-progress or, if it's already complete, will purge the created dataset.
-
-```py
-import macrocosmos as mc
-
-client = mc.GravityClient(api_key="<your-api-key>", app_name="my_app")
-
-response = client.gravity.BuildDataset(
-    crawler_id="<your-crawler-id>",
-    max_rows=1000,
-)
-
-# Print the dataset ID
-print(response)
-```
-
-
-### Build All Datasets
-If a Gravity task was launched with multiple crawlers, you can build multiple datasets simultaneously with this function call. Simply supply the maximum rows to retrieve from each crawler's dataset via `build_crawlers_config` (you can obtain the crawler IDs via the `GetGravityTasks` call above). Example below for a two-crawler gravity task:
-
-```py
-import macrocosmos as mc
-
-client = mc.GravityClient(api_key="<your-api-key>", app_name="my_app")
-
-response = client.gravity.BuildAllDatasets(
-    gravity_task_id="your-gravity-task-id",
-    build_crawlers_config=[
-        {
-            "crawler_id": "crawler-0-your-gravity-task-id",
-            "max_rows": 100,
-        },
-        {
-            "crawler_id": "crawler-1-your-gravity-task-id",
-            "max_rows": 200,
-        },
-        ],
-    )
-
-# Prints the gravity task ID for the datasets built
-print(response)
-```
-
-## Post-training (preview)
-
-Fine-tune LoRA adapters with supervised learning or reinforcement learning on Macrocosmos GPUs. The API is [Tinker's](https://tinker-docs.thinkingmachines.ai/) (checked against Tinker 0.41), so code written for Tinker ports with two changes.
+Then set your API key, from your Macrocosmos organization:
 
 ```bash
-pip install "macrocosmos[post-training]"         # Python 3.9+
-export MACROCOSMOS_POST_TRAINING_API_KEY=...     # from your Macrocosmos organization
+export MACROCOSMOS_POST_TRAINING_API_KEY=...
 ```
 
-The client talks to `https://iota-post-training-gateway.api.macrocosmos.ai`; set `MACROCOSMOS_POST_TRAINING_BASE_URL` (or pass `base_url=`) to use another gateway.
+You can also pass it as `mc.PostTrainingClient(api_key=...)`. The client talks to the Macrocosmos gateway; set `MACROCOSMOS_POST_TRAINING_BASE_URL` (or pass `base_url=`) to use another one.
+
+# Quickstart: an RL loop
+
+Sample from the adapter, score each sample, train toward the better ones, repeat:
 
 ```python
 import macrocosmos as mc
@@ -168,7 +50,19 @@ with mc.PostTrainingClient() as client:
         training_client.optim_step(types.AdamParams(learning_rate=4e-5)).result()
 ```
 
-A complete loop is in [`examples/post_training_loop.py`](examples/post_training_loop.py). Its settings (model, batch size, group size, steps, learning rate, LoRA rank, max tokens) live in one `Config` dataclass and can be overridden from the command line: `python examples/post_training_loop.py group_size=16 max_steps=20`.
+`score` gives each sample a reward and an advantage (its reward minus the group's mean), as `importance_sampling` expects. For a reward of your own, build the `types.Datum`s directly, as [`examples/post_training_rl.py`](examples/post_training_rl.py) does.
+
+# Examples
+
+| Example | What it shows |
+|---|---|
+| [`examples/post_training_rl.py`](examples/post_training_rl.py) | Live RL demo: teaches a model to answer two-digit multiplication with the bare number. Each step samples several answers per question, rewards the better ones and trains toward them with `importance_sampling`; the mean reward climbs as it learns. |
+| [`examples/post_training_loop.py`](examples/post_training_loop.py) | A complete RL loop (sample, score, train, repeat) with every setting in one `Config` dataclass. |
+| [`examples/post_training_demo.py`](examples/post_training_demo.py) | Supervised fine-tuning: teaches a model three made-up facts, then saves, samples and downloads the adapter. |
+
+Each example's settings can be overridden from the command line: `python examples/post_training_loop.py group_size=16 max_steps=20`.
+
+# How it works
 
 A session takes three settings from you: the base model, the LoRA rank (`rank=`) and the longest completion you'll sample (`max_output_tokens=`). How many GPUs serve it is up to the platform.
 
@@ -176,7 +70,7 @@ Every call returns a future, as on Tinker: `.result()` waits for it, `await` and
 
 As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches are split for you), with up to 50 MiB of a session's data queued at once; past that, `forward_backward` waits for earlier requests to finish. The gateway sets both limits, and the client reads them on first use. Override them with `mc.PostTrainingClient(max_request_bytes=..., max_inflight_bytes=...)` or `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` / `MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES` (`0` turns off the in-flight limit).
 
-### Migrating from Tinker
+# Migrating from Tinker
 
 Tinker scripts refer to `tinker.ServiceClient`, `tinker.types.Datum` and so on throughout. To keep all of those lines as they are:
 
