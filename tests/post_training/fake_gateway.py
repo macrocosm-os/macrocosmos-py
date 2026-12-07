@@ -56,9 +56,12 @@ class FakeGateway:
         self.fail_next_samples: List[Any] = []
         self.pin_adapters = True  # False: samplers answer with their newest adapter
         self.hold: set = set()  # ops whose new jobs stay pending until release()
-        # True: a finished training job is gone once read, as on the gateway, whose
-        # read acknowledges the job so the mesh deletes it a minute later.
-        self.forget_read_jobs = False
+        # A finished training job is gone once read, as on the gateway, whose read
+        # acknowledges the job so the mesh deletes it a minute later. Strictest
+        # here: the client must read each finished job once. Tests can still look
+        # at what it answered in `jobs`.
+        self.forget_read_jobs = True
+        self.read_jobs: set = set()
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
         self.adapter_sha256: Dict[str, Dict[str, str]] = {}
         self.storage_requests: List[httpx.Request] = []
@@ -290,13 +293,13 @@ class FakeGateway:
 
     def _job(self, _body, handle):
         job = self.jobs.get(handle)
-        if job is None:
+        if job is None or handle in self.read_jobs:
             return _err(404, "job not found")
         job["polls"] += 1
         if job["polls"] < self.polls_until_done or job.get("held"):
             return _ok({"state": "pending", "result": None, "error": None})
         if self.forget_read_jobs:
-            del self.jobs[handle]
+            self.read_jobs.add(handle)
         return _ok(
             {
                 "state": job.get("state", "done"),

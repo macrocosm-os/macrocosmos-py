@@ -48,8 +48,6 @@ _MAX_REPLAYS = 3
 SUPPORTED_LOSSES = frozenset({"cross_entropy", "importance_sampling", "ppo", "cispo"})
 logger = logging.getLogger(__name__)
 
-#: How long one look at a job waits before checking whether a replay replaced it.
-_ROOM_POLL_S = 5.0
 _ROLLOUT_PATH = re.compile(r"mc://(?P<model_id>[^/]+)/adapters/rollout-(?P<n>\d+)")
 
 
@@ -250,7 +248,7 @@ class TrainingClient:
                 if resent is not None:
                     for h, call in resent:
                         try:
-                            self._wait(h, _remaining(deadline))
+                            self._wait_data(h, _remaining(deadline))
                         except RequestFailedError as e:
                             # Turned down this time: the call fails, its future says
                             # so, and the step's count makes the trainer drop any
@@ -572,29 +570,22 @@ class TrainingClient:
                 if not self._inflight or sum(self._inflight.values()) + size <= limit:
                     return
                 oldest = next(iter(self._inflight))
-            result = self._wait_for_room(oldest)
-            with self._inflight_lock:
-                self._inflight.pop(oldest, None)
-                slot = self._slots.get(oldest)
-                owner = slot.owner() if slot is not None and slot.owner else None
-                if owner is not None and result is not None:  # its future is still kept
-                    slot.result = result
+            self._wait_for_room(oldest)
+            self._done(oldest)
 
-    def _wait_for_room(self, oldest: str) -> Optional[Dict[str, Any]]:
-        """The oldest request's result once it finishes, or None: it failed (its
-        future reports it), a replay retired it (a lost job), or it never
-        finished within DEFAULT_TRAIN_TIMEOUT_S."""
+    def _wait_for_room(self, oldest: str) -> None:
+        """Wait until the oldest request finishes (its outcome is kept in its slot
+        for its future), a replay retires it (a lost job), or
+        DEFAULT_TRAIN_TIMEOUT_S passes."""
         give_up = time.monotonic() + DEFAULT_TRAIN_TIMEOUT_S
+        delay = 0.2
         while True:
-            try:
-                return wait_for_job(self._gw, oldest, _ROOM_POLL_S)
-            except RequestFailedError:
-                return None
-            except APITimeoutError:
-                with self._inflight_lock:
-                    retired = oldest not in self._inflight
-                if retired or time.monotonic() >= give_up:
-                    return None
+            with self._inflight_lock:
+                retired = oldest not in self._inflight
+            if retired or time.monotonic() >= give_up or self._read(oldest):
+                return
+            time.sleep(delay)
+            delay = min(delay * 1.5, futures.MAX_POLL_DELAY_S)
 
     def _replaced(self, call: "_Call", handles: List[str]) -> bool:
         """Whether a replay has given the call new jobs since `handles`."""
@@ -620,19 +611,13 @@ class TrainingClient:
                 handles, slots = list(call.handles), list(call.slots)
             results: List[Dict[str, Any]] = []
             for handle, slot in zip(handles, slots):
-                if slot.result is None:
-                    job = fetch_job(self._gw, handle)
-                    if job.get("state") == "failed":
-                        self._done(handle)
-                        raise RequestFailedError(
-                            f"{handle} failed: {job.get('error') or 'no reason given'}",
-                            handle=handle,
-                        )
-                    if job.get("state") != "done":
-                        break
-                    self._done(handle)
-                    slot.result = job.get("result") or {}
-                results.append(slot.result)
+                if not self._read(handle, slot):
+                    break
+                if slot.error is not None:
+                    raise RequestFailedError(
+                        f"{handle} failed: {slot.error}", handle=handle
+                    )
+                results.append(slot.result or {})
             else:
                 return results, handles
             if time.monotonic() + delay > deadline:
@@ -672,15 +657,50 @@ class TrainingClient:
         return result
 
     def _job_failed(self, handle: str) -> bool:
-        """Whether a training job has finished as failed, from one look (no waiting:
-        a call lost with a trainer may never finish). Best effort: a job not yet
-        final, or a failed look, counts as not failed, and is resent."""
+        """Whether a forward_backward job has finished as failed, from one look (no
+        waiting: a call lost with a trainer may never finish). Best effort: a job
+        not yet final, or a failed look, counts as not failed, and is resent."""
+        slot = self._slots.get(handle) or _Slot()
         for attempt in range(3):
             try:
-                return fetch_job(self._gw, handle).get("state") == "failed"
+                return self._read(handle, slot) and slot.error is not None
             except Exception:  # noqa: BLE001 - try again, then count it as not failed
                 time.sleep(0.5 * 2**attempt)
         return False
+
+    def _read(self, handle: str, slot: Optional["_Slot"] = None) -> bool:
+        """Whether a forward_backward job has finished, from its slot or else one
+        look at the gateway, which keeps a finished job only a minute after it is
+        read: its outcome goes in the slot, so it is read once. A job without a
+        slot (one no future reads any more) is still looked at."""
+        if slot is None:
+            slot = self._slots.get(handle)
+        if slot is not None and slot.done:
+            return True
+        job = fetch_job(self._gw, handle)
+        if job.get("state") not in ("done", "failed"):
+            return False
+        self._done(handle)
+        if slot is not None:
+            with self._inflight_lock:
+                if job["state"] == "failed":
+                    slot.error = job.get("error") or "no reason given"
+                elif slot.owner is not None and slot.owner() is not None:
+                    slot.result = job.get("result") or {}
+                slot.done = True
+        return True
+
+    def _wait_data(self, handle: str, timeout: Optional[float]) -> None:
+        """Wait for a forward_backward job; RequestFailedError if it failed."""
+        slot = self._slots.get(handle) or _Slot()
+        futures.poll(
+            lambda: self._read(handle, slot),
+            bool,
+            timeout=DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
+            what=handle,
+        )
+        if slot.error is not None:
+            raise RequestFailedError(f"{handle} failed: {slot.error}", handle=handle)
 
     def _with_logprobs(self, result: Dict[str, Any]) -> Dict[str, Any]:
         """A forward_backward result with its log-probs. Over the trainer's inline
@@ -827,12 +847,14 @@ class _Call:
 
 
 class _Slot:
-    """A forward_backward request's result, fetched before its future read it."""
+    """A forward_backward request's outcome, kept from the one read of its job."""
 
-    __slots__ = ("result", "owner", "__weakref__")
+    __slots__ = ("done", "result", "error", "owner", "__weakref__")
 
     def __init__(self) -> None:
-        self.result: Optional[Dict[str, Any]] = None
+        self.done = False  # its job has finished and been read
+        self.result: Optional[Dict[str, Any]] = None  # kept while `owner` lives
+        self.error: Optional[str] = None  # why it failed
         self.owner: Any = None  # a weak reference to the future that reads it
 
 

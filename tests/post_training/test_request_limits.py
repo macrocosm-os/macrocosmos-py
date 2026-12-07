@@ -135,6 +135,18 @@ def test_a_call_bigger_than_the_in_flight_limit_keeps_the_results_it_waited_for(
         assert trainer._inflight == {}
 
 
+def test_a_failure_read_while_making_room_is_the_calls_error():
+    gw = FakeGateway(max_body=20_000)
+    gw.reject = lambda body: len(body["data"][0]["tokens"]) == 601
+    with client(gw, max_request_bytes=20_000, max_inflight_bytes=1) as c:
+        trainer = c.create_lora_training_client(base_model=MODEL).result()
+        future = trainer.forward_backward(
+            [datum(601), datum(600), datum(600)], loss_fn="importance_sampling"
+        )
+        with pytest.raises(post_training.RequestFailedError, match="turned this"):
+            future.result()
+
+
 def test_a_resent_call_bigger_than_the_in_flight_limit_keeps_the_results_it_waited_for():
     gw = FakeGateway(max_body=20_000)
     # Room for one request at a time: resending each part waits for the one before.
