@@ -1,5 +1,6 @@
 """Out of credit (402): work pauses until credit is added, as on Tinker."""
 
+import asyncio
 import json
 import logging
 import threading
@@ -164,3 +165,96 @@ def test_the_limit_comes_from_the_gateway_else_an_hour(gw, sent, limit):
         gw.client_config["billing_pause_max_s"] = sent
     with client(gw) as service:
         assert service._gw._billing_pause_max_s() == limit
+
+
+def test_a_cancelled_async_sample_is_never_sent_after_a_top_up(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.out_of_credit = True
+
+    async def run():
+        task = asyncio.ensure_future(sampler.sample_async([1, 2, 3], num_samples=1))
+        while len(gw.calls("POST", r"/v1/sampling")) < 2:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    within(lambda: asyncio.run(run()))
+    refused = len(gw.calls("POST", r"/v1/sampling"))
+    gw.out_of_credit = False
+    time.sleep(0.2)
+    assert len(gw.calls("POST", r"/v1/sampling")) == refused  # nothing sent after
+
+
+def test_paused_async_samples_dont_hold_up_another_clients_calls(gw, trainer):
+    from .fake_gateway import FakeGateway
+
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    funded_gw = FakeGateway()
+    with client(funded_gw) as funded:
+        funded_sampler = (
+            funded.create_lora_training_client(MODEL)
+            .result()
+            .save_weights_and_get_sampling_client()
+            .result()
+        )
+        gw.out_of_credit = True
+
+        async def run():
+            paused = [
+                asyncio.ensure_future(sampler.sample_async([1], num_samples=1))
+                for _ in range(200)  # more than the shared pool's 128 threads
+            ]
+            await asyncio.sleep(0.2)
+            done = await funded_sampler.sample_async([1], num_samples=1)
+            for task in paused:
+                task.cancel()
+            await asyncio.gather(*paused, return_exceptions=True)
+            return done
+
+        assert within(lambda: asyncio.run(run())).sequences
+
+
+def test_a_short_wait_on_a_paused_resend_times_out_and_a_later_one_carries_on(
+    gw, trainer
+):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    future = sampler.sample([1, 2, 3], num_samples=1)
+    gw.out_of_credit = True  # the resend will be refused
+    start = time.monotonic()
+    with pytest.raises(tinker.APITimeoutError, match="wait again"):
+        within(lambda: future.result(timeout=2.5))
+    assert time.monotonic() - start < 4  # the wait's own timeout, not the pause's
+    gw.out_of_credit = False
+    assert within(lambda: future.result()).sequences  # not a cached BillingError
+
+
+def test_any_accepted_write_ends_the_pause(gw, trainer, monkeypatch):
+    monkeypatch.setattr(_http, "BILLING_QUIET_S", 60.0)
+    gw.client_config["billing_pause_max_s"] = 0.2
+    gw.out_of_credit = True
+    with pytest.raises(tinker.BillingError):  # the pause runs out
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    gw.out_of_credit = False
+    trainer.forward_backward([datum(4)], "importance_sampling").result()  # funded
+    gw.out_of_credit = True  # runs out again, well inside BILLING_QUIET_S
+    start = time.monotonic()
+    with pytest.raises(tinker.BillingError):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    assert time.monotonic() - start >= 0.2  # a new pause, not the spent one
+
+
+def test_a_billing_hold_raises_at_once(gw, trainer):
+    gw.credit_detail = "this org's billing is on hold pending review; contact support"
+    gw.out_of_credit = True
+    with pytest.raises(tinker.BillingError, match="contact support"):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    assert len(gw.calls("POST", r".*/forward_backward")) == 1
+
+
+def test_a_402_on_the_client_config_raises_instead_of_hanging(gw, service):
+    gw.config_status = 402  # a custom gateway; ours never refuses this route
+    trainer = service.create_lora_training_client(MODEL).result()
+    with pytest.raises(tinker.BillingError):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))

@@ -71,6 +71,9 @@ class FakeGateway:
         # True: requests that add work get 402, as the real credit check answers
         # an org with no credit. Reads and closing a session still pass.
         self.out_of_credit = False
+        self.credit_detail = "this org is out of credit; add credit to continue"
+        # A status for GET /v1/client/config, as a custom gateway might answer.
+        self.config_status: Optional[int] = None
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -116,7 +119,7 @@ class FakeGateway:
             and request.method == "POST"
             and not request.url.path.endswith("/close")
         ):
-            return _err(402, "this org is out of credit; add credit to continue")
+            return _err(402, self.credit_detail)
         body = json.loads(request.content) if request.content else None
         path, method = request.url.path, request.method
         for pattern, verb, fn in self._routes():
@@ -127,7 +130,7 @@ class FakeGateway:
 
     def _routes(self):
         return [
-            (r"/v1/client/config", "GET", lambda _body: _ok(self.client_config)),
+            (r"/v1/client/config", "GET", self._client_config),
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
@@ -151,6 +154,11 @@ class FakeGateway:
         ]
 
     # --- sessions --------------------------------------------------------------
+
+    def _client_config(self, _body):
+        if self.config_status is not None:
+            return _err(self.config_status, self.credit_detail)
+        return _ok(self.client_config)
 
     def _open(self, body):
         if body["base_model"] not in self.models:

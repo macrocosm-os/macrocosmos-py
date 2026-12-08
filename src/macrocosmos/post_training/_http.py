@@ -87,6 +87,10 @@ BILLING_RETRY_S = 10.0
 BILLING_LOG_EVERY_S = 60.0
 # A 402 this long after the previous one starts a new pause with a fresh limit.
 BILLING_QUIET_S = 300.0
+# Only a 402 that credit can clear pauses: the gateway's "out of credit" and
+# "suspended" both say "add credit to continue". A billing hold pending review
+# ("contact support") or an unknown account state raises at once.
+_CREDIT_CLEARS = re.compile(r"add credit", re.IGNORECASE)
 
 
 def encode(body: Any) -> bytes:
@@ -175,9 +179,10 @@ class Gateway:
         `retries` and `timeout` (seconds) narrow this for calls that must not
         linger, such as closing sessions at exit.
 
-        A 402 (out of credit) pauses and sends the request again, as on Tinker
-        (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False, as for
-        opening a session: there it fails at once.
+        A 402 that credit can clear pauses and sends the request again, as on
+        Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
+        opening a session fails at once, and callers that wait out a pause
+        themselves (`billing_delay`) pass False.
         """
         if self.closed:
             raise PostTrainingError(
@@ -186,7 +191,6 @@ class Gateway:
         content = None if body is None else encode(body)
         headers = {"content-type": "application/json"} if content else None
         extra = {} if timeout is None else {"timeout": timeout}
-        paused = False
         attempt = -1
         while attempt < retries:
             attempt += 1
@@ -204,11 +208,16 @@ class Gateway:
             else:
                 status = resp.status_code
                 if status == 402 and pause_on_billing:
-                    if self._billing.wait(_detail(resp), self._billing_pause_max_s()):
-                        paused = True
+                    delay = self.billing_delay(_detail(resp))
+                    if delay is not None:
+                        time.sleep(delay)
                         attempt -= 1  # a pause isn't one of the retries
                         continue
-                elif paused and resp.is_success:
+                elif (
+                    resp.is_success and method != "GET" and not path.endswith("/close")
+                ):
+                    # The gateway checks credit on every write but close: this one
+                    # passed, so any pause is over, whoever was waiting it out.
                     self._billing.resumed()
                 retry = status in _NOT_ACCEPTED or (
                     idempotent and status in _MAYBE_DONE
@@ -234,6 +243,15 @@ class Gateway:
         override = self._overrides[name]
         return override if override is not None else self._client_config()[name]
 
+    def billing_delay(self, detail: str) -> Optional[float]:
+        """For a 402 with the gateway's `detail`: the seconds to wait before
+        sending the request again, or None when it should raise (credit can't
+        clear it, or the pause has lasted the gateway's limit). The caller does
+        the waiting, so async code can wait on its event loop."""
+        if not _CREDIT_CLEARS.search(detail):
+            return None
+        return self._billing.pause(detail, self._billing_pause_max_s())
+
     def _billing_pause_max_s(self) -> float:
         """How long a request refused for credit is sent again: the gateway's
         `billing_pause_max_s`, else BILLING_PAUSE_MAX_S (also when the config
@@ -247,7 +265,8 @@ class Gateway:
         """The gateway's limits, read once (`GET /v1/client/config`)."""
         with self._config_lock:
             if self._config is None:
-                reply = self.request("GET", "/client/config")
+                # Never paused: a pause reads this config, under this lock.
+                reply = self.request("GET", "/client/config", pause_on_billing=False)
                 if not isinstance(reply, dict) or any(n not in reply for n in LIMITS):
                     raise PostTrainingError(
                         f"the gateway's client config lacks {', '.join(LIMITS)}: {reply!r}"
@@ -339,9 +358,9 @@ class _BillingPause:
         self._latest = 0.0
         self._logged = -math.inf
 
-    def wait(self, detail: str, limit: float) -> bool:
-        """On a 402: wait, then True (send it again); or False when the pause
-        has lasted `limit` seconds (the caller raises BillingError)."""
+    def pause(self, detail: str, limit: float) -> Optional[float]:
+        """On a 402: how long to wait before sending it again, or None when the
+        pause has lasted `limit` seconds (the caller raises BillingError)."""
         now = time.monotonic()
         with self._lock:
             if self._since is None or now - self._latest > BILLING_QUIET_S:
@@ -356,7 +375,7 @@ class _BillingPause:
                         "giving up (BillingError)",
                         paused,
                     )
-                return False
+                return None
             if now - self._logged >= BILLING_LOG_EVERY_S:
                 self._logged = now
                 logger.warning(
@@ -366,11 +385,10 @@ class _BillingPause:
                     f"{limit / 60:.0f} min" if limit >= 120 else f"{limit:.0f} s",
                     paused,
                 )
-        time.sleep(min(BILLING_RETRY_S, limit - paused))
-        return True
+        return min(BILLING_RETRY_S, limit - paused)
 
     def resumed(self) -> None:
-        """A request refused for credit was taken: the pause is over."""
+        """A request that needed credit was taken: any pause is over."""
         with self._lock:
             if self._since is None:
                 return

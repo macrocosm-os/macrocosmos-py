@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
 import dataclasses
 import logging
 import re
+import threading
 import time
 import uuid
 from typing import Any, Dict, Generator, NoReturn, Optional
 
 from ._http import Gateway, encode
 from .errors import (
+    BillingError,
     APIStatusError,
     APITimeoutError,
     InternalServerError,
@@ -34,6 +37,10 @@ _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 # When the gateway doesn't say whether a failure is `retryable`, these errors from a
 # sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
+
+# Set in a worker thread while `sample_async` submits: a 402 comes back to it,
+# and it waits out the pause on its event loop instead of in a shared thread.
+_no_pause = threading.local()
 logger = logging.getLogger(__name__)
 
 
@@ -136,10 +143,26 @@ class SamplingClient:
         *args: Any,
         **kw: Any,
     ) -> SampleResponse:
-        # Submitting is a blocking HTTP call: keep it off the event loop.
-        future = await run_in(
-            _WAITERS, self.sample, prompt, num_samples, sampling_params, *args, **kw
-        )
+        # Submitting is a blocking HTTP call: keep it off the event loop. Out of
+        # credit, the pause is waited out here, not in a worker thread: cancelling
+        # stops it before anything is sent, and other clients' calls keep the
+        # shared workers.
+        def submit() -> APIFuture[SampleResponse]:
+            _no_pause.active = True
+            try:
+                return self.sample(prompt, num_samples, sampling_params, *args, **kw)
+            finally:
+                _no_pause.active = False
+
+        while True:
+            try:
+                future = await run_in(_WAITERS, submit)
+                break
+            except BillingError as e:
+                delay = self._gw.billing_delay(str(e))
+                if delay is None:
+                    raise
+                await asyncio.sleep(delay)
         return await future
 
     def compute_logprobs(self, *_: Any, **__: Any) -> NoReturn:
@@ -226,7 +249,17 @@ class SamplingClient:
         gateway may have taken it anyway, and sending it again could pay twice."""
         handle = attempt["handle"]
         try:
-            attempt["handle"] = self._submit(body)
+            attempt["handle"] = self._submit(body, pause_on_billing=False)
+        except BillingError as e:
+            # Out of credit: retried on this wait's clock, like a failed sample, so
+            # a short .result(timeout) times out and a later wait carries on.
+            delay = self._gw.billing_delay(str(e))
+            if delay is None:
+                attempt["handle"] = None
+                attempt["error"] = e
+                raise
+            attempt["retry_at"] = time.monotonic() + delay
+            attempt["out_of_credit"] = True
         except Exception as e:
             # A typed refusal (402, 422...) is kept as is; anything that would
             # otherwise be retried (5xx, 429 after its retries) ends as a
@@ -246,10 +279,17 @@ class SamplingClient:
             attempt["error"] = failed
             raise failed from (None if definite else e)
 
-    def _submit(self, body: Dict[str, Any]) -> str:
+    def _submit(self, body: Dict[str, Any], pause_on_billing: bool = True) -> str:
         # Not retried blindly: each submission is a paid sampling call. A failed
         # one is sent again only by `_collect`, once its result says it failed.
-        reply = self._gw.request("POST", "/sampling", body, idempotent=False)
+        reply = self._gw.request(
+            "POST",
+            "/sampling",
+            body,
+            idempotent=False,
+            pause_on_billing=pause_on_billing
+            and not getattr(_no_pause, "active", False),
+        )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             return reply["handle"]
         raise PostTrainingError(
@@ -281,7 +321,8 @@ class SamplingClient:
                     )
                 time.sleep(max(retry_at - time.monotonic(), 0.0))
                 attempt["retry_at"] = None
-                attempt["retries"] += 1
+                if not attempt.pop("out_of_credit", False):  # a pause isn't a retry
+                    attempt["retries"] += 1
                 self._resend(body, attempt)
                 continue
             handle = attempt["handle"]
