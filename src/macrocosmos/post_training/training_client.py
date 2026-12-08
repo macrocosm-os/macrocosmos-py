@@ -57,12 +57,25 @@ _UNSET: Any = object()
 _told_ttl = threading.Event()
 
 
-def _ttl_not_applied(ttl_seconds: Optional[float]) -> None:
-    """Tinker's checkpoint TTL. Macrocosmos keeps saved adapters 7 days and
-    states until the model is deleted, so a checkpoint is never deleted sooner
-    than asked; it may be kept longer. Accepted (the cookbook's periodic
-    checkpoints pass one), and said once per process."""
-    if ttl_seconds is not None and not _told_ttl.is_set():
+# How long the platform keeps a saved adapter (`RL_ADAPTER_TTL_S`, 7 days by
+# default); states are kept until the model is deleted.
+ADAPTER_RETENTION_S = 7 * 24 * 3600
+
+
+def _ttl_not_applied(ttl_seconds: Optional[float], adapter: bool = False) -> None:
+    """Tinker's checkpoint TTL, which Macrocosmos doesn't apply: saved adapters
+    are kept 7 days and states until the model is deleted. A TTL is accepted when
+    nothing is deleted sooner than it asks (the cookbook's periodic checkpoints
+    pass 7 days), said once per process; a longer one on an adapter raises."""
+    if ttl_seconds is None:
+        return
+    if adapter and ttl_seconds > ADAPTER_RETENTION_S:
+        raise NotSupportedError(
+            f"ttl_seconds={ttl_seconds}: saved adapters are kept for 7 days "
+            f"({ADAPTER_RETENTION_S} s), so a longer TTL can't be honoured; pass at "
+            "most that, or None"
+        )
+    if not _told_ttl.is_set():
         _told_ttl.set()
         logger.warning(
             "ttl_seconds=%s isn't applied: Macrocosmos keeps saved adapters for 7 days "
@@ -396,11 +409,11 @@ class TrainingClient:
     ) -> APIFuture[SaveWeightsForSamplerResponse]:
         """Save the adapter so it can be sampled from. Resolves to its `mc://` path.
 
-        Saved adapters are kept for 7 days: `ttl_seconds` is accepted and not
-        applied (logged once). `user_metadata` isn't supported yet and raises
-        `NotSupportedError` when given."""
+        Saved adapters are kept for 7 days: a `ttl_seconds` up to that is
+        accepted and not applied (logged once); a longer one raises
+        `NotSupportedError`. So does `user_metadata`, not supported yet."""
         refuse_options("save_weights_for_sampler", user_metadata=user_metadata)
-        _ttl_not_applied(ttl_seconds)
+        _ttl_not_applied(ttl_seconds, adapter=True)
         with self._lock:
             handle = self._submit("save_weights_for_sampler", {"name": name})
             at_step = self._step
@@ -503,13 +516,14 @@ class TrainingClient:
         """Save the adapter to download it. Every saved adapter is already a
         standard PEFT adapter, so this is `save_weights_for_sampler` under
         Tinker's name; download it with `post_training.download(path, dir)`.
-        Encrypted exports (`age_encryption_recipients`) and `ttl_seconds` (saved
-        adapters are kept for 7 days) aren't supported yet."""
+        Encrypted exports (`age_encryption_recipients`) aren't supported yet.
+        Saved adapters are kept for 7 days: a `ttl_seconds` up to that is
+        accepted and not applied; a longer one raises `NotSupportedError`."""
         if age_encryption_recipients:
             raise NotSupportedError(
                 "encrypted exports (age_encryption_recipients) are not supported yet"
             )
-        _ttl_not_applied(ttl_seconds)
+        _ttl_not_applied(ttl_seconds, adapter=True)
         return self.save_weights_for_sampler(name).then(
             lambda saved: SaveWeightsExternalResponse(path=saved.path),
             label=f"save_weights_external({name})",

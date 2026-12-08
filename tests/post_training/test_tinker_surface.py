@@ -210,3 +210,24 @@ def test_async_forms_take_tinkers_positional_arguments(clients):
     sampler, run_ = asyncio.run(run())
     assert isinstance(sampler, tinker.SamplingClient)
     assert run_.training_run_id == trainer.model_id
+
+
+@pytest.mark.parametrize(
+    "save",
+    [
+        lambda t, ttl: t.save_weights_for_sampler("a", ttl_seconds=ttl),
+        lambda t, ttl: t.save_weights_external("a", ttl_seconds=ttl),
+    ],
+)
+def test_an_adapter_ttl_longer_than_its_retention_is_refused(clients, gw, save):
+    trainer = clients["trainer"]
+    sent = len(gw.calls("POST", r".*/save_weights_for_sampler"))
+    with pytest.raises(tinker.NotSupportedError, match="kept for 7 days"):
+        save(trainer, 30 * 24 * 3600)
+    assert len(gw.calls("POST", r".*/save_weights_for_sampler")) == sent
+    assert save(trainer, 7 * 24 * 3600).result().path  # the cookbook's 7 days
+
+
+def test_a_state_takes_any_ttl(clients):
+    # States are kept until the model is deleted: never sooner than asked.
+    assert clients["trainer"].save_state("s", ttl_seconds=30 * 24 * 3600).result().path
