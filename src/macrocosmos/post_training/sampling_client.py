@@ -410,11 +410,15 @@ class _SampleFuture(APIFuture[SampleResponse]):
         task = self._current()
         waiting = asyncio.wrap_future(task)
         try:
-            await asyncio.wait({waiting}, timeout=timeout)
+            finished, _ = await asyncio.wait({waiting}, timeout=timeout)
         except asyncio.CancelledError:
             task.cancel()  # the caller gave up on this sample: send nothing more
             raise
-        if not task.done():
+        if waiting not in finished:
+            # Judged by what this loop saw: the run may finish at the deadline
+            # with `waiting` not yet told. Read its outcome later, so asyncio
+            # doesn't report an error as never retrieved; the next wait has it.
+            waiting.add_done_callback(_read_outcome)
             raise self._still_running(timeout)
         error = None if waiting.cancelled() else waiting.exception()
         if isinstance(error, _TRANSIENT):
@@ -428,6 +432,11 @@ class _SampleFuture(APIFuture[SampleResponse]):
         return APITimeoutError(
             f"{self._label}: not finished{waited}; wait again to keep waiting"
         )
+
+
+def _read_outcome(waiting: "asyncio.Future[Any]") -> None:
+    if not waiting.cancelled():
+        waiting.exception()
 
 
 def _response(result: Dict[str, Any]) -> SampleResponse:

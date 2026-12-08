@@ -212,3 +212,28 @@ def test_a_sync_only_custom_transport_still_samples(gw):
         sampler = trainer.save_weights_and_get_sampling_client().result()
         assert sampler.sample([1, 2], num_samples=2).result().sequences
         assert run(sampler.sample_async([1], num_samples=1)).sequences
+
+
+def test_a_sample_finishing_at_the_deadline_is_a_timeout_then_its_result(
+    gw, sampler, caplog
+):
+    from macrocosmos import post_training as tinker
+
+    async def go():
+        gw.poll_gate = threading.Event()
+        future = sampler.sample([1], num_samples=1)
+        loop = asyncio.get_running_loop()
+
+        def finish():  # the run finishes as the 0 s wait ends, before its wrapper hears
+            gw.poll_gate.set()
+            future._task.result(2)
+
+        loop.call_soon(loop.call_soon, finish)
+        with pytest.raises(tinker.APITimeoutError):
+            await future.result_async(timeout=0)
+        gw.poll_gate = None
+        return await future
+
+    assert run(go()).sequences
+    assert posts(gw) == 1
+    assert "never retrieved" not in caplog.text
