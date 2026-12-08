@@ -11,6 +11,7 @@ import itertools
 import json
 import random
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -74,6 +75,7 @@ class FakeGateway:
         self.credit_detail = "this org is out of credit; add credit to continue"
         # A status for GET /v1/client/config, as a custom gateway might answer.
         self.config_status: Optional[int] = None
+        self.config_delay_s = 0.0  # a slow GET /v1/client/config
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -156,6 +158,7 @@ class FakeGateway:
     # --- sessions --------------------------------------------------------------
 
     def _client_config(self, _body):
+        time.sleep(self.config_delay_s)
         if self.config_status is not None:
             return _err(self.config_status, self.credit_detail)
         return _ok(self.client_config)

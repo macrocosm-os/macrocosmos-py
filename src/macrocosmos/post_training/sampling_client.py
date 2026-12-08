@@ -5,7 +5,6 @@ import concurrent.futures
 import dataclasses
 import logging
 import re
-import threading
 import time
 import uuid
 from typing import Any, Dict, Generator, NoReturn, Optional
@@ -38,9 +37,16 @@ _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 # sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
 
-# Set in a worker thread while `sample_async` submits: a 402 comes back to it,
-# and it waits out the pause on its event loop instead of in a shared thread.
-_no_pause = threading.local()
+
+class _CreditPause(Exception):
+    """A resend refused for credit, handed back to `sample_async` to wait out
+    `delay` seconds on its event loop."""
+
+    def __init__(self, delay: float) -> None:
+        super().__init__(f"out of credit: retrying in {delay:.0f}s")
+        self.delay = delay
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -75,6 +81,24 @@ class SamplingClient:
         self._told_slow = False
 
     def sample(
+        self, prompt: Any, num_samples: int = 1, *args: Any, **kw: Any
+    ) -> APIFuture[SampleResponse]:
+        """Sample `num_samples` completions of `prompt`, a `ModelInput` or token ids.
+
+        Takes Tinker's arguments: `sampling_params`, then the prompt-logprob
+        options, which aren't supported yet and raise `NotSupportedError`. Each
+        sequence comes back with its tokens' logprobs, which RL losses need.
+        """
+        body = self._request_body(prompt, num_samples, *args, **kw)
+        # Kept across .result() calls, so waiting again after a timeout picks up
+        # the latest attempt.
+        attempt = {"handle": self._submit(body), "retries": 0}
+        return APIFuture(
+            lambda timeout: self._collect(body, attempt, timeout),
+            label=f"sample({num_samples})",
+        )
+
+    def _request_body(
         self,
         prompt: Any,
         num_samples: int = 1,
@@ -86,13 +110,9 @@ class SamplingClient:
         prompt_alt_tokens_k: int = 0,
         prompt_logprobs_last_n: Optional[int] = None,
         **tinker_options: Any,
-    ) -> APIFuture[SampleResponse]:
-        """Sample `num_samples` completions of `prompt`, a `ModelInput` or token ids.
-
-        Each sequence comes back with its tokens' logprobs, which RL losses need.
-        Tinker's prompt-logprob options aren't supported yet and raise
-        `NotSupportedError`.
-        """
+    ) -> Dict[str, Any]:
+        """The /v1/sampling request for `sample`'s arguments, built once: every
+        send of this sample sends it, whatever the caller does to `prompt` since."""
         asked = {
             "include_prompt_logprobs": include_prompt_logprobs,
             "topk_prompt_logprobs": topk_prompt_logprobs,
@@ -127,13 +147,7 @@ class SamplingClient:
                 f"{self._gw.max_request_bytes:,}-byte request limit",
                 status_code=413,
             )
-        # Kept across .result() calls, so waiting again after a timeout picks up
-        # the latest attempt.
-        attempt = {"handle": self._submit(body), "retries": 0}
-        return APIFuture(
-            lambda timeout: self._collect(body, attempt, timeout),
-            label=f"sample({num_samples})",
-        )
+        return body
 
     async def sample_async(
         self,
@@ -143,27 +157,49 @@ class SamplingClient:
         *args: Any,
         **kw: Any,
     ) -> SampleResponse:
-        # Submitting is a blocking HTTP call: keep it off the event loop. Out of
-        # credit, the pause is waited out here, not in a worker thread: cancelling
-        # stops it before anything is sent, and other clients' calls keep the
-        # shared workers.
-        def submit() -> APIFuture[SampleResponse]:
-            _no_pause.active = True
-            try:
-                return self.sample(prompt, num_samples, sampling_params, *args, **kw)
-            finally:
-                _no_pause.active = False
+        # HTTP calls run in worker threads, off the event loop. Out of credit,
+        # each pause (first send or a resend) comes back here and is waited out
+        # on the loop: no worker is held, and cancelling stops it before
+        # anything more is sent.
+        body = await run_in(
+            _WAITERS,
+            self._request_body,
+            prompt,
+            num_samples,
+            sampling_params,
+            *args,
+            **kw,
+        )
+        attempt: Dict[str, Any] = {"handle": None, "retries": 0}
+        try:
+            while attempt["handle"] is None:
+                delay = await run_in(_WAITERS, self._send_or_pause, body, attempt)
+                if delay is not None:
+                    await asyncio.sleep(delay)
+            while True:
+                try:
+                    return await run_in(
+                        _WAITERS, self._collect, body, attempt, None, False
+                    )
+                except _CreditPause as pause:
+                    await asyncio.sleep(pause.delay)
+        except asyncio.CancelledError:
+            attempt["cancelled"] = True  # a worker still waiting sends nothing more
+            raise
 
-        while True:
-            try:
-                future = await run_in(_WAITERS, submit)
-                break
-            except BillingError as e:
-                delay = self._gw.billing_delay(str(e))
-                if delay is None:
-                    raise
-                await asyncio.sleep(delay)
-        return await future
+    def _send_or_pause(
+        self, body: Dict[str, Any], attempt: Dict[str, Any]
+    ) -> Optional[float]:
+        """Send the sample once: None when sent, or the seconds to wait when it
+        was refused for credit (the caller waits, then calls again)."""
+        try:
+            attempt["handle"] = self._submit(body, pause_on_billing=False)
+        except BillingError as e:
+            delay = self._gw.billing_delay(str(e))
+            if delay is None:
+                raise
+            return delay
+        return None
 
     def compute_logprobs(self, *_: Any, **__: Any) -> NoReturn:
         raise NotSupportedError("compute_logprobs is not supported yet")
@@ -287,8 +323,7 @@ class SamplingClient:
             "/sampling",
             body,
             idempotent=False,
-            pause_on_billing=pause_on_billing
-            and not getattr(_no_pause, "active", False),
+            pause_on_billing=pause_on_billing,
         )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             return reply["handle"]
@@ -297,13 +332,19 @@ class SamplingClient:
         )
 
     def _collect(
-        self, body: Dict[str, Any], attempt: Dict[str, Any], timeout: Optional[float]
+        self,
+        body: Dict[str, Any],
+        attempt: Dict[str, Any],
+        timeout: Optional[float],
+        wait_out_credit: bool = True,
     ) -> SampleResponse:
         """Wait for the sample. A retryable failure is sent again, up to
         `SAMPLE_RETRIES` times with backoff. Each submission writes its own
         results, so a retry never mixes with the failed one. A retry the caller's
         timeout leaves no room for is a timeout: waiting again carries on.
-        Samples from another save than this sampler's are an error, never returned."""
+        Samples from another save than this sampler's are an error, never returned.
+        With `wait_out_credit` False, a resend refused for credit raises
+        `_CreditPause` for the caller to wait out (see `sample_async`)."""
         deadline = time.monotonic() + (
             DEFAULT_SAMPLE_TIMEOUT_S if timeout is None else timeout
         )
@@ -319,6 +360,13 @@ class SamplingClient:
                         f"retried in {retry_at - time.monotonic():.1g}s, after this "
                         "wait's timeout; wait again to retry it"
                     )
+                if attempt.get("cancelled"):
+                    raise RequestFailedError(
+                        "sampling was cancelled", handle=attempt["handle"]
+                    )
+                left = retry_at - time.monotonic()
+                if attempt.get("out_of_credit") and not wait_out_credit and left > 0:
+                    raise _CreditPause(left)  # waited out by the caller, then resent
                 time.sleep(max(retry_at - time.monotonic(), 0.0))
                 attempt["retry_at"] = None
                 if not attempt.pop("out_of_credit", False):  # a pause isn't a retry

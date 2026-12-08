@@ -258,3 +258,123 @@ def test_a_402_on_the_client_config_raises_instead_of_hanging(gw, service):
     trainer = service.create_lora_training_client(MODEL).result()
     with pytest.raises(tinker.BillingError):
         within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+
+
+def sampled_prompts(gw):
+    return [
+        json.loads(r.content)["prompts"][0]["prompt_tokens"]
+        for r in gw.calls("POST", r"/v1/sampling")
+    ]
+
+
+def test_a_cancelled_async_sample_paused_on_a_resend_sends_nothing_more(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+
+    async def run():
+        task = asyncio.ensure_future(sampler.sample_async([1, 2, 3], num_samples=1))
+        while len(gw.calls("POST", r"/v1/sampling")) < 1:
+            await asyncio.sleep(0.01)
+        gw.out_of_credit = True  # the resend, after the failure, is refused
+        while len(gw.calls("POST", r"/v1/sampling")) < 3:
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    within(lambda: asyncio.run(run()))
+    sent = len(gw.calls("POST", r"/v1/sampling"))
+    gw.out_of_credit = False
+    time.sleep(0.3)
+    assert len(gw.calls("POST", r"/v1/sampling")) == sent
+
+
+def test_samples_paused_on_a_resend_dont_hold_up_another_client(gw, trainer):
+    from .fake_gateway import FakeGateway
+
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    n = 150  # more than the shared pool's 128 threads
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)] * n
+    funded_gw = FakeGateway()
+    with client(funded_gw) as funded:
+        funded_sampler = (
+            funded.create_lora_training_client(MODEL)
+            .result()
+            .save_weights_and_get_sampling_client()
+            .result()
+        )
+
+        async def run():
+            paused = [
+                asyncio.ensure_future(sampler.sample_async([1], num_samples=1))
+                for _ in range(n)
+            ]
+            while len(gw.calls("POST", r"/v1/sampling")) < n:
+                await asyncio.sleep(0.01)
+            gw.out_of_credit = True
+            while len(gw.calls("POST", r"/v1/sampling")) < 3 * n:  # resends refused
+                await asyncio.sleep(0.01)
+            start = time.monotonic()
+            done = await funded_sampler.sample_async([1], num_samples=1)
+            took = time.monotonic() - start
+            for task in paused:
+                task.cancel()
+            await asyncio.gather(*paused, return_exceptions=True)
+            return done, took
+
+        done, took = within(lambda: asyncio.run(run()), timeout=15)
+        assert done.sequences and took < 2
+
+
+def test_a_pause_resends_the_prompt_as_it_was_first_sent(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.out_of_credit = True
+    prompt = [11, 22, 33]
+    tokens = iter([5, 6, 7])
+
+    async def run():
+        reused = asyncio.ensure_future(sampler.sample_async(prompt, num_samples=1))
+        consumed = asyncio.ensure_future(sampler.sample_async(tokens, num_samples=1))
+        while len(gw.calls("POST", r"/v1/sampling")) < 4:
+            await asyncio.sleep(0.01)
+        prompt[:] = [99]  # the caller reuses its list during the pause
+        gw.out_of_credit = False
+        return await reused, await consumed
+
+    within(lambda: asyncio.run(run()))
+    sent = sampled_prompts(gw)
+    assert {tuple(p) for p in sent} == {(11, 22, 33), (5, 6, 7)}
+
+
+def test_a_pause_reads_the_config_off_the_event_loop(gw, service):
+    gw.config_delay_s = 0.3
+    with client(gw, max_request_bytes=1 << 20, max_inflight_bytes=0) as overridden:
+        trainer = overridden.create_lora_training_client(MODEL).result()
+        sampler = trainer.save_weights_and_get_sampling_client().result()
+        gw.out_of_credit = True
+
+        async def run():
+            task = asyncio.ensure_future(sampler.sample_async([1], num_samples=1))
+            lags = []
+            for _ in range(30):  # an unrelated 10 ms timer, while the pause starts
+                start = time.monotonic()
+                await asyncio.sleep(0.01)
+                lags.append(time.monotonic() - start)
+            gw.out_of_credit = False
+            await task
+            return max(lags)
+
+        assert within(lambda: asyncio.run(run())) < 0.15
+        assert len(gw.calls("GET", r"/v1/client/config")) >= 1  # read for the pause
+
+
+def test_a_402_on_the_config_isnt_retried_as_a_sampling_refusal(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    reads = len(gw.calls("GET", r"/v1/client/config"))
+    gw._config = None
+    sampler._gw._config = None  # not read yet, as in a fresh client
+    gw.config_status = 402
+    with pytest.raises(tinker.BillingError):
+        within(lambda: asyncio.run(sampler.sample_async([1], num_samples=1)))
+    assert len(gw.calls("GET", r"/v1/client/config")) == reads + 1
+    assert len(gw.calls("POST", r"/v1/sampling")) == 0
