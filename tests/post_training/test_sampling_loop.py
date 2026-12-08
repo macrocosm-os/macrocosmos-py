@@ -147,6 +147,9 @@ def test_recovering_from_a_failed_poll_doesnt_block_the_callers_loop(
     from macrocosmos import post_training as tinker
 
     gw.fail_next(None, *([502] * 5))  # the sample is taken; its poll fails for good
+    # A slow send, so the first wait has begun when the run fails (the path where
+    # result_async used to start polling again and wait for it on the caller's loop).
+    gw.sampling_delay_s = 0.3
     future = sampler.sample([1], num_samples=1)
 
     async def go():
