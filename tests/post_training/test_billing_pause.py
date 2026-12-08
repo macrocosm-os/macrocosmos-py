@@ -1,0 +1,166 @@
+"""Out of credit (402): work pauses until credit is added, as on Tinker."""
+
+import json
+import logging
+import threading
+import time
+
+import pytest
+
+from macrocosmos import post_training as tinker
+from macrocosmos.post_training import _http
+
+from .helpers import MODEL, client, datum
+
+LOGGER = _http.__name__
+ADAM = tinker.types.AdamParams(learning_rate=1e-4)
+
+
+@pytest.fixture(autouse=True)
+def quick_retries(monkeypatch):
+    monkeypatch.setattr(_http, "BILLING_RETRY_S", 0.01)
+
+
+@pytest.fixture
+def trainer(service):
+    return service.create_lora_training_client(MODEL).result()
+
+
+def wait_until(check, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while not check():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def in_thread(fn):
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - reported to the test
+            out["error"] = e
+
+    # A daemon: if a regression makes it wait forever, the test fails, not hangs.
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def within(fn, timeout=5.0):
+    """fn()'s result, or its exception; fails the test if it takes over `timeout`."""
+    thread, out = in_thread(fn)
+    thread.join(timeout)
+    assert not thread.is_alive(), f"still waiting after {timeout} s"
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def lines(caplog, text):
+    return [r for r in caplog.records if text in r.getMessage()]
+
+
+def test_training_pauses_until_credit_is_added(gw, trainer, caplog):
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    gw.out_of_credit = True
+    thread, out = in_thread(
+        lambda: trainer.forward_backward([datum(4)], "importance_sampling").result()
+    )
+    wait_until(lambda: len(gw.calls("POST", r".*/forward_backward")) >= 3)
+    assert thread.is_alive()  # still paused, not failed
+
+    gw.out_of_credit = False  # a top-up
+    thread.join(5)
+    assert "error" not in out and out["value"].metrics
+    trainer.optim_step(ADAM).result()
+    [step] = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]
+    assert step["pending"] == 1  # the refused sends never reached the trainer
+    [paused] = lines(caplog, "paused: this org is out of credit")
+    assert "up to 60 min" in paused.getMessage()
+    assert len(lines(caplog, "credit is back")) == 1
+
+
+def test_parallel_samples_share_one_pause_and_one_log_line(gw, trainer, caplog):
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.out_of_credit = True
+    threads = [
+        in_thread(lambda: sampler.sample([1, 2, 3], num_samples=1).result())
+        for _ in range(5)
+    ]
+    wait_until(lambda: len(gw.calls("POST", r"/v1/sampling")) >= 10)
+
+    gw.out_of_credit = False
+    for thread, out in threads:
+        thread.join(5)
+        assert "error" not in out and out["value"].sequences
+    assert len(lines(caplog, "paused:")) == 1
+    assert len(lines(caplog, "credit is back")) == 1
+
+
+def test_the_pause_ends_at_the_gateways_limit(gw, trainer, caplog):
+    gw.client_config["billing_pause_max_s"] = 0.2
+    gw.out_of_credit = True
+    start = time.monotonic()
+    with pytest.raises(tinker.BillingError, match="out of credit"):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    assert 0.2 <= time.monotonic() - start < 3
+    assert len(lines(caplog, "giving up")) == 1
+
+    # The same pause, still out of credit: no new hour, the next call fails at once.
+    start = time.monotonic()
+    with pytest.raises(tinker.BillingError):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    assert time.monotonic() - start < 0.1
+
+
+def test_a_later_refusal_starts_a_new_pause(gw, trainer, monkeypatch):
+    monkeypatch.setattr(_http, "BILLING_QUIET_S", 0.05)
+    gw.client_config["billing_pause_max_s"] = 0.1
+    gw.out_of_credit = True
+    with pytest.raises(tinker.BillingError):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    time.sleep(0.1)  # quiet for longer than BILLING_QUIET_S
+    start = time.monotonic()
+    with pytest.raises(tinker.BillingError):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    assert time.monotonic() - start >= 0.1
+
+
+def test_a_limit_of_zero_fails_at_once(gw, trainer):
+    gw.client_config["billing_pause_max_s"] = 0
+    gw.out_of_credit = True
+    with pytest.raises(tinker.BillingError):
+        within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
+    assert len(gw.calls("POST", r".*/forward_backward")) == 1
+
+
+def test_opening_a_session_without_credit_fails_at_once(gw, service):
+    gw.out_of_credit = True
+    with pytest.raises(tinker.BillingError, match="out of credit"):
+        within(lambda: service.create_lora_training_client(MODEL))
+    assert len(gw.calls("POST", r"/v1/sessions")) == 1
+
+
+def test_creating_the_model_without_credit_fails_at_once_and_frees_the_session(
+    gw, service
+):
+    gw.fail_next(None, 402)  # the session opens; its model is refused
+    with pytest.raises(tinker.BillingError):
+        within(lambda: service.create_lora_training_client(MODEL))
+    assert len(gw.calls("POST", r"/v1/sessions/[^/]+/models")) == 1
+    [session] = gw.sessions.values()
+    assert session["state"] == "closed"
+
+
+@pytest.mark.parametrize(
+    "sent,limit",
+    [(None, 3600.0), (120, 120.0), (0, 0.0), ("soon", 3600.0), (-1, 3600.0)],
+)
+def test_the_limit_comes_from_the_gateway_else_an_hour(gw, sent, limit):
+    if sent is not None:
+        gw.client_config["billing_pause_max_s"] = sent
+    with client(gw) as service:
+        assert service._gw._billing_pause_max_s() == limit

@@ -117,8 +117,12 @@ class PostTrainingClient:
             lora["seed"] = seed
         try:
             # The session already has the base model.
+            # Out of credit fails here at once, as opening the session does.
             created = self._gw.request(
-                "POST", f"/sessions/{session_id}/models", {"lora": lora}
+                "POST",
+                f"/sessions/{session_id}/models",
+                {"lora": lora},
+                pause_on_billing=False,
             )
             if not (
                 isinstance(created, dict)
@@ -347,7 +351,11 @@ class PostTrainingClient:
             _OPEN_CLIENTS.add(self)
         session: Optional[Dict[str, Any]] = None
         try:
-            session = self._gw.request("POST", "/sessions", body, idempotent=False)
+            # Out of credit fails at once, as on Tinker: only work in a running
+            # session pauses until credit is added.
+            session = self._gw.request(
+                "POST", "/sessions", body, idempotent=False, pause_on_billing=False
+            )
         finally:
             with self._opened:
                 self._opening -= 1

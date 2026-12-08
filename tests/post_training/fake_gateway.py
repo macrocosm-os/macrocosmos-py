@@ -68,6 +68,9 @@ class FakeGateway:
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
         self.adapter_sha256: Dict[str, Dict[str, str]] = {}
         self.storage_requests: List[httpx.Request] = []
+        # True: requests that add work get 402, as the real credit check answers
+        # an org with no credit. Reads and closing a session still pass.
+        self.out_of_credit = False
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -108,6 +111,12 @@ class FakeGateway:
             return httpx.Response(413, text="<html>413 Request Entity Too Large</html>")
         if request.headers.get("x-api-key") != self.api_key:
             return _err(401, "invalid API key")
+        if (
+            self.out_of_credit
+            and request.method == "POST"
+            and not request.url.path.endswith("/close")
+        ):
+            return _err(402, "this org is out of credit; add credit to continue")
         body = json.loads(request.content) if request.content else None
         path, method = request.url.path, request.method
         for pattern, verb, fn in self._routes():

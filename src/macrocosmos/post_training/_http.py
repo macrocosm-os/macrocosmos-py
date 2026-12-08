@@ -17,6 +17,8 @@ from macrocosmos import __package_name__, __version__
 
 from .errors import APIConnectionError, PostTrainingError, error_for_status
 
+logger = logging.getLogger(__name__)
+
 API_KEY_ENV = "MACROCOSMOS_POST_TRAINING_API_KEY"
 BASE_URL_ENV = "MACROCOSMOS_POST_TRAINING_BASE_URL"
 API_PREFIX_ENV = "MACROCOSMOS_POST_TRAINING_API_PREFIX"
@@ -74,6 +76,18 @@ _MAYBE_DONE = frozenset({502, 504})
 _MAX_RETRY_AFTER_S = 30.0
 _RETRIES = 4
 
+# Out of credit (402), as on Tinker: the gateway refuses new work before it
+# reaches a GPU, keeps the session, and reads the balance on every request. So
+# a refused request is sent again until credit is added, for up to the gateway's
+# `billing_pause_max_s` (from GET /v1/client/config; this default when it
+# doesn't say, 0 for no pause), then raises BillingError. One pause per client:
+# parallel requests share its clock and its log line.
+BILLING_PAUSE_MAX_S = 3600.0
+BILLING_RETRY_S = 10.0
+BILLING_LOG_EVERY_S = 60.0
+# A 402 this long after the previous one starts a new pause with a fresh limit.
+BILLING_QUIET_S = 300.0
+
 
 def encode(body: Any) -> bytes:
     try:
@@ -103,8 +117,9 @@ class Gateway:
             "max_inflight_bytes": _override(max_inflight_bytes, MAX_INFLIGHT_BYTES_ENV),
         }
         _check_request_limit(self._overrides["max_request_bytes"])
-        self._config: Optional[Dict[str, int]] = None
+        self._config: Optional[Dict[str, Any]] = None
         self._config_lock = threading.Lock()
+        self._billing = _BillingPause()
         api_key = (api_key or os.environ.get(API_KEY_ENV) or "").strip()
         if not api_key:
             raise error_for_status(
@@ -145,6 +160,7 @@ class Gateway:
         idempotent: bool = True,
         retries: int = _RETRIES,
         timeout: Optional[float] = None,
+        pause_on_billing: bool = True,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -158,6 +174,10 @@ class Gateway:
 
         `retries` and `timeout` (seconds) narrow this for calls that must not
         linger, such as closing sessions at exit.
+
+        A 402 (out of credit) pauses and sends the request again, as on Tinker
+        (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False, as for
+        opening a session: there it fails at once.
         """
         if self.closed:
             raise PostTrainingError(
@@ -166,7 +186,10 @@ class Gateway:
         content = None if body is None else encode(body)
         headers = {"content-type": "application/json"} if content else None
         extra = {} if timeout is None else {"timeout": timeout}
-        for attempt in range(retries + 1):
+        paused = False
+        attempt = -1
+        while attempt < retries:
+            attempt += 1
             last = attempt == retries
             try:
                 resp = self._http.request(
@@ -180,6 +203,13 @@ class Gateway:
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
                 status = resp.status_code
+                if status == 402 and pause_on_billing:
+                    if self._billing.wait(_detail(resp), self._billing_pause_max_s()):
+                        paused = True
+                        attempt -= 1  # a pause isn't one of the retries
+                        continue
+                elif paused and resp.is_success:
+                    self._billing.resumed()
                 retry = status in _NOT_ACCEPTED or (
                     idempotent and status in _MAYBE_DONE
                 )
@@ -204,7 +234,16 @@ class Gateway:
         override = self._overrides[name]
         return override if override is not None else self._client_config()[name]
 
-    def _client_config(self) -> Dict[str, int]:
+    def _billing_pause_max_s(self) -> float:
+        """How long a request refused for credit is sent again: the gateway's
+        `billing_pause_max_s`, else BILLING_PAUSE_MAX_S (also when the config
+        can't be read: the 402 is what the caller needs to hear about)."""
+        try:
+            return self._client_config()["billing_pause_max_s"]
+        except Exception:  # noqa: BLE001
+            return BILLING_PAUSE_MAX_S
+
+    def _client_config(self) -> Dict[str, Any]:
         """The gateway's limits, read once (`GET /v1/client/config`)."""
         with self._config_lock:
             if self._config is None:
@@ -213,8 +252,13 @@ class Gateway:
                     raise PostTrainingError(
                         f"the gateway's client config lacks {', '.join(LIMITS)}: {reply!r}"
                     )
-                config = {name: _checked(name, reply[name]) for name in LIMITS}
+                config: Dict[str, Any] = {
+                    name: _checked(name, reply[name]) for name in LIMITS
+                }
                 _check_request_limit(config["max_request_bytes"])
+                config["billing_pause_max_s"] = _seconds(
+                    reply.get("billing_pause_max_s"), BILLING_PAUSE_MAX_S
+                )
                 self._config = config
             return self._config
 
@@ -282,6 +326,74 @@ for _name in (
     "httpcore.proxy",
 ):
     logging.getLogger(_name).addFilter(_RedactSignedURLs())
+
+
+class _BillingPause:
+    """One client's pause while its org is out of credit: when it began, the
+    latest 402, and when it last said so. Shared by every request of the client,
+    so parallel requests wait out one limit and log one line a minute."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._since: Optional[float] = None  # the pause's first 402
+        self._latest = 0.0
+        self._logged = -math.inf
+
+    def wait(self, detail: str, limit: float) -> bool:
+        """On a 402: wait, then True (send it again); or False when the pause
+        has lasted `limit` seconds (the caller raises BillingError)."""
+        now = time.monotonic()
+        with self._lock:
+            if self._since is None or now - self._latest > BILLING_QUIET_S:
+                self._since, self._logged = now, -math.inf
+            self._latest = now
+            paused = now - self._since
+            if paused >= limit:
+                if self._logged > -math.inf:  # said it was waiting: say it stopped
+                    self._logged = -math.inf
+                    logger.error(
+                        "out of credit for %.0f s, the most the gateway allows: "
+                        "giving up (BillingError)",
+                        paused,
+                    )
+                return False
+            if now - self._logged >= BILLING_LOG_EVERY_S:
+                self._logged = now
+                logger.warning(
+                    "paused: %s. Retrying every %.0f s for up to %s (%.0f s so far)",
+                    detail.rstrip("."),
+                    BILLING_RETRY_S,
+                    f"{limit / 60:.0f} min" if limit >= 120 else f"{limit:.0f} s",
+                    paused,
+                )
+        time.sleep(min(BILLING_RETRY_S, limit - paused))
+        return True
+
+    def resumed(self) -> None:
+        """A request refused for credit was taken: the pause is over."""
+        with self._lock:
+            if self._since is None:
+                return
+            paused, self._since = time.monotonic() - self._since, None
+        logger.warning("credit is back: resuming after %.0f s paused", paused)
+
+
+def _detail(resp: httpx.Response) -> str:
+    """The gateway's reason for an error reply, for a log line."""
+    try:
+        body = resp.json()
+    except ValueError:
+        return resp.reason_phrase or str(resp.status_code)
+    detail = body.get("detail") if isinstance(body, dict) else body
+    return str(detail or resp.reason_phrase)
+
+
+def _seconds(value: Any, default: float) -> float:
+    """A duration from the gateway's config, or `default` if it sent none or
+    one that isn't a number of seconds >= 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value) if math.isfinite(value) and value >= 0 else default
 
 
 def _retry_after(resp: httpx.Response) -> Optional[float]:
