@@ -142,9 +142,13 @@ def sample_polls(gw):
 
 
 def test_recovering_from_a_failed_poll_doesnt_block_the_callers_loop(
-    gw, sampler, no_backoff
+    gw, sampler, monkeypatch
 ):
     from macrocosmos import post_training as tinker
+    from macrocosmos.post_training import _http
+
+    # Only the HTTP retry backoff: `no_backoff` would also skip the slow send below.
+    monkeypatch.setattr(_http, "_backoff", lambda _attempt: 0.0)
 
     gw.fail_next(None, *([502] * 5))  # the sample is taken; its poll fails for good
     # A slow send, so the first wait has begun when the run fails (the path where
