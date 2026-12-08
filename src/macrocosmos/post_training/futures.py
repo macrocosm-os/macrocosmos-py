@@ -54,8 +54,9 @@ class APIFuture(Generic[T]):
     network errors and a busy gateway (5xx, 429): only a final failure, such as
     the job failing, is kept and raised again on every later call.
 
-    Awaited futures wait in a shared pool of 128 threads, so gathering more than
-    that many at once queues the rest.
+    Awaited training futures wait in a shared pool of 128 threads, so gathering
+    more than that many at once queues the rest. Samples don't: they run on the
+    SDK's event loop (see `SamplingClient.sample`).
     """
 
     def __init__(

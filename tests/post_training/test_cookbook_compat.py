@@ -172,7 +172,7 @@ def test_a_wait_too_short_for_a_sample_retry_times_out_and_can_carry_on(
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
     future = sampler.sample([1, 2, 3], num_samples=1)
-    with pytest.raises(tinker.APITimeoutError, match="wait again to retry"):
+    with pytest.raises(tinker.APITimeoutError, match="wait again"):
         future.result(timeout=0.5)  # less than the 1 s before the retry
     assert len(future.result().sequences) == 1  # the retry still happens
 
@@ -273,8 +273,9 @@ def test_stop_empty_is_refused_rather_than_read_as_no_stop(trainer):
 def test_a_retry_whose_sending_fails_ends_the_sample_without_paying_twice(gw, trainer):
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    # The send and the poll answer; the resend's POST is lost.
+    gw.fail_next(None, None, 502)
     future = sampler.sample([1, 2, 3], num_samples=1)
-    gw.fail_next(*([None] * 1), 502)  # the poll answers; the resend's POST is lost
     with pytest.raises(tinker.RequestFailedError, match="sending it again failed"):
         future.result()
     sent = len(gw.calls("POST", r".*/sampling"))
@@ -433,8 +434,9 @@ def test_a_replay_that_turns_a_call_down_while_its_result_is_read_wins(
 def test_a_resent_sample_refused_with_429_ends_for_good(gw, trainer):
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+    # The send and the poll answer; the resend is refused past its retries.
+    gw.fail_next(None, None, *([429] * 5))
     future = sampler.sample([1, 2, 3], num_samples=1)
-    gw.fail_next(None, *([429] * 5))  # the resend is refused past its retries
     with pytest.raises(tinker.RequestFailedError, match="sending it again failed"):
         future.result()
     sent = len(gw.calls("POST", r".*/sampling"))

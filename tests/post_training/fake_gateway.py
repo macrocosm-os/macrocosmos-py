@@ -76,6 +76,7 @@ class FakeGateway:
         # A status for GET /v1/client/config, as a custom gateway might answer.
         self.config_status: Optional[int] = None
         self.config_delay_s = 0.0  # a slow GET /v1/client/config
+        self.sampling_delay_s = 0.0  # a slow POST /v1/sampling
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -388,6 +389,7 @@ class FakeGateway:
     # --- sampling --------------------------------------------------------------
 
     def _infer(self, body):
+        time.sleep(self.sampling_delay_s)
         # The gateway's SamplingRequest and SamplePrompt refuse unknown fields.
         if set(body) - {"session_id", "prompts", "adapter_version"} or any(
             set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]
