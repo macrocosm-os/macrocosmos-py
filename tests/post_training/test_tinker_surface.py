@@ -1,6 +1,7 @@
 """Tinker 0.41 calls Macrocosmos doesn't have yet are refused, never ignored or missing."""
 
 import asyncio
+import threading
 
 import pytest
 
@@ -97,11 +98,8 @@ def test_sampler_handles_are_refused_on_the_class_too():
 @pytest.mark.parametrize(
     "call",
     [
-        lambda t: t.save_state("s", ttl_seconds=3600),
         lambda t: t.save_state("s", user_metadata={"k": "v"}),
-        lambda t: t.save_weights_for_sampler("s", ttl_seconds=3600),
         lambda t: t.save_weights_for_sampler("s", user_metadata={"k": "v"}),
-        lambda t: t.save_weights_external("s", ttl_seconds=3600),
         lambda t: t.save_weights_and_get_sampling_client(retry_config=object()),
         lambda t: t.save_weights_and_get_sampling_client(record_stability_info=True),
         lambda t: t.create_sampling_client(retry_config=object()),
@@ -152,3 +150,63 @@ def test_the_async_forms_of_supported_calls_work(clients):
 def test_telemetry_is_none(clients):
     for owner in ("service", "trainer", "sampler", "rest"):
         assert clients[owner].get_telemetry() is None
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda t: t.save_state("best", overwrite=False),
+        lambda t: t.save_state("best", None, False),  # Tinker's positional form
+    ],
+)
+def test_an_explicit_overwrite_false_never_replaces_a_state(clients, gw, call):
+    trainer = clients["trainer"]
+    trainer.save_state("best").result()
+    sent = len(gw.calls("POST", r".*/save_state"))
+    with pytest.raises(tinker.NotSupportedError, match="overwrite=False"):
+        call(trainer)
+    assert len(gw.calls("POST", r".*/save_state")) == sent  # nothing sent
+
+
+def test_the_cookbooks_periodic_checkpoints_save_with_a_ttl(
+    clients, caplog, monkeypatch
+):
+    from macrocosmos.post_training import training_client
+
+    monkeypatch.setattr(training_client, "_told_ttl", threading.Event())
+    trainer = clients["trainer"]
+    # tinker_cookbook.checkpoint_utils, with sl_loop's and rl_loop's default TTL
+    state = trainer.save_state("000020", ttl_seconds=604800)
+    sampler = trainer.save_weights_for_sampler("000020", ttl_seconds=604800)
+    assert state.result().path.endswith("/states/000020")
+    assert sampler.result().path
+    trainer.save_weights_external("final", ttl_seconds=3600).result()
+    told = [r for r in caplog.records if "ttl_seconds=" in r.getMessage()]
+    assert len(told) == 1  # said once, not per save
+
+
+def test_resume_still_takes_user_metadata_as_its_second_argument(service):
+    trainer = service.create_lora_training_client(MODEL).result()
+    path = trainer.save_state("s").result().path
+    for resume in (
+        service.create_training_client_from_state,
+        service.create_training_client_from_state_with_optimizer,
+    ):
+        assert (
+            resume(path, {"run": "abc"}).result().get_info().model_data.model_name
+            == MODEL
+        )
+
+
+def test_async_forms_take_tinkers_positional_arguments(clients):
+    trainer, rest = clients["trainer"], clients["rest"]
+    path = trainer.save_weights_for_sampler().result().path
+
+    async def run():
+        sampler = await trainer.create_sampling_client_async(path, None, False)
+        run_ = await rest.get_training_run_by_tinker_path_async(path, "owned")
+        return sampler, run_
+
+    sampler, run_ = asyncio.run(run())
+    assert isinstance(sampler, tinker.SamplingClient)
+    assert run_.training_run_id == trainer.model_id

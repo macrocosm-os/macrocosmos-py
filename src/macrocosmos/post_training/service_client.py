@@ -251,6 +251,7 @@ class PostTrainingClient:
         another account's state (`weights_access_token`) isn't supported yet."""
         if optimizer is not None:
             adam_settings(optimizer, "create_training_client_from_state")
+        base_model = _model_name(base_model)
         return self._from_state(
             path, optimizer=False, base_model=base_model, token=weights_access_token
         )
@@ -264,6 +265,7 @@ class PostTrainingClient:
     ) -> APIFuture[TrainingClient]:
         """As `create_training_client_from_state`, with AdamW's moments too: the
         run resumes exactly where the state was saved."""
+        base_model = _model_name(base_model)
         return self._from_state(
             path, optimizer=True, base_model=base_model, token=weights_access_token
         )
@@ -426,6 +428,13 @@ class PostTrainingClient:
             self._close_session(session_id)
         except Exception:  # noqa: BLE001 - close() and exit try again
             pass
+
+
+def _model_name(base_model: Any) -> Optional[str]:
+    """`base_model` as passed to the from-state calls. Before Tinker's
+    `base_model` was taken, their second argument was `user_metadata`: a dict
+    there is still that, accepted and not stored."""
+    return None if isinstance(base_model, dict) else base_model
 
 
 # Clients with sessions still open. Held strongly on purpose: a client that is

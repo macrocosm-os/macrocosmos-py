@@ -52,6 +52,24 @@ logger = logging.getLogger(__name__)
 
 _ROLLOUT_PATH = re.compile(r"mc://(?P<model_id>[^/]+)/adapters/rollout-(?P<n>\d+)")
 
+# `overwrite` left out: told apart from an explicit `overwrite=False`.
+_UNSET: Any = object()
+_told_ttl = threading.Event()
+
+
+def _ttl_not_applied(ttl_seconds: Optional[float]) -> None:
+    """Tinker's checkpoint TTL. Macrocosmos keeps saved adapters 7 days and
+    states until the model is deleted, so a checkpoint is never deleted sooner
+    than asked; it may be kept longer. Accepted (the cookbook's periodic
+    checkpoints pass one), and said once per process."""
+    if ttl_seconds is not None and not _told_ttl.is_set():
+        _told_ttl.set()
+        logger.warning(
+            "ttl_seconds=%s isn't applied: Macrocosmos keeps saved adapters for 7 days "
+            "and states until the model is deleted",
+            ttl_seconds,
+        )
+
 
 class TrainingClient:
     """Trains a LoRA adapter on Macrocosmos trainer GPUs. Tinker's `TrainingClient`.
@@ -378,13 +396,11 @@ class TrainingClient:
     ) -> APIFuture[SaveWeightsForSamplerResponse]:
         """Save the adapter so it can be sampled from. Resolves to its `mc://` path.
 
-        Saved adapters are kept for 7 days: `ttl_seconds` and `user_metadata`
-        aren't supported yet and raise `NotSupportedError` when given."""
-        refuse_options(
-            "save_weights_for_sampler",
-            ttl_seconds=ttl_seconds,
-            user_metadata=user_metadata,
-        )
+        Saved adapters are kept for 7 days: `ttl_seconds` is accepted and not
+        applied (logged once). `user_metadata` isn't supported yet and raises
+        `NotSupportedError` when given."""
+        refuse_options("save_weights_for_sampler", user_metadata=user_metadata)
+        _ttl_not_applied(ttl_seconds)
         with self._lock:
             handle = self._submit("save_weights_for_sampler", {"name": name})
             at_step = self._step
@@ -493,7 +509,7 @@ class TrainingClient:
             raise NotSupportedError(
                 "encrypted exports (age_encryption_recipients) are not supported yet"
             )
-        refuse_options("save_weights_external", ttl_seconds=ttl_seconds)
+        _ttl_not_applied(ttl_seconds)
         return self.save_weights_for_sampler(name).then(
             lambda saved: SaveWeightsExternalResponse(path=saved.path),
             label=f"save_weights_external({name})",
@@ -508,22 +524,30 @@ class TrainingClient:
         self,
         name: str,
         ttl_seconds: Optional[int] = None,
-        overwrite: bool = False,
+        overwrite: bool = _UNSET,
         user_metadata: Optional[Dict[str, str]] = None,
     ) -> APIFuture[SaveWeightsResponse]:
         """Save the trainer's state: the LoRA's weights, AdamW's moments and the
         step. Resolves to its path, `mc://{model_id}/states/{name}`, which
         `load_state` and `create_training_client_from_state` take.
 
-        Unlike Tinker, a state saved under a name already used replaces it,
-        whatever `overwrite` says. `ttl_seconds` and `user_metadata` aren't
-        supported yet and raise `NotSupportedError` when given.
+        A state saved under a name already used replaces it, as Tinker's
+        `overwrite=True` does. An explicit `overwrite=False` (keep the old one,
+        fail instead) isn't supported yet and raises `NotSupportedError`; left
+        out, the state is replaced. `ttl_seconds` is accepted and not applied:
+        states are kept until the model is deleted. `user_metadata` isn't
+        supported yet.
 
         The trainer also keeps one after every step and when the session closes,
         at `mc://{model_id}/latest`, so a run that stopped can resume without one."""
-        refuse_options(
-            "save_state", ttl_seconds=ttl_seconds, user_metadata=user_metadata
-        )
+        if overwrite is False:
+            raise NotSupportedError(
+                "save_state(overwrite=False) is not supported yet: a state saved "
+                "under a name already used replaces it; pass overwrite=True or use "
+                "a new name"
+            )
+        refuse_options("save_state", user_metadata=user_metadata)
+        _ttl_not_applied(ttl_seconds)
         with self._lock:
             handle = self._submit("save_state", {"name": name})
 
@@ -628,11 +652,9 @@ class TrainingClient:
         return self.get_info()
 
     async def create_sampling_client_async(
-        self, model_path: Optional[str] = None, **kw: Any
+        self, *args: Any, **kw: Any
     ) -> SamplingClient:
-        return await run_in(
-            self._submitter, self.create_sampling_client, model_path, **kw
-        )
+        return await run_in(self._submitter, self.create_sampling_client, *args, **kw)
 
     def get_telemetry(self) -> None:
         """None: this client sends no telemetry."""

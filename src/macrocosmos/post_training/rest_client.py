@@ -172,11 +172,9 @@ class RestClient:
         raise NotSupportedError("publishing checkpoints is not supported yet")
 
     async def get_training_run_by_tinker_path_async(
-        self, tinker_path: str, **kw: Any
+        self, *args: Any, **kw: Any
     ) -> TrainingRun:
-        return await self._off_loop(
-            self.get_training_run_by_tinker_path, tinker_path, **kw
-        )
+        return await self._off_loop(self.get_training_run_by_tinker_path, *args, **kw)
 
     async def list_user_checkpoints_async(self, *args: Any, **kw: Any) -> NoReturn:
         self.list_user_checkpoints(*args, **kw)
