@@ -30,7 +30,7 @@ PROBLEMS = [
 
 @dataclass
 class Config:
-    model_name: str = "Qwen/Qwen3-4B"
+    model_name: str = "Qwen/Qwen3-8B"
     batch_size: int = 3  # questions per step
     group_size: int = 8  # samples per question
     max_steps: int = 10

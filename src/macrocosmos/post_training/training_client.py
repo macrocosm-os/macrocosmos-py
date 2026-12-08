@@ -21,6 +21,8 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
+    refuse_options,
+    unsupported,
 )
 from . import futures
 from .futures import APIFuture, ClientFuture, fetch_job, run_in, wait_for_job
@@ -49,6 +51,37 @@ SUPPORTED_LOSSES = frozenset({"cross_entropy", "importance_sampling", "ppo", "ci
 logger = logging.getLogger(__name__)
 
 _ROLLOUT_PATH = re.compile(r"mc://(?P<model_id>[^/]+)/adapters/rollout-(?P<n>\d+)")
+
+# `overwrite` left out: told apart from an explicit `overwrite=False`.
+_UNSET: Any = object()
+_told_ttl = threading.Event()
+
+
+# How long the platform keeps a saved adapter (`RL_ADAPTER_TTL_S`, 7 days by
+# default); states are kept until the model is deleted.
+ADAPTER_RETENTION_S = 7 * 24 * 3600
+
+
+def _ttl_not_applied(ttl_seconds: Optional[float], adapter: bool = False) -> None:
+    """Tinker's checkpoint TTL, which Macrocosmos doesn't apply: saved adapters
+    are kept 7 days and states until the model is deleted. A TTL is accepted when
+    nothing is deleted sooner than it asks (the cookbook's periodic checkpoints
+    pass 7 days), said once per process; a longer one on an adapter raises."""
+    if ttl_seconds is None:
+        return
+    if adapter and ttl_seconds > ADAPTER_RETENTION_S:
+        raise NotSupportedError(
+            f"ttl_seconds={ttl_seconds}: saved adapters are kept for 7 days "
+            f"({ADAPTER_RETENTION_S} s), so a longer TTL can't be honoured; pass at "
+            "most that, or None"
+        )
+    if not _told_ttl.is_set():
+        _told_ttl.set()
+        logger.warning(
+            "ttl_seconds=%s isn't applied: Macrocosmos keeps saved adapters for 7 days "
+            "and states until the model is deleted",
+            ttl_seconds,
+        )
 
 
 class TrainingClient:
@@ -369,9 +402,18 @@ class TrainingClient:
     # --- weights --------------------------------------------------------------------
 
     def save_weights_for_sampler(
-        self, name: Optional[str] = None, **_: Any
+        self,
+        name: Optional[str] = None,
+        ttl_seconds: Optional[int] = None,
+        user_metadata: Optional[Dict[str, str]] = None,
     ) -> APIFuture[SaveWeightsForSamplerResponse]:
-        """Save the adapter so it can be sampled from. Resolves to its `mc://` path."""
+        """Save the adapter so it can be sampled from. Resolves to its `mc://` path.
+
+        Saved adapters are kept for 7 days: a `ttl_seconds` up to that is
+        accepted and not applied (logged once); a longer one raises
+        `NotSupportedError`. So does `user_metadata`, not supported yet."""
+        refuse_options("save_weights_for_sampler", user_metadata=user_metadata)
+        _ttl_not_applied(ttl_seconds, adapter=True)
         with self._lock:
             handle = self._submit("save_weights_for_sampler", {"name": name})
             at_step = self._step
@@ -387,7 +429,11 @@ class TrainingClient:
         return APIFuture(resolve, label=f"save_weights_for_sampler({name or ''})")
 
     def save_weights_and_get_sampling_client(
-        self, name: Optional[str] = None, *, kind: str = "snapshot", **_: Any
+        self,
+        name: Optional[str] = None,
+        retry_config: Any = None,
+        record_stability_info: bool = False,
+        kind: str = "snapshot",
     ) -> APIFuture[SamplingClient]:
         """Save the adapter and return a sampler for exactly that save.
 
@@ -395,8 +441,14 @@ class TrainingClient:
         this save is always unnamed: `name` is accepted, as on Tinker, but not
         used. To keep a named copy too, call `save_weights_for_sampler(name)`.
         Only `kind="snapshot"` is supported, not an `inflight` sampler that
-        follows later saves.
+        follows later saves. `retry_config` and `record_stability_info` aren't
+        supported yet.
         """
+        refuse_options(
+            "save_weights_and_get_sampling_client",
+            retry_config=retry_config,
+            record_stability_info=record_stability_info,
+        )
         if kind != "snapshot":
             raise NotSupportedError(
                 f"kind={kind!r} samplers aren't supported yet; use kind='snapshot'"
@@ -408,7 +460,10 @@ class TrainingClient:
         )
 
     def create_sampling_client(
-        self, model_path: Optional[str] = None, **_: Any
+        self,
+        model_path: Optional[str] = None,
+        retry_config: Any = None,
+        record_stability_info: bool = False,
     ) -> SamplingClient:
         """A sampler for one of this session's saves (`model_path`, as
         `save_weights_for_sampler()` returns it), or for its newest save.
@@ -416,7 +471,13 @@ class TrainingClient:
         Samplers load unnamed saves only. A named save of this client is sampled
         through an unnamed save of the same weights, made now, if no
         `optim_step` was sent since; otherwise this raises `NotSupportedError`.
+        `retry_config` and `record_stability_info` aren't supported yet.
         """
+        refuse_options(
+            "create_sampling_client",
+            retry_config=retry_config,
+            record_stability_info=record_stability_info,
+        )
         if model_path in self._named_saves:
             with self._lock:  # no optim_step between the check and the copy
                 if self._named_saves[model_path] != self._step:
@@ -455,11 +516,14 @@ class TrainingClient:
         """Save the adapter to download it. Every saved adapter is already a
         standard PEFT adapter, so this is `save_weights_for_sampler` under
         Tinker's name; download it with `post_training.download(path, dir)`.
-        Encrypted exports (`age_encryption_recipients`) aren't supported yet."""
+        Encrypted exports (`age_encryption_recipients`) aren't supported yet.
+        Saved adapters are kept for 7 days: a `ttl_seconds` up to that is
+        accepted and not applied; a longer one raises `NotSupportedError`."""
         if age_encryption_recipients:
             raise NotSupportedError(
                 "encrypted exports (age_encryption_recipients) are not supported yet"
             )
+        _ttl_not_applied(ttl_seconds, adapter=True)
         return self.save_weights_for_sampler(name).then(
             lambda saved: SaveWeightsExternalResponse(path=saved.path),
             label=f"save_weights_external({name})",
@@ -470,13 +534,34 @@ class TrainingClient:
     ) -> APIFuture[SaveWeightsExternalResponse]:
         return await run_in(self._submitter, self.save_weights_external, name, **kw)
 
-    def save_state(self, name: str, **_: Any) -> APIFuture[SaveWeightsResponse]:
+    def save_state(
+        self,
+        name: str,
+        ttl_seconds: Optional[int] = None,
+        overwrite: bool = _UNSET,
+        user_metadata: Optional[Dict[str, str]] = None,
+    ) -> APIFuture[SaveWeightsResponse]:
         """Save the trainer's state: the LoRA's weights, AdamW's moments and the
         step. Resolves to its path, `mc://{model_id}/states/{name}`, which
         `load_state` and `create_training_client_from_state` take.
 
+        A state saved under a name already used replaces it, as Tinker's
+        `overwrite=True` does. An explicit `overwrite=False` (keep the old one,
+        fail instead) isn't supported yet and raises `NotSupportedError`; left
+        out, the state is replaced. `ttl_seconds` is accepted and not applied:
+        states are kept until the model is deleted. `user_metadata` isn't
+        supported yet.
+
         The trainer also keeps one after every step and when the session closes,
         at `mc://{model_id}/latest`, so a run that stopped can resume without one."""
+        if overwrite is False:
+            raise NotSupportedError(
+                "save_state(overwrite=False) is not supported yet: a state saved "
+                "under a name already used replaces it; pass overwrite=True or use "
+                "a new name"
+            )
+        refuse_options("save_state", user_metadata=user_metadata)
+        _ttl_not_applied(ttl_seconds)
         with self._lock:
             handle = self._submit("save_state", {"name": name})
 
@@ -577,7 +662,21 @@ class TrainingClient:
             self._info.model_data.tokenizer_id or self._info.model_data.model_name
         )
 
+    async def get_info_async(self) -> GetInfoResponse:
+        return self.get_info()
+
+    async def create_sampling_client_async(
+        self, *args: Any, **kw: Any
+    ) -> SamplingClient:
+        return await run_in(self._submitter, self.create_sampling_client, *args, **kw)
+
+    def get_telemetry(self) -> None:
+        """None: this client sends no telemetry."""
+        return None
+
     # --- not on Macrocosmos yet -----------------------------------------------------
+
+    get_console_url = unsupported("a web console for training runs")
 
     def forward(self, *_: Any, **__: Any) -> NoReturn:
         raise NotSupportedError(

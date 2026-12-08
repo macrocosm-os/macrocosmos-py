@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Callable, Coroutine, NoReturn, Optional
 
 from macrocosmos.types._exceptions import MacrocosmosError
 
@@ -77,6 +77,38 @@ class InternalServerError(APIStatusError):
 
 class NotSupportedError(PostTrainingError, NotImplementedError):
     """A Tinker feature Macrocosmos doesn't offer yet."""
+
+
+def refuse_options(where: str, **options: Any) -> None:
+    """Refuse Tinker options this SDK doesn't support yet, rather than ignore
+    them. An option left at its default (None, False, an empty dict) asks for
+    nothing and passes."""
+    given = [
+        name
+        for name, value in options.items()
+        if value is not None and value is not False and not (value == {})
+    ]
+    if given:
+        verb = "is" if len(given) == 1 else "are"
+        raise NotSupportedError(f"{where}: {', '.join(given)} {verb} not supported yet")
+
+
+def unsupported(what: str) -> Callable[..., NoReturn]:
+    """A method Tinker has and Macrocosmos doesn't yet: it raises, naming `what`."""
+
+    def method(*_: Any, **__: Any) -> NoReturn:
+        raise NotSupportedError(f"{what} is not supported yet")
+
+    return method
+
+
+def unsupported_async(what: str) -> Callable[..., Coroutine[Any, Any, NoReturn]]:
+    """The async form of `unsupported`: raises when awaited, as Tinker's would."""
+
+    async def method(*_: Any, **__: Any) -> NoReturn:
+        raise NotSupportedError(f"{what} is not supported yet")
+
+    return method
 
 
 class RequestFailedError(PostTrainingError):

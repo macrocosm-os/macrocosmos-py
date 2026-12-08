@@ -154,7 +154,7 @@ from macrocosmos.post_training.utils import contains, render_prompt, score
 # Leaving the block releases the GPUs, even on an error or Ctrl-C.
 with mc.PostTrainingClient() as client:
     training_client = client.create_lora_training_client(
-        base_model="Qwen/Qwen3-4B", rank=32
+        base_model="Qwen/Qwen3-8B", rank=32
     ).result()
     tokenizer = training_client.get_tokenizer()
     prompt = render_prompt(tokenizer, "What is 7 * 6? Answer with a number only.")
@@ -197,9 +197,9 @@ Differences from Tinker:
 | Models per session | Many | One; each training client opens its own session |
 | Loss functions | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`, `stable_reinforce`, custom | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`; not yet `dro`, `gspo`, `stable_reinforce` or custom |
 | Optimizer | Adam, Dimuon | Adam; another raises `NotSupportedError` |
-| Checkpoints | `save_state`, `load_state(_with_optimizer)`, `create_training_client_from_state(_with_optimizer)` | The same. A state is `mc://{model_id}/states/{name}`; the trainer also keeps `mc://{model_id}/latest` after every step and at close, so a stopped run resumes without a save. Loading needs the same base model and LoRA rank; `list_checkpoints` lists adapters only |
+| Checkpoints | `save_state`, `load_state(_with_optimizer)`, `create_training_client_from_state(_with_optimizer)` | The same. A state is `mc://{model_id}/states/{name}`; the trainer also keeps `mc://{model_id}/latest` after every step and at close, so a stopped run resumes without a save. Loading needs the same base model and LoRA rank; `list_checkpoints` lists adapters only. A name already used is replaced (Tinker's `overwrite=True`; an explicit `overwrite=False` raises `NotSupportedError`). `ttl_seconds` isn't applied: adapters are kept 7 days, so a TTL up to that is accepted and a longer one raises `NotSupportedError`; states are kept until the model is deleted, so any TTL is accepted. `user_metadata` on saves isn't supported |
 | Inputs | Text, images | Text |
 | Downloading weights | `save_weights_external`, then `RestClient.get_external_weights_urls` (sampler weights can't be downloaded) | The same calls, for any saved adapter, plus `RestClient.list_checkpoints(model_id)` and `post_training.download(path, output_dir)`, which checks each file's sha256. Adapters are kept for 7 days |
-| `forward`, `forward_backward_custom`, `compute_logprobs`, prompt logprobs, `get_server_capabilities`, the rest of the REST client | Supported | Not supported yet (`NotSupportedError`) |
+| `forward`, `forward_backward_custom`, `compute_logprobs`, prompt logprobs, `get_server_capabilities`, custom losses, `copy_weights`, sampler handles, console URLs, `retry_config`, and the rest of the REST client (deleting, TTLs, projects, billing, search) | Supported | Not supported yet: each raises `NotSupportedError` naming what's missing |
 
 Tinker's types (`Datum`, `ModelInput`, `TensorData`, `AdamParams`, `SamplingParams`) and its error names are available under the same names, and the clients also accept Tinker's own objects, numpy arrays and torch tensors.
