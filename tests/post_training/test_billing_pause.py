@@ -186,8 +186,14 @@ def test_a_cancelled_async_sample_is_never_sent_after_a_top_up(gw, trainer):
     assert len(gw.calls("POST", r"/v1/sampling")) == refused  # nothing sent after
 
 
-def test_paused_async_samples_dont_hold_up_another_clients_calls(gw, trainer):
+def test_paused_async_samples_dont_hold_up_another_clients_calls(
+    gw, trainer, monkeypatch
+):
     from .fake_gateway import FakeGateway
+
+    # 200 samples retrying every 10 ms would be 20,000 requests a second to the
+    # in-process gateway, on the SDK's one loop; production retries every 10 s.
+    monkeypatch.setattr(_http, "BILLING_RETRY_S", 0.2)
 
     sampler = trainer.save_weights_and_get_sampling_client().result()
     funded_gw = FakeGateway()
@@ -212,7 +218,7 @@ def test_paused_async_samples_dont_hold_up_another_clients_calls(gw, trainer):
             await asyncio.gather(*paused, return_exceptions=True)
             return done
 
-        assert within(lambda: asyncio.run(run())).sequences
+        assert within(lambda: asyncio.run(run()), timeout=15).sequences
 
 
 def test_a_short_wait_on_a_paused_resend_times_out_and_a_later_one_carries_on(
