@@ -395,10 +395,12 @@ class _SampleFuture(APIFuture[SampleResponse]):
         task = self._current()
         try:
             return task.result(timeout)
+        except APITimeoutError:
+            # The run's own (its poll timed out): before the clause below, which
+            # also catches it on Python 3.11+, where TimeoutError is shared.
+            raise
         except concurrent.futures.TimeoutError:
-            raise APITimeoutError(
-                f"{self._label}: not finished after {timeout:g}s; wait again to keep waiting"
-            ) from None
+            raise self._still_running(timeout) from None
         except concurrent.futures.CancelledError:
             raise RequestFailedError(f"{self._label} was cancelled") from None
 
@@ -413,12 +415,19 @@ class _SampleFuture(APIFuture[SampleResponse]):
             task.cancel()  # the caller gave up on this sample: send nothing more
             raise
         if not task.done():
-            raise APITimeoutError(
-                f"{self._label}: not finished after {timeout:g}s; wait again to keep waiting"
-            )
-        if not waiting.cancelled():
-            waiting.exception()  # read here, so asyncio doesn't report it unread
-        return self.result()
+            raise self._still_running(timeout)
+        error = None if waiting.cancelled() else waiting.exception()
+        if isinstance(error, _TRANSIENT):
+            # This run's outcome. Not `self.result()`: that would start polling
+            # again and wait for it here, on the caller's loop. The next wait does.
+            raise error
+        return self.result()  # done: returns at once
+
+    def _still_running(self, timeout: Optional[float]) -> APITimeoutError:
+        waited = "" if timeout is None else f" after {timeout:g}s"
+        return APITimeoutError(
+            f"{self._label}: not finished{waited}; wait again to keep waiting"
+        )
 
 
 def _response(result: Dict[str, Any]) -> SampleResponse:

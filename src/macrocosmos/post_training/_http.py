@@ -157,7 +157,9 @@ class Gateway:
             "base_url": base_url,
             "headers": headers,
             "timeout": timeout,
-            "transport": transport,
+            "transport": transport
+            if transport is None or hasattr(transport, "handle_async_request")
+            else _AsyncOverSync(transport),
         }
         self._ahttp: Optional[httpx.AsyncClient] = None
         # Signed storage URLs carry their own authorisation: never send them the API key.
@@ -440,6 +442,36 @@ for _name in (
     "httpcore.proxy",
 ):
     logging.getLogger(_name).addFilter(_RedactSignedURLs())
+
+
+class _AsyncOverSync(httpx.AsyncBaseTransport):
+    """A sync-only custom transport (`transport=`), for the async client that
+    samples on the SDK's loop: each request is sent by it in a worker thread."""
+
+    def __init__(self, transport: httpx.BaseTransport) -> None:
+        self._transport = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        def send() -> httpx.Response:
+            response = self._transport.handle_request(request)
+            try:
+                content = response.read()  # decoded, so the encoding headers go
+            finally:
+                response.close()
+            headers = [
+                (k, v)
+                for k, v in response.headers.multi_items()
+                if k.lower()
+                not in ("content-encoding", "content-length", "transfer-encoding")
+            ]
+            return httpx.Response(
+                response.status_code,
+                headers=headers,
+                content=content,
+                extensions=response.extensions,
+            )
+
+        return await asyncio.get_running_loop().run_in_executor(None, send)
 
 
 class _BillingPause:

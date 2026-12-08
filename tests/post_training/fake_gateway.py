@@ -11,6 +11,7 @@ import itertools
 import json
 import random
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -77,6 +78,8 @@ class FakeGateway:
         self.config_status: Optional[int] = None
         self.config_delay_s = 0.0  # a slow GET /v1/client/config
         self.sampling_delay_s = 0.0  # a slow POST /v1/sampling
+        # Set: GET /v1/sampling/{handle} waits until it's set (an open poll).
+        self.poll_gate: Optional[threading.Event] = None
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -462,6 +465,8 @@ class FakeGateway:
         return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
 
     def _job_results(self, _body, handle):
+        if self.poll_gate is not None:
+            self.poll_gate.wait(10)
         job = self.jobs.get(handle)
         if job is None:
             return _err(404, "batch not found")

@@ -135,3 +135,73 @@ def test_cancelling_an_awaited_sample_stops_it(gw, sampler):
 
     polled = run(go())
     assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1  # it stopped polling
+
+
+def sample_polls(gw):
+    return {r.url.path for r in gw.calls("GET", r"/v1/sampling/.+")}
+
+
+def test_recovering_from_a_failed_poll_doesnt_block_the_callers_loop(
+    gw, sampler, no_backoff
+):
+    from macrocosmos import post_training as tinker
+
+    gw.fail_next(None, *([502] * 5))  # the sample is taken; its poll fails for good
+    future = sampler.sample([1], num_samples=1)
+
+    async def go():
+        with pytest.raises(tinker.InternalServerError):
+            await future.result_async(timeout=5)
+        gate = threading.Event()
+        gw.poll_gate = gate  # the recovery poll stays open
+        lags = []
+
+        async def tick():
+            for _ in range(15):
+                start = time.monotonic()
+                await asyncio.sleep(0.01)
+                lags.append(time.monotonic() - start)
+
+        ticking = asyncio.ensure_future(tick())
+        with pytest.raises(tinker.APITimeoutError):
+            await future.result_async(timeout=0.15)
+        await ticking
+        gw.poll_gate = None
+        gate.set()
+        return await future.result_async(timeout=5), max(lags)
+
+    result, lag = run(go())
+    assert result.sequences and lag < 0.1
+    assert posts(gw) == 1  # recovered by polling the same sample, not sending it again
+    assert len(sample_polls(gw)) == 1
+
+
+def test_the_polls_own_timeout_can_be_waited_past(gw, sampler, monkeypatch):
+    from macrocosmos import post_training as tinker
+
+    monkeypatch.setattr(sampling_client, "DEFAULT_SAMPLE_TIMEOUT_S", 0.3)
+    gw.polls_until_done = 10**9
+    future = sampler.sample([1], num_samples=1)
+    with pytest.raises(tinker.APITimeoutError, match="No GPU worker"):
+        future.result()  # no timeout of its own: the poll's
+    gw.polls_until_done = 1
+    assert future.result().sequences  # not a cached error
+    assert posts(gw) == 1 and len(sample_polls(gw)) == 1
+
+
+def test_a_sync_only_custom_transport_still_samples(gw):
+    import httpx
+
+    from macrocosmos import post_training as tinker
+
+    class SyncOnly(httpx.BaseTransport):
+        def handle_request(self, request):
+            return gw.transport.handle_request(request)
+
+    with tinker.ServiceClient(
+        api_key="test-key", base_url="http://gw.test", transport=SyncOnly()
+    ) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        sampler = trainer.save_weights_and_get_sampling_client().result()
+        assert sampler.sample([1, 2], num_samples=2).result().sequences
+        assert run(sampler.sample_async([1], num_samples=1)).sequences
