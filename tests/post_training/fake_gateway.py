@@ -11,6 +11,7 @@ import itertools
 import json
 import random
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -76,6 +77,9 @@ class FakeGateway:
         # A status for GET /v1/client/config, as a custom gateway might answer.
         self.config_status: Optional[int] = None
         self.config_delay_s = 0.0  # a slow GET /v1/client/config
+        self.sampling_delay_s = 0.0  # a slow POST /v1/sampling
+        # Set: GET /v1/sampling/{handle} waits until it's set (an open poll).
+        self.poll_gate: Optional[threading.Event] = None
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -388,6 +392,7 @@ class FakeGateway:
     # --- sampling --------------------------------------------------------------
 
     def _infer(self, body):
+        time.sleep(self.sampling_delay_s)
         # The gateway's SamplingRequest and SamplePrompt refuse unknown fields.
         if set(body) - {"session_id", "prompts", "adapter_version"} or any(
             set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]
@@ -460,6 +465,8 @@ class FakeGateway:
         return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
 
     def _job_results(self, _body, handle):
+        if self.poll_gate is not None:
+            self.poll_gate.wait(10)
         job = self.jobs.get(handle)
         if job is None:
             return _err(404, "batch not found")

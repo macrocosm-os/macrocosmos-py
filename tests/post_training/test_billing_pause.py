@@ -186,8 +186,14 @@ def test_a_cancelled_async_sample_is_never_sent_after_a_top_up(gw, trainer):
     assert len(gw.calls("POST", r"/v1/sampling")) == refused  # nothing sent after
 
 
-def test_paused_async_samples_dont_hold_up_another_clients_calls(gw, trainer):
+def test_paused_async_samples_dont_hold_up_another_clients_calls(
+    gw, trainer, monkeypatch
+):
     from .fake_gateway import FakeGateway
+
+    # 200 samples retrying every 10 ms would be 20,000 requests a second to the
+    # in-process gateway, on the SDK's one loop; production retries every 10 s.
+    monkeypatch.setattr(_http, "BILLING_RETRY_S", 0.2)
 
     sampler = trainer.save_weights_and_get_sampling_client().result()
     funded_gw = FakeGateway()
@@ -212,7 +218,7 @@ def test_paused_async_samples_dont_hold_up_another_clients_calls(gw, trainer):
             await asyncio.gather(*paused, return_exceptions=True)
             return done
 
-        assert within(lambda: asyncio.run(run())).sequences
+        assert within(lambda: asyncio.run(run()), timeout=15).sequences
 
 
 def test_a_short_wait_on_a_paused_resend_times_out_and_a_later_one_carries_on(
@@ -420,17 +426,22 @@ def test_cancelling_during_a_sampler_failure_backoff_sends_nothing_more(gw, trai
     assert sampling_posts(gw) == 1
 
 
-def test_awaiting_sample_on_an_event_loop_raises_instead_of_blocking_it(gw, trainer):
+def test_awaiting_sample_pauses_without_blocking_the_callers_event_loop(gw, trainer):
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.out_of_credit = True
 
     async def run():
-        start = time.monotonic()
-        with pytest.raises(tinker.BillingError):
-            await sampler.sample([1], num_samples=1)
-        return time.monotonic() - start
+        sample = asyncio.ensure_future(sampler.sample([1], num_samples=1))
+        lags = []
+        while sampling_posts(gw) < 3:  # refused, paused, sent again
+            start = time.monotonic()
+            await asyncio.sleep(0.01)
+            lags.append(time.monotonic() - start)
+        gw.out_of_credit = False
+        return await sample, max(lags)
 
-    assert within(lambda: asyncio.run(run())) < 0.5
+    done, lag = within(lambda: asyncio.run(run()))
+    assert done.sequences and lag < 0.1
 
 
 def test_retries_count_across_pauses_in_sample_async_as_in_sample(
@@ -440,7 +451,7 @@ def test_retries_count_across_pauses_in_sample_async_as_in_sample(
     pattern = (429, 402) * 6
     gw.fail_next(*pattern)
     with pytest.raises(tinker.RateLimitError):
-        within(lambda: sampler.sample([1], num_samples=1))
+        within(lambda: sampler.sample([1], num_samples=1).result())
     sync_posts = sampling_posts(gw)
     gw._fail_next.clear()
 

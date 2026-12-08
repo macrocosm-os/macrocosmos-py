@@ -5,13 +5,14 @@ import concurrent.futures
 import dataclasses
 import logging
 import re
+import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Generator, NoReturn, Optional
+from typing import Any, Dict, Generator, NoReturn, Optional
 
-from ._http import Gateway, RetryBudget, encode
+from . import _loop
+from ._http import Gateway, encode
 from .errors import (
-    BillingError,
     APIStatusError,
     APITimeoutError,
     InternalServerError,
@@ -22,7 +23,7 @@ from .errors import (
     RequestFailedError,
     unsupported,
 )
-from .futures import _WAITERS, APIFuture, poll, run_in
+from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
 from .tokenizer import Tokenizer, load_tokenizer
 from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 
@@ -31,30 +32,14 @@ from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 DEFAULT_SAMPLE_TIMEOUT_S = 900.0
 #: After this long without results, say once that a sampler GPU may be starting.
 SLOW_SAMPLE_NOTICE_S = 30.0
+#: How many samples one sampler has in flight at once, as on Tinker; more wait.
+SAMPLE_MAX_IN_FLIGHT = 2000
 #: How many times a sample that failed with a retryable error is sent again.
 SAMPLE_RETRIES = 3
 _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 # When the gateway doesn't say whether a failure is `retryable`, these errors from a
 # sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
-
-
-def _on_event_loop() -> bool:
-    """Whether this thread is running an asyncio event loop."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
-
-
-class _CreditPause(Exception):
-    """A resend refused for credit, handed back to `sample_async` to wait out
-    `delay` seconds on its event loop."""
-
-    def __init__(self, delay: float) -> None:
-        super().__init__(f"out of credit: retrying in {delay:.0f}s")
-        self.delay = delay
 
 
 logger = logging.getLogger(__name__)
@@ -89,28 +74,22 @@ class SamplingClient:
         the session's newest; `SampleResponse.policy_version` says which answered."""
         self._tokenizer_id = tokenizer_id or base_model
         self._told_slow = False
+        self._limit: Optional[asyncio.Semaphore] = None
 
     def sample(
         self, prompt: Any, num_samples: int = 1, *args: Any, **kw: Any
     ) -> APIFuture[SampleResponse]:
         """Sample `num_samples` completions of `prompt`, a `ModelInput` or token ids.
 
+        As on Tinker, it returns at once: the sample is sent and waited for on
+        the SDK's own event loop. `.result()` waits for it; `await` waits
+        without holding a thread, and cancelling the await cancels the sample.
         Takes Tinker's arguments: `sampling_params`, then the prompt-logprob
-        options, which aren't supported yet and raise `NotSupportedError`. Each
-        sequence comes back with its tokens' logprobs, which RL losses need.
+        options, which aren't supported yet and raise `NotSupportedError` here.
+        Each sequence comes back with its tokens' logprobs, which RL losses need.
         """
         body = self._request_body(prompt, num_samples, *args, **kw)
-        # Called on an event loop (`await sampler.sample(...)`), out of credit
-        # raises BillingError at once rather than block the loop for the pause;
-        # `sample_async` waits it out on the loop.
-        handle = self._submit(body, pause_on_billing=not _on_event_loop())
-        # Kept across .result() calls, so waiting again after a timeout picks up
-        # the latest attempt.
-        attempt = {"handle": handle, "retries": 0}
-        return APIFuture(
-            lambda timeout: self._collect(body, attempt, timeout),
-            label=f"sample({num_samples})",
-        )
+        return _SampleFuture(self, body, label=f"sample({num_samples})")
 
     def _request_body(
         self,
@@ -155,12 +134,6 @@ class SamplingClient:
         # `SampleResponse.policy_version` says which one it was.
         if self.version is not None:
             body["adapter_version"] = self.version
-        if len(encode(body)) > self._gw.max_request_bytes:
-            raise PayloadTooLargeError(
-                f"a prompt of {len(entry['prompt_tokens'])} tokens is over the "
-                f"{self._gw.max_request_bytes:,}-byte request limit",
-                status_code=413,
-            )
         return body
 
     async def sample_async(
@@ -171,66 +144,8 @@ class SamplingClient:
         *args: Any,
         **kw: Any,
     ) -> SampleResponse:
-        # HTTP calls run in worker threads, off the event loop. Out of credit,
-        # each pause (first send or a resend) comes back here and is waited out
-        # on the loop: no worker is held, and cancelling stops it before
-        # anything more is sent.
-        body = await run_in(
-            _WAITERS,
-            self._request_body,
-            prompt,
-            num_samples,
-            sampling_params,
-            *args,
-            **kw,
-        )
-        attempt: Dict[str, Any] = {
-            "handle": None,
-            "retries": 0,
-            "budget": RetryBudget(),
-        }
-        try:
-            while attempt["handle"] is None:
-                delay = await run_in(_WAITERS, self._send_or_pause, body, attempt)
-                if delay is not None:
-                    await asyncio.sleep(delay)
-            while True:
-                try:
-                    return await run_in(
-                        _WAITERS, self._collect, body, attempt, None, False
-                    )
-                except _CreditPause as pause:
-                    await asyncio.sleep(pause.delay)
-        except asyncio.CancelledError:
-            attempt["cancelled"] = True  # a worker still waiting sends nothing more
-            raise
-
-    def _send_or_pause(
-        self, body: Dict[str, Any], attempt: Dict[str, Any]
-    ) -> Optional[float]:
-        """Send the sample once: None when sent, or the seconds to wait when it
-        was refused for credit (the caller waits, then calls again)."""
-        try:
-            attempt["handle"] = self._send(body, attempt)
-        except BillingError as e:
-            delay = self._gw.billing_delay(str(e))
-            if delay is None:
-                raise
-            return delay
-        return None
-
-    def _send(self, body: Dict[str, Any], attempt: Dict[str, Any]) -> str:
-        """Send this sample once, for a caller that waits out credit pauses
-        itself: its retries are counted across those sends, and nothing is
-        sent once the sample is cancelled."""
-        handle = self._submit(
-            body,
-            pause_on_billing=False,
-            budget=attempt.setdefault("budget", RetryBudget()),
-            cancelled=lambda: bool(attempt.get("cancelled")),
-        )
-        attempt["budget"] = RetryBudget()  # sent: the next send starts afresh
-        return handle
+        """`await sampler.sample(...)`, which Tinker 0.41 recommends instead."""
+        return await self.sample(prompt, num_samples, sampling_params, *args, **kw)
 
     def compute_logprobs(self, *_: Any, **__: Any) -> NoReturn:
         raise NotSupportedError("compute_logprobs is not supported yet")
@@ -288,65 +203,108 @@ class SamplingClient:
     def __repr__(self) -> str:
         return f"SamplingClient(session={self.session_id!r}, model_path={self.model_path!r})"
 
-    def _poll(self, handle: str, timeout: float) -> Dict[str, Any]:
-        """The one prompt's result, once the gateway has it."""
-        started = time.monotonic()
+    async def _run(
+        self, body: Dict[str, Any], attempt: Dict[str, Any]
+    ) -> SampleResponse:
+        """One sample, start to finish, on the SDK's event loop: send it (waiting
+        out a credit pause), wait for its result, and send it again after a
+        retryable failure, up to `SAMPLE_RETRIES` times with backoff. Each send
+        writes its own results, so a retry never mixes with the failed one.
+        Samples from another save than this sampler's are an error, never
+        returned. `attempt` carries on across runs: a run that timed out polling
+        is started again by the next wait, without sending again."""
+        if attempt.get("error") is not None:
+            raise attempt["error"]
+        async with self._in_flight():
+            if attempt["handle"] is None:
+                try:
+                    await self._check_size(body)
+                    attempt["handle"] = await self._send(body)
+                except Exception as e:
+                    # Never sent again: it may have been taken, or was refused for good.
+                    attempt["error"] = e
+                    raise
+            while True:
+                retry_at = attempt.get("retry_at")
+                if retry_at is not None:
+                    await asyncio.sleep(max(retry_at - time.monotonic(), 0.0))
+                    attempt["retry_at"] = None
+                    attempt["retries"] += 1
+                    await self._resend(body, attempt)
+                handle = attempt["handle"]
+                result = await self._poll(handle)
+                policy_version = result.get("policy_version")
+                if result.get("state") != "done":
+                    error, retryable = result.get("error"), _retryable(result)
+                elif self.version is not None and policy_version not in (
+                    None,
+                    self.version,
+                ):
+                    # A sampler serves the newest save it has loaded, so this one
+                    # won't come back: fail now rather than pay for retries.
+                    error = (
+                        f"save {self.version} was asked for, save {policy_version} "
+                        "answered (samplers serve a session's newest save); sample "
+                        "with a sampler for the newest save"
+                    )
+                    retryable = False
+                else:
+                    return _response(result)
+                if not retryable or attempt["retries"] >= SAMPLE_RETRIES:
+                    tries = (
+                        f" after {attempt['retries'] + 1} tries"
+                        if attempt["retries"]
+                        else ""
+                    )
+                    attempt["error"] = RequestFailedError(
+                        f"sampling failed{tries}: {error}",
+                        handle=handle,
+                        retryable=retryable,
+                    )
+                    raise attempt["error"]
+                attempt["retry_at"] = (
+                    time.monotonic() + _RETRY_BACKOFF_S * 2 ** attempt["retries"]
+                )
 
-        def fetch() -> Dict[str, Any]:
-            reply = self._gw.request("GET", f"/sampling/{handle}")
-            waited = time.monotonic() - started
-            if reply.get("results") is None and waited >= SLOW_SAMPLE_NOTICE_S:
-                self._tell_slow(waited)
-            return reply
+    def _in_flight(self) -> asyncio.Semaphore:
+        # Made on the SDK's loop, where every sample runs.
+        if self._limit is None:
+            self._limit = asyncio.Semaphore(SAMPLE_MAX_IN_FLIGHT)
+        return self._limit
 
-        try:
-            reply = poll(
-                fetch,
-                lambda r: r.get("results") is not None,
-                timeout=timeout,
-                what=f"sampling {handle}",
+    async def _check_size(self, body: Dict[str, Any]) -> None:
+        limit = self._gw.known_limit("max_request_bytes")
+        if limit is None:  # the gateway's config, read once: off the loop
+            limit = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: self._gw.max_request_bytes
             )
-        except APITimeoutError as e:
-            raise APITimeoutError(
-                f"{e}. No GPU worker has answered session {self.session_id} yet; the first "
-                "request in a session waits for one to start. Wait longer with .result(timeout=...)."
-            ) from None
-        [result] = reply["results"]
-        return result
-
-    def _tell_slow(self, waited: float) -> None:
-        # The gateway only says "not finished", so this can't tell a busy sampler
-        # from one that's starting; say both, once per sampler.
-        if not self._told_slow:
-            self._told_slow = True
-            logger.warning(
-                "sampling in session %s has waited %.0fs: if no sampler GPU was "
-                "running, starting one takes several minutes. Still waiting, up to "
-                "the timeout.",
-                self.session_id,
-                waited,
+        if len(encode(body)) > limit:
+            tokens = len(body["prompts"][0]["prompt_tokens"])
+            raise PayloadTooLargeError(
+                f"a prompt of {tokens} tokens is over the {limit:,}-byte request limit",
+                status_code=413,
             )
 
-    def _resend(self, body: Dict[str, Any], attempt: Dict[str, Any]) -> None:
+    async def _send(self, body: Dict[str, Any]) -> str:
+        # Not retried blindly: each send is a paid sampling call. A failed one is
+        # sent again only by `_run`, once its result says it failed.
+        reply = await self._gw.arequest("POST", "/sampling", body, idempotent=False)
+        if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
+            return reply["handle"]
+        raise PostTrainingError(
+            f"sampling: the gateway's reply has no job handle: {reply!r:.200}"
+        )
+
+    async def _resend(self, body: Dict[str, Any], attempt: Dict[str, Any]) -> None:
         """Send a failed sample again. If that fails, the sample ends here: the
         gateway may have taken it anyway, and sending it again could pay twice."""
         handle = attempt["handle"]
         try:
-            attempt["handle"] = self._send(body, attempt)
-        except BillingError as e:
-            # Out of credit: retried on this wait's clock, like a failed sample, so
-            # a short .result(timeout) times out and a later wait carries on.
-            delay = self._gw.billing_delay(str(e))
-            if delay is None:
-                attempt["handle"] = None
-                attempt["error"] = e
-                raise
-            attempt["retry_at"] = time.monotonic() + delay
-            attempt["out_of_credit"] = True
+            attempt["handle"] = await self._send(body)
         except Exception as e:
-            # A typed refusal (402, 422...) is kept as is; anything that would
-            # otherwise be retried (5xx, 429 after its retries) ends as a
-            # RequestFailedError, so nothing asks again.
+            # A typed refusal (402 past the pause, 422...) is kept as is; anything
+            # that would otherwise be retried (5xx, 429 after its retries) ends as
+            # a RequestFailedError, so nothing asks again.
             definite = isinstance(e, APIStatusError) and not isinstance(
                 e, (InternalServerError, RateLimitError)
             )
@@ -362,123 +320,139 @@ class SamplingClient:
             attempt["error"] = failed
             raise failed from (None if definite else e)
 
-    def _submit(
-        self,
-        body: Dict[str, Any],
-        pause_on_billing: bool = True,
-        budget: Optional[RetryBudget] = None,
-        cancelled: Optional[Callable[[], bool]] = None,
-    ) -> str:
-        # Not retried blindly: each submission is a paid sampling call. A failed
-        # one is sent again only by `_collect`, once its result says it failed.
-        reply = self._gw.request(
-            "POST",
-            "/sampling",
-            body,
-            idempotent=False,
-            pause_on_billing=pause_on_billing,
-            budget=budget,
-            cancelled=cancelled,
-        )
-        if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
-            return reply["handle"]
-        raise PostTrainingError(
-            f"sampling: the gateway's reply has no job handle: {reply!r:.200}"
+    async def _poll(self, handle: str) -> Dict[str, Any]:
+        """The one prompt's result, once the gateway has it, within
+        DEFAULT_SAMPLE_TIMEOUT_S."""
+        started = time.monotonic()
+        delay = 0.2
+        while True:
+            reply = await self._gw.arequest("GET", f"/sampling/{handle}")
+            if reply.get("results") is not None:
+                [result] = reply["results"]
+                return result
+            waited = time.monotonic() - started
+            if waited >= SLOW_SAMPLE_NOTICE_S:
+                self._tell_slow(waited)
+            if waited + delay > DEFAULT_SAMPLE_TIMEOUT_S:
+                raise APITimeoutError(
+                    f"sampling {handle}: not finished after "
+                    f"{DEFAULT_SAMPLE_TIMEOUT_S:g}s. No GPU worker has answered session "
+                    f"{self.session_id} yet; the first request in a session waits for "
+                    "one to start. Wait again to keep waiting."
+                )
+            await asyncio.sleep(delay)
+            delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+    def _tell_slow(self, waited: float) -> None:
+        # The gateway only says "not finished", so this can't tell a busy sampler
+        # from one that's starting; say both, once per sampler.
+        if not self._told_slow:
+            self._told_slow = True
+            logger.warning(
+                "sampling in session %s has waited %.0fs: if no sampler GPU was "
+                "running, starting one takes several minutes. Still waiting, up to "
+                "the timeout.",
+                self.session_id,
+                waited,
+            )
+
+
+class _SampleFuture(APIFuture[SampleResponse]):
+    """A sample running on the SDK's event loop (`SamplingClient.sample`).
+
+    `.result(timeout)` waits for it; a timeout leaves it running. `await`
+    waits without holding a thread, and cancelling the await cancels the
+    sample: nothing more is sent. A run that stopped on a timeout or a network
+    error while waiting for results is started again by the next wait."""
+
+    def __init__(
+        self, client: SamplingClient, body: Dict[str, Any], *, label: str
+    ) -> None:
+        super().__init__(self._wait, label=label)
+        self._client = client
+        self._body = body
+        # Kept across runs: the handle being waited for, retries, a final error.
+        self._attempt: Dict[str, Any] = {"handle": None, "retries": 0}
+        self._run_lock = threading.Lock()
+        self._task = _loop.submit(client._run(body, self._attempt))
+
+    def _current(self) -> "concurrent.futures.Future[SampleResponse]":
+        with self._run_lock:
+            task = self._task
+            if task.done() and not task.cancelled():
+                error = task.exception()
+                if (
+                    isinstance(error, _TRANSIENT)
+                    and self._attempt["handle"] is not None
+                    and self._attempt.get("error") is None
+                ):
+                    self._task = task = _loop.submit(
+                        self._client._run(self._body, self._attempt)
+                    )
+            return task
+
+    def _wait(self, timeout: Optional[float]) -> SampleResponse:
+        task = self._current()
+        try:
+            return task.result(timeout)
+        except APITimeoutError:
+            # The run's own (its poll timed out): before the clause below, which
+            # also catches it on Python 3.11+, where TimeoutError is shared.
+            raise
+        except concurrent.futures.TimeoutError:
+            raise self._still_running(timeout) from None
+        except concurrent.futures.CancelledError:
+            raise RequestFailedError(f"{self._label} was cancelled") from None
+
+    async def result_async(self, timeout: Optional[float] = None) -> SampleResponse:
+        if self.done():
+            return self.result()
+        task = self._current()
+        waiting = asyncio.wrap_future(task)
+        try:
+            finished, _ = await asyncio.wait({waiting}, timeout=timeout)
+        except asyncio.CancelledError:
+            task.cancel()  # the caller gave up on this sample: send nothing more
+            raise
+        if waiting not in finished:
+            # Judged by what this loop saw: the run may finish at the deadline
+            # with `waiting` not yet told. Read its outcome later, so asyncio
+            # doesn't report an error as never retrieved; the next wait has it.
+            waiting.add_done_callback(_read_outcome)
+            raise self._still_running(timeout)
+        error = None if waiting.cancelled() else waiting.exception()
+        if isinstance(error, _TRANSIENT):
+            # This run's outcome. Not `self.result()`: that would start polling
+            # again and wait for it here, on the caller's loop. The next wait does.
+            raise error
+        return self.result()  # done: returns at once
+
+    def _still_running(self, timeout: Optional[float]) -> APITimeoutError:
+        waited = "" if timeout is None else f" after {timeout:g}s"
+        return APITimeoutError(
+            f"{self._label}: not finished{waited}; wait again to keep waiting"
         )
 
-    def _collect(
-        self,
-        body: Dict[str, Any],
-        attempt: Dict[str, Any],
-        timeout: Optional[float],
-        wait_out_credit: bool = True,
-    ) -> SampleResponse:
-        """Wait for the sample. A retryable failure is sent again, up to
-        `SAMPLE_RETRIES` times with backoff. Each submission writes its own
-        results, so a retry never mixes with the failed one. A retry the caller's
-        timeout leaves no room for is a timeout: waiting again carries on.
-        Samples from another save than this sampler's are an error, never returned.
-        With `wait_out_credit` False, a resend refused for credit raises
-        `_CreditPause` for the caller to wait out (see `sample_async`)."""
-        deadline = time.monotonic() + (
-            DEFAULT_SAMPLE_TIMEOUT_S if timeout is None else timeout
-        )
-        while True:
-            if attempt.get("error") is not None:
-                raise attempt["error"]
-            retry_at = attempt.get("retry_at")
-            if retry_at is not None:
-                # A retry is due at retry_at; wait for it if this wait allows.
-                if retry_at > deadline:
-                    raise APITimeoutError(
-                        f"sampling {attempt['handle']} failed and is due to be "
-                        f"retried in {retry_at - time.monotonic():.1g}s, after this "
-                        "wait's timeout; wait again to retry it"
-                    )
-                if attempt.get("cancelled"):
-                    raise RequestFailedError(
-                        "sampling was cancelled", handle=attempt["handle"]
-                    )
-                left = retry_at - time.monotonic()
-                if attempt.get("out_of_credit") and not wait_out_credit and left > 0:
-                    raise _CreditPause(left)  # waited out by the caller, then resent
-                time.sleep(max(retry_at - time.monotonic(), 0.0))
-                if attempt.get("cancelled"):  # cancelled during the backoff
-                    raise RequestFailedError(
-                        "sampling was cancelled", handle=attempt["handle"]
-                    )
-                attempt["retry_at"] = None
-                if not attempt.pop("out_of_credit", False):  # a pause isn't a retry
-                    attempt["retries"] += 1
-                self._resend(body, attempt)
-                continue
-            handle = attempt["handle"]
-            result = self._poll(handle, max(deadline - time.monotonic(), 0.0))
-            policy_version = result.get("policy_version")
-            if result.get("state") != "done":
-                error, retryable = result.get("error"), _retryable(result)
-            elif self.version is not None and policy_version not in (
-                None,
-                self.version,
-            ):
-                # A sampler serves the newest save it has loaded, so this one won't
-                # come back: fail now rather than pay for retries.
-                error = (
-                    f"save {self.version} was asked for, save {policy_version} "
-                    "answered (samplers serve a session's newest save); sample with "
-                    "a sampler for the newest save"
-                )
-                retryable = False
-            else:
-                break
-            if not retryable or attempt["retries"] >= SAMPLE_RETRIES:
-                tries = (
-                    f" after {attempt['retries'] + 1} tries"
-                    if attempt["retries"]
-                    else ""
-                )
-                raise RequestFailedError(
-                    f"sampling failed{tries}: {error}",
-                    handle=handle,
-                    retryable=retryable,
-                )
-            # Kept on the attempt, so a later wait sends it once it's due.
-            pause = _RETRY_BACKOFF_S * 2 ** attempt["retries"]
-            attempt["retry_at"] = time.monotonic() + pause
-        return SampleResponse(
-            sequences=[
-                SampledSequence(
-                    stop_reason=seq["stop_reason"],
-                    tokens=seq["tokens"],
-                    logprobs=seq.get("logprobs"),
-                    sequence_id=uuid.uuid4().hex,
-                )
-                for seq in result["sequences"]
-            ],
-            policy_version=policy_version,
-            prompt_cache_hit_tokens=(result.get("usage") or {}).get("cached_tokens")
-            or 0,
-        )
+
+def _read_outcome(waiting: "asyncio.Future[Any]") -> None:
+    if not waiting.cancelled():
+        waiting.exception()
+
+
+def _response(result: Dict[str, Any]) -> SampleResponse:
+    return SampleResponse(
+        sequences=[
+            SampledSequence(
+                stop_reason=seq["stop_reason"],
+                tokens=seq["tokens"],
+                logprobs=seq.get("logprobs"),
+                sequence_id=uuid.uuid4().hex,
+            )
+            for seq in result["sequences"]
+        ],
+        policy_version=result.get("policy_version"),
+        prompt_cache_hit_tokens=(result.get("usage") or {}).get("cached_tokens") or 0,
+    )
 
 
 def _sampling_options(params: Any) -> Dict[str, Any]:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
@@ -9,12 +10,13 @@ import os
 import re
 import threading
 import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Dict, Generator, Optional
 
 import httpx
 
 from macrocosmos import __package_name__, __version__
 
+from . import _loop
 from .errors import APIConnectionError, PostTrainingError, error_for_status
 
 logger = logging.getLogger(__name__)
@@ -93,19 +95,6 @@ BILLING_QUIET_S = 300.0
 _CREDIT_CLEARS = re.compile(r"add credit", re.IGNORECASE)
 
 
-class RetryBudget:
-    """The retries left to one logical send, kept across the separate requests
-    a caller makes when it waits out credit pauses itself, so 429s between
-    pauses count as they would in a single `request`."""
-
-    def __init__(self, left: int = _RETRIES) -> None:
-        self.left = left
-
-
-class RequestCancelled(PostTrainingError):
-    """The caller gave up (an async call was cancelled) before this was sent."""
-
-
 def encode(body: Any) -> bytes:
     try:
         return json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
@@ -163,6 +152,16 @@ class Gateway:
         self._http = httpx.Client(
             base_url=base_url, headers=headers, timeout=timeout, transport=transport
         )
+        # For `arequest`, made on the SDK's event loop when first used there.
+        self._async_args = {
+            "base_url": base_url,
+            "headers": headers,
+            "timeout": timeout,
+            "transport": transport
+            if transport is None or hasattr(transport, "handle_async_request")
+            else _AsyncOverSync(transport),
+        }
+        self._ahttp: Optional[httpx.AsyncClient] = None
         # Signed storage URLs carry their own authorisation: never send them the API key.
         self._storage = httpx.Client(
             timeout=300.0, transport=transport, follow_redirects=True
@@ -178,8 +177,6 @@ class Gateway:
         retries: int = _RETRIES,
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
-        budget: Optional[RetryBudget] = None,
-        cancelled: Optional[Callable[[], bool]] = None,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -196,13 +193,68 @@ class Gateway:
 
         A 402 that credit can clear pauses and sends the request again, as on
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
-        opening a session fails at once, and callers that wait out a pause
-        themselves (`billing_delay`) pass False, with a `budget` so retries
-        count across their requests.
-
-        `cancelled` is asked before every send, retries included: once it says
-        True, nothing more is sent (`RequestCancelled`).
+        opening a session fails at once.
         """
+        content, headers, extra = self._prepare(body, timeout)
+        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        try:
+            step = next(steps)
+            while True:
+                if step is None:
+                    try:
+                        resp = self._http.request(
+                            method,
+                            url_path(path),
+                            content=content,
+                            headers=headers,
+                            **extra,
+                        )
+                    except httpx.TransportError as e:
+                        step = steps.throw(e)
+                        continue
+                    step = steps.send(resp)
+                else:
+                    time.sleep(step)
+                    step = steps.send(None)
+        except StopIteration as done:
+            return done.value
+
+    async def arequest(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        idempotent: bool = True,
+        retries: int = _RETRIES,
+        pause_on_billing: bool = True,
+    ) -> Any:
+        """`request`, on the SDK's event loop (`_loop`): the same retries and
+        credit pause, waited out with `asyncio.sleep`, so cancelling the caller
+        stops it before anything more is sent."""
+        content, headers, extra = self._prepare(body, None)
+        if self._ahttp is None:
+            self._ahttp = httpx.AsyncClient(**self._async_args)
+        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        try:
+            step = next(steps)
+            while True:
+                if step is None:
+                    try:
+                        resp = await self._ahttp.request(
+                            method, url_path(path), content=content, headers=headers
+                        )
+                    except httpx.TransportError as e:
+                        step = steps.throw(e)
+                        continue
+                    step = steps.send(resp)
+                else:
+                    await asyncio.sleep(step)
+                    step = steps.send(None)
+        except StopIteration as done:
+            return done.value
+
+    def _prepare(self, body: Any, timeout: Optional[float]) -> Any:
         if self.closed:
             raise PostTrainingError(
                 "this client is closed; create a new one to keep going"
@@ -210,18 +262,26 @@ class Gateway:
         content = None if body is None else encode(body)
         headers = {"content-type": "application/json"} if content else None
         extra = {} if timeout is None else {"timeout": timeout}
-        if budget is not None:
-            retries = max(budget.left, 0)
+        return content, headers, extra
+
+    def _exchange(
+        self,
+        method: str,
+        path: str,
+        idempotent: bool,
+        retries: int,
+        pause_on_billing: bool,
+    ) -> Generator[Optional[float], Any, Any]:
+        """`request`'s retry and pause rules, without the I/O, for both drivers:
+        it yields None to have the request sent (the response is sent back in,
+        or the transport error thrown in), or a number of seconds to wait, and
+        returns the decoded reply."""
         attempt = -1
         while attempt < retries:
             attempt += 1
             last = attempt == retries
-            if cancelled is not None and cancelled():
-                raise RequestCancelled(f"{method} {path}: cancelled before sending")
             try:
-                resp = self._http.request(
-                    method, url_path(path), content=content, headers=headers, **extra
-                )
+                resp = yield None
             except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                 if last:
                     raise APIConnectionError(f"{method} {path}: {e}") from e
@@ -233,7 +293,7 @@ class Gateway:
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))
                     if delay is not None:
-                        time.sleep(delay)
+                        yield delay
                         attempt -= 1  # a pause isn't one of the retries
                         continue
                 elif (
@@ -249,14 +309,9 @@ class Gateway:
                     return _decode(resp)
                 wait = _retry_after(resp)
                 if wait is not None:
-                    if budget is not None:
-                        budget.left -= 1
-                    time.sleep(wait)
+                    yield wait
                     continue
-            # Retried: a transport error, or a status without Retry-After.
-            if budget is not None:
-                budget.left -= 1
-            time.sleep(min(0.5 * 2**attempt, 8.0))
+            yield _backoff(attempt)
         raise AssertionError("unreachable")
 
     @property
@@ -266,6 +321,15 @@ class Gateway:
     @property
     def max_inflight_bytes(self) -> int:
         return self._limit("max_inflight_bytes")
+
+    def known_limit(self, name: str) -> Optional[int]:
+        """A size limit without asking the gateway: the override, or the config
+        if it has been read; else None."""
+        override = self._overrides[name]
+        if override is not None:
+            return override
+        config = self._config
+        return None if config is None else config[name]
 
     def _limit(self, name: str) -> int:
         override = self._overrides[name]
@@ -340,6 +404,11 @@ class Gateway:
         self.closed = True
         self._http.close()
         self._storage.close()
+        if self._ahttp is not None and not _loop.on_loop_thread():
+            try:  # closed on the loop it was made on
+                _loop.submit(self._ahttp.aclose()).result(timeout=5)
+            except Exception:  # noqa: BLE001 - closing anyway
+                pass
 
 
 class _RedactSignedURLs(logging.Filter):
@@ -373,6 +442,36 @@ for _name in (
     "httpcore.proxy",
 ):
     logging.getLogger(_name).addFilter(_RedactSignedURLs())
+
+
+class _AsyncOverSync(httpx.AsyncBaseTransport):
+    """A sync-only custom transport (`transport=`), for the async client that
+    samples on the SDK's loop: each request is sent by it in a worker thread."""
+
+    def __init__(self, transport: httpx.BaseTransport) -> None:
+        self._transport = transport
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        def send() -> httpx.Response:
+            response = self._transport.handle_request(request)
+            try:
+                content = response.read()  # decoded, so the encoding headers go
+            finally:
+                response.close()
+            headers = [
+                (k, v)
+                for k, v in response.headers.multi_items()
+                if k.lower()
+                not in ("content-encoding", "content-length", "transfer-encoding")
+            ]
+            return httpx.Response(
+                response.status_code,
+                headers=headers,
+                content=content,
+                extensions=response.extensions,
+            )
+
+        return await asyncio.get_running_loop().run_in_executor(None, send)
 
 
 class _BillingPause:
@@ -440,6 +539,11 @@ def _seconds(value: Any, default: float) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return default
     return float(value) if math.isfinite(value) and value >= 0 else default
+
+
+def _backoff(attempt: int) -> float:
+    """Seconds before retrying after the `attempt`-th try: 0.5 s, doubling, up to 8 s."""
+    return min(0.5 * 2**attempt, 8.0)
 
 
 def _retry_after(resp: httpx.Response) -> Optional[float]:

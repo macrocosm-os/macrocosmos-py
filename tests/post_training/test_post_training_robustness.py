@@ -37,8 +37,11 @@ def test_submitting_samples_is_not_retried_after_a_502_so_nothing_is_paid_for_tw
 ):
     sampler = service.create_sampling_client(base_model=MODEL)
     gw.fail_next(502)
+    future = sampler.sample([1, 2, 3], num_samples=2)  # returns at once, as on Tinker
     with pytest.raises(post_training.InternalServerError):
-        sampler.sample([1, 2, 3], num_samples=2)
+        future.result()
+    with pytest.raises(post_training.InternalServerError):
+        future.result()  # waiting again doesn't send it again
     assert len(gw.calls("POST", r"/v1/sampling")) == 1
 
 
