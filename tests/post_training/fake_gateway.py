@@ -11,6 +11,7 @@ import itertools
 import json
 import random
 import re
+import time
 from typing import Any, Dict, List, Optional
 
 import httpx
@@ -68,6 +69,13 @@ class FakeGateway:
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
         self.adapter_sha256: Dict[str, Dict[str, str]] = {}
         self.storage_requests: List[httpx.Request] = []
+        # True: requests that add work get 402, as the real credit check answers
+        # an org with no credit. Reads and closing a session still pass.
+        self.out_of_credit = False
+        self.credit_detail = "this org is out of credit; add credit to continue"
+        # A status for GET /v1/client/config, as a custom gateway might answer.
+        self.config_status: Optional[int] = None
+        self.config_delay_s = 0.0  # a slow GET /v1/client/config
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -103,11 +111,18 @@ class FakeGateway:
         if self._fail_next and request.url.path != "/v1/client/config":
             status = self._fail_next.pop(0)
             if status is not None:
-                return _err(status, "injected failure")
+                detail = self.credit_detail if status == 402 else "injected failure"
+                return _err(status, detail)
         if len(request.content) > self.max_body:
             return httpx.Response(413, text="<html>413 Request Entity Too Large</html>")
         if request.headers.get("x-api-key") != self.api_key:
             return _err(401, "invalid API key")
+        if (
+            self.out_of_credit
+            and request.method == "POST"
+            and not request.url.path.endswith("/close")
+        ):
+            return _err(402, self.credit_detail)
         body = json.loads(request.content) if request.content else None
         path, method = request.url.path, request.method
         for pattern, verb, fn in self._routes():
@@ -118,7 +133,7 @@ class FakeGateway:
 
     def _routes(self):
         return [
-            (r"/v1/client/config", "GET", lambda _body: _ok(self.client_config)),
+            (r"/v1/client/config", "GET", self._client_config),
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
@@ -142,6 +157,12 @@ class FakeGateway:
         ]
 
     # --- sessions --------------------------------------------------------------
+
+    def _client_config(self, _body):
+        time.sleep(self.config_delay_s)
+        if self.config_status is not None:
+            return _err(self.config_status, self.credit_detail)
+        return _ok(self.client_config)
 
     def _open(self, body):
         if body["base_model"] not in self.models:

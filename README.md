@@ -174,6 +174,8 @@ A session takes three settings from you: the base model, the LoRA rank (`rank=`)
 
 Every call returns a future, as on Tinker: `.result()` waits for it, `await` and `.coroutine()` do the same from async code. A request the gateway turns away (429, 503) is sent again, up to 4 times, and a sample that fails on the platform's side (a sampler restarting) is sampled again, up to 3 times; `RequestFailedError.retryable` tells you which kind a failure was.
 
+If your organization runs out of credit, work already sent finishes, and new work pauses instead of failing, as on Tinker: the client sends it again every 10 seconds and logs once a minute, so the run carries on as soon as credit is added. After an hour (the gateway sets the limit) it raises `BillingError`. Opening a session without credit fails at once, and so does a refusal credit can't clear, such as a billing hold pending review. A cancelled `sample_async` is never sent after credit is added. From async code, use `sample_async` to get the pause: `await sampler.sample(...)` sends from the event loop, so it raises `BillingError` at once rather than block the loop.
+
 As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches are split for you), with up to 50 MiB of a session's data queued at once; past that, `forward_backward` waits for earlier requests to finish. The gateway sets both limits, and the client reads them on first use. Override them with `mc.PostTrainingClient(max_request_bytes=..., max_inflight_bytes=...)` or `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` / `MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES` (`0` turns off the in-flight limit).
 
 ### Migrating from Tinker
