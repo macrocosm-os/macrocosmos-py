@@ -378,3 +378,73 @@ def test_a_402_on_the_config_isnt_retried_as_a_sampling_refusal(gw, trainer):
         within(lambda: asyncio.run(sampler.sample_async([1], num_samples=1)))
     assert len(gw.calls("GET", r"/v1/client/config")) == reads + 1
     assert len(gw.calls("POST", r"/v1/sampling")) == 0
+
+
+def sampling_posts(gw):
+    return len(gw.calls("POST", r"/v1/sampling"))
+
+
+def test_cancelling_during_a_429_backoff_sends_nothing_more(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next(402, 429)  # refused for credit, then turned away while busy
+
+    async def run():
+        task = asyncio.ensure_future(sampler.sample_async([1], num_samples=1))
+        while sampling_posts(gw) < 2:
+            await asyncio.sleep(0.01)
+        task.cancel()  # during the 429's backoff
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    within(lambda: asyncio.run(run()))
+    time.sleep(1.5)  # past the backoff; the gateway would take a sample now
+    assert sampling_posts(gw) == 2
+    assert not [j for j in gw.jobs if j.startswith("batch")]
+
+
+def test_cancelling_during_a_sampler_failure_backoff_sends_nothing_more(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
+
+    async def run():
+        task = asyncio.ensure_future(sampler.sample_async([1], num_samples=1))
+        while not gw.calls("GET", r"/v1/sampling/.+"):
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.1)  # the failure is in; its 1 s backoff has begun
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    within(lambda: asyncio.run(run()))
+    time.sleep(1.5)
+    assert sampling_posts(gw) == 1
+
+
+def test_awaiting_sample_on_an_event_loop_raises_instead_of_blocking_it(gw, trainer):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    gw.out_of_credit = True
+
+    async def run():
+        start = time.monotonic()
+        with pytest.raises(tinker.BillingError):
+            await sampler.sample([1], num_samples=1)
+        return time.monotonic() - start
+
+    assert within(lambda: asyncio.run(run())) < 0.5
+
+
+def test_retries_count_across_pauses_in_sample_async_as_in_sample(
+    gw, trainer, no_backoff
+):
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    pattern = (429, 402) * 6
+    gw.fail_next(*pattern)
+    with pytest.raises(tinker.RateLimitError):
+        within(lambda: sampler.sample([1], num_samples=1))
+    sync_posts = sampling_posts(gw)
+    gw._fail_next.clear()
+
+    gw.fail_next(*pattern)
+    with pytest.raises(tinker.RateLimitError):
+        within(lambda: asyncio.run(sampler.sample_async([1], num_samples=1)))
+    assert sampling_posts(gw) - sync_posts == sync_posts == 9

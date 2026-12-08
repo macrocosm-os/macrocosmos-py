@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import httpx
 
@@ -93,6 +93,19 @@ BILLING_QUIET_S = 300.0
 _CREDIT_CLEARS = re.compile(r"add credit", re.IGNORECASE)
 
 
+class RetryBudget:
+    """The retries left to one logical send, kept across the separate requests
+    a caller makes when it waits out credit pauses itself, so 429s between
+    pauses count as they would in a single `request`."""
+
+    def __init__(self, left: int = _RETRIES) -> None:
+        self.left = left
+
+
+class RequestCancelled(PostTrainingError):
+    """The caller gave up (an async call was cancelled) before this was sent."""
+
+
 def encode(body: Any) -> bytes:
     try:
         return json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
@@ -165,6 +178,8 @@ class Gateway:
         retries: int = _RETRIES,
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
+        budget: Optional[RetryBudget] = None,
+        cancelled: Optional[Callable[[], bool]] = None,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -182,7 +197,11 @@ class Gateway:
         A 402 that credit can clear pauses and sends the request again, as on
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once, and callers that wait out a pause
-        themselves (`billing_delay`) pass False.
+        themselves (`billing_delay`) pass False, with a `budget` so retries
+        count across their requests.
+
+        `cancelled` is asked before every send, retries included: once it says
+        True, nothing more is sent (`RequestCancelled`).
         """
         if self.closed:
             raise PostTrainingError(
@@ -191,10 +210,14 @@ class Gateway:
         content = None if body is None else encode(body)
         headers = {"content-type": "application/json"} if content else None
         extra = {} if timeout is None else {"timeout": timeout}
+        if budget is not None:
+            retries = max(budget.left, 0)
         attempt = -1
         while attempt < retries:
             attempt += 1
             last = attempt == retries
+            if cancelled is not None and cancelled():
+                raise RequestCancelled(f"{method} {path}: cancelled before sending")
             try:
                 resp = self._http.request(
                     method, url_path(path), content=content, headers=headers, **extra
@@ -226,8 +249,13 @@ class Gateway:
                     return _decode(resp)
                 wait = _retry_after(resp)
                 if wait is not None:
+                    if budget is not None:
+                        budget.left -= 1
                     time.sleep(wait)
                     continue
+            # Retried: a transport error, or a status without Retry-After.
+            if budget is not None:
+                budget.left -= 1
             time.sleep(min(0.5 * 2**attempt, 8.0))
         raise AssertionError("unreachable")
 

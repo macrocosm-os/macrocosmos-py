@@ -111,7 +111,8 @@ class FakeGateway:
         if self._fail_next and request.url.path != "/v1/client/config":
             status = self._fail_next.pop(0)
             if status is not None:
-                return _err(status, "injected failure")
+                detail = self.credit_detail if status == 402 else "injected failure"
+                return _err(status, detail)
         if len(request.content) > self.max_body:
             return httpx.Response(413, text="<html>413 Request Entity Too Large</html>")
         if request.headers.get("x-api-key") != self.api_key:
