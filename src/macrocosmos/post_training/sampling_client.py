@@ -18,6 +18,7 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
+    unsupported,
 )
 from .futures import _WAITERS, APIFuture, poll, run_in
 from .tokenizer import Tokenizer, load_tokenizer
@@ -154,6 +155,22 @@ class SamplingClient:
 
     def get_base_model(self) -> str:
         return self.base_model
+
+    async def get_base_model_async(self) -> str:
+        return self.base_model
+
+    def get_telemetry(self) -> None:
+        """None: this client sends no telemetry."""
+        return None
+
+    # Tinker's ways to share a sampler with other processes; not needed here yet.
+    get_sampler_handle = unsupported("sharing a sampler with other processes")
+    from_sampler_handle = staticmethod(
+        unsupported("sharing a sampler with other processes")
+    )
+    create = staticmethod(
+        unsupported("SamplingClient.create; use create_sampling_client")
+    )
 
     # On Tinker, `create_sampling_client` returns a future of the client:
     # `.result()`, `await` and `.coroutine()` give the client. Ours is ready at

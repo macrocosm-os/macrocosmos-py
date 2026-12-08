@@ -53,8 +53,9 @@ def test_the_cookbook_rl_loop_calls_work_unchanged(tinker_on_macrocosmos):
         )
 
         for batch_idx in range(3):
+            # rl_loop passes `loss_fn == "stable_reinforce"`: False for this loss.
             sampling_client = training_client.save_weights_and_get_sampling_client(
-                record_stability_info=True
+                record_stability_info=False
             ).result()
             futures_P: list[tinker.APIFuture[types.SampleResponse]] = []
             prompts_P: list[types.ModelInput] = []

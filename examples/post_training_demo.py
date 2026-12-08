@@ -33,7 +33,7 @@ FACTS = [
 
 @dataclass
 class Config:
-    model_name: str = "Qwen/Qwen3-4B"
+    model_name: str = "Qwen/Qwen3-8B"
     lora_rank: int = 32
     steps: int = 8
     learning_rate: float = 2e-4

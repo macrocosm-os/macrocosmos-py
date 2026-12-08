@@ -7,7 +7,14 @@ from typing import Any, Dict, List, NoReturn, Optional, Set
 import httpx
 
 from ._http import Gateway
-from .errors import NotSupportedError, PostTrainingError, RequestFailedError
+from .errors import (
+    NotSupportedError,
+    PostTrainingError,
+    RequestFailedError,
+    refuse_options,
+    unsupported,
+    unsupported_async,
+)
 from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
 from .rest_client import RestClient, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
@@ -171,13 +178,20 @@ class PostTrainingClient:
         self,
         model_path: Optional[str] = None,
         base_model: Optional[str] = None,
-        **_: Any,
+        retry_config: Any = None,
+        record_stability_info: bool = False,
     ) -> SamplingClient:
         """A sampler for a save from one of this client's open training sessions
         (`model_path`, as `save_weights_for_sampler()` returns it), or for a base
-        model in a session of its own (`base_model`).
+        model in a session of its own (`base_model`). `retry_config` and
+        `record_stability_info` aren't supported yet.
 
         As on Tinker, `.result()` and `await` on it give the sampler itself."""
+        refuse_options(
+            "create_sampling_client",
+            retry_config=retry_config,
+            record_stability_info=record_stability_info,
+        )
         if model_path is not None:
             return self._sampler_for_save(model_path, base_model)
         if base_model is None:
@@ -208,30 +222,69 @@ class PostTrainingClient:
     def get_server_capabilities(self) -> NoReturn:
         raise NotSupportedError(
             "listing the base models isn't supported yet; pass base_model= by name, "
-            'e.g. "Qwen/Qwen3-4B"'
+            'e.g. "Qwen/Qwen3-8B"'
         )
 
+    get_server_capabilities_async = unsupported_async("listing the base models")
+    copy_weights = unsupported("copying weights between accounts")
+    create_custom_loss = unsupported("custom loss functions")
+    get_console_url = unsupported("a web console for training runs")
+
+    def get_telemetry(self) -> None:
+        """None: this client sends no telemetry."""
+        return None
+
     def create_training_client_from_state(
-        self, path: str, user_metadata: Optional[Dict[str, str]] = None, **_: Any
+        self,
+        path: str,
+        base_model: Optional[str] = None,
+        user_metadata: Optional[Dict[str, str]] = None,
+        weights_access_token: Optional[str] = None,
+        optimizer: Any = None,
     ) -> APIFuture[TrainingClient]:
         """A new training session from a saved state (`save_state`'s path, or
         `mc://{model_id}/latest`): on the state's base model and LoRA rank, with
-        its weights and step; AdamW starts fresh. `user_metadata` is accepted, as
-        on Tinker, and not stored."""
-        return self._from_state(path, optimizer=False)
+        its weights and step; AdamW starts fresh.
+
+        `base_model`, if given, must be the state's. `user_metadata` is accepted,
+        as on Tinker, and not stored. `optimizer` may only be Adam. Loading
+        another account's state (`weights_access_token`) isn't supported yet."""
+        if optimizer is not None:
+            adam_settings(optimizer, "create_training_client_from_state")
+        return self._from_state(
+            path, optimizer=False, base_model=base_model, token=weights_access_token
+        )
 
     def create_training_client_from_state_with_optimizer(
-        self, path: str, user_metadata: Optional[Dict[str, str]] = None, **_: Any
+        self,
+        path: str,
+        base_model: Optional[str] = None,
+        user_metadata: Optional[Dict[str, str]] = None,
+        weights_access_token: Optional[str] = None,
     ) -> APIFuture[TrainingClient]:
         """As `create_training_client_from_state`, with AdamW's moments too: the
         run resumes exactly where the state was saved."""
-        return self._from_state(path, optimizer=True)
+        return self._from_state(
+            path, optimizer=True, base_model=base_model, token=weights_access_token
+        )
 
-    def _from_state(self, path: str, *, optimizer: bool) -> APIFuture[TrainingClient]:
+    def _from_state(
+        self,
+        path: str,
+        *,
+        optimizer: bool,
+        base_model: Optional[str],
+        token: Optional[str],
+    ) -> APIFuture[TrainingClient]:
+        refuse_options("create_training_client_from_state", weights_access_token=token)
         source = fetch_model_info(self._gw, parse_path(path)[0])
+        trained_on = source.model_data.model_name or source.model_name or ""
+        if base_model is not None and base_model != trained_on:
+            raise ValueError(
+                f"{path!r} was trained on {trained_on!r}, not {base_model!r}"
+            )
         created = self.create_lora_training_client(
-            source.model_data.model_name or source.model_name or "",
-            rank=source.lora_rank or DEFAULT_LORA_RANK,
+            trained_on, rank=source.lora_rank or DEFAULT_LORA_RANK
         )
 
         def resolve(timeout: Optional[float]) -> TrainingClient:

@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar
 from urllib.parse import quote
 
 from ._http import Gateway
-from .errors import NotSupportedError
+from .errors import NotSupportedError, unsupported, unsupported_async
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
     Checkpoint,
@@ -170,6 +170,79 @@ class RestClient:
 
     def publish_checkpoint_from_tinker_path(self, *_: Any, **__: Any) -> NoReturn:
         raise NotSupportedError("publishing checkpoints is not supported yet")
+
+    async def get_training_run_by_tinker_path_async(
+        self, tinker_path: str, **kw: Any
+    ) -> TrainingRun:
+        return await self._off_loop(
+            self.get_training_run_by_tinker_path, tinker_path, **kw
+        )
+
+    async def list_user_checkpoints_async(self, *args: Any, **kw: Any) -> NoReturn:
+        self.list_user_checkpoints(*args, **kw)
+
+    async def delete_checkpoint_from_tinker_path_async(
+        self, *args: Any, **kw: Any
+    ) -> NoReturn:
+        self.delete_checkpoint_from_tinker_path(*args, **kw)
+
+    async def publish_checkpoint_from_tinker_path_async(
+        self, *args: Any, **kw: Any
+    ) -> NoReturn:
+        self.publish_checkpoint_from_tinker_path(*args, **kw)
+
+    def get_telemetry(self) -> None:
+        """None: this client sends no telemetry."""
+        return None
+
+    # Checkpoints: saved adapters are kept for 7 days and listed per model.
+    delete_checkpoint = unsupported("deleting checkpoints")
+    delete_checkpoint_async = unsupported_async("deleting checkpoints")
+    set_checkpoint_ttl_from_tinker_path = unsupported("setting a checkpoint's TTL")
+    set_checkpoint_ttl_from_tinker_path_async = unsupported_async(
+        "setting a checkpoint's TTL"
+    )
+    unpublish_checkpoint_from_tinker_path = unsupported("publishing checkpoints")
+    unpublish_checkpoint_from_tinker_path_async = unsupported_async(
+        "publishing checkpoints"
+    )
+    copy_weights = unsupported("copying weights between accounts")
+    copy_weights_async = unsupported_async("copying weights between accounts")
+    get_weights_info_by_tinker_path = unsupported(
+        "weights info; use get_training_run_by_tinker_path"
+    )
+    search_checkpoints = unsupported(
+        "searching checkpoints; use list_checkpoints(model_id)"
+    )
+    external_weights_upload_start = unsupported("uploading external weights")
+    external_weights_upload_finish = unsupported("uploading external weights")
+    get_current_checkpoint_storage_usage = unsupported("checkpoint storage usage")
+    get_current_checkpoint_storage_usage_async = unsupported_async(
+        "checkpoint storage usage"
+    )
+
+    # Runs and sessions.
+    list_training_runs = unsupported(
+        "listing training runs; use list_sessions and get_training_run"
+    )
+    list_training_runs_async = unsupported_async(
+        "listing training runs; use list_sessions and get_training_run"
+    )
+    search_sessions = unsupported("searching sessions; use list_sessions")
+    assign_session_project = unsupported("projects")
+    assign_session_project_async = unsupported_async("projects")
+    export_session_trace = unsupported("exporting session traces")
+    export_session_trace_async = unsupported_async("exporting session traces")
+    get_sampler = unsupported("looking up samplers")
+    get_sampler_async = unsupported_async("looking up samplers")
+
+    # Account and platform.
+    whoami = unsupported("whoami")
+    get_billing_usage = unsupported("billing usage from the SDK")
+    get_billing_usage_async = unsupported_async("billing usage from the SDK")
+    get_audit_log = unsupported("the audit log")
+    get_audit_log_async = unsupported_async("the audit log")
+    get_server_capabilities = unsupported("listing the base models")
 
     def _get(self, path: str) -> Any:
         return self._gw.request("GET", path)
