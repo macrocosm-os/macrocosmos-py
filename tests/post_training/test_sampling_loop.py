@@ -183,13 +183,13 @@ def test_recovering_from_a_failed_poll_doesnt_block_the_callers_loop(
     assert len(sample_polls(gw)) == 1
 
 
-def test_the_polls_own_timeout_can_be_waited_past(gw, sampler, monkeypatch):
+def test_the_polls_own_timeout_can_be_waited_past(gw, sampler):
     from macrocosmos import post_training as tinker
 
-    monkeypatch.setattr(sampling_client, "DEFAULT_SAMPLE_TIMEOUT_S", 0.3)
+    sampler._gw.sample_timeout_s = 0.3
     gw.polls_until_done = 10**9
     future = sampler.sample([1], num_samples=1)
-    with pytest.raises(tinker.APITimeoutError, match="No GPU worker"):
+    with pytest.raises(tinker.APITimeoutError, match="no sample from this sampler"):
         future.result()  # no timeout of its own: the poll's
     gw.polls_until_done = 1
     assert future.result().sequences  # not a cached error
@@ -237,3 +237,72 @@ def test_a_sample_finishing_at_the_deadline_is_a_timeout_then_its_result(
     assert run(go()).sequences
     assert posts(gw) == 1
     assert "never retrieved" not in caplog.text
+
+
+# --- the sample timeout: Tinker's no-progress rule ---------------------------------------
+
+
+def test_a_queued_sample_keeps_waiting_while_the_sampler_finishes_others(gw, sampler):
+    sampler._gw.sample_timeout_s = 0.5
+    gw.hold_next_sample = True
+    queued = sampler.sample([1], num_samples=1)  # the back of a long queue
+    start = time.monotonic()
+    while time.monotonic() - start < 1.5:  # three timeouts' worth, the queue moving
+        assert sampler.sample([2], num_samples=1).result(timeout=5).sequences
+        time.sleep(0.1)
+    gw.release_samples()
+    assert queued.result(timeout=10).sequences  # never timed out
+    assert time.monotonic() - start > 1.5
+
+
+def test_a_sampler_that_finishes_nothing_times_out_then_carries_on(gw, sampler):
+    from macrocosmos import post_training as tinker
+
+    sampler._gw.sample_timeout_s = 0.3
+    gw.hold_next_sample = True
+    stuck = sampler.sample([1], num_samples=1)
+    with pytest.raises(tinker.APITimeoutError) as e:
+        stuck.result(timeout=5)  # the sampler's own 0.3 s limit ends it first
+    message = str(e.value)
+    assert "no sample from this sampler has finished" in message
+    assert "No GPU worker" not in message and "sample_timeout=" in message
+    gw.release_samples()
+    assert stuck.result().sequences  # waiting again carries on: not sent twice
+    assert posts(gw) == 1
+
+
+@pytest.mark.parametrize(
+    "option,env,expected",
+    [
+        (None, None, 7200.0),  # Tinker's 2 hours
+        (None, "1800", 1800.0),
+        (60, "1800", 60.0),  # the option wins
+        (0, None, None),  # no limit
+        (None, "0", None),
+    ],
+)
+def test_the_sample_timeout_is_settable(monkeypatch, option, env, expected):
+    from macrocosmos.post_training import PostTrainingClient
+
+    if env is None:
+        monkeypatch.delenv("MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S", raising=False)
+    else:
+        monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S", env)
+    client = PostTrainingClient(
+        api_key="k", base_url="http://gw.test", sample_timeout=option
+    )
+    assert client._gw.sample_timeout_s == expected
+
+
+@pytest.mark.parametrize(
+    "option,env", [(-1, None), (None, "soon"), (float("inf"), None)]
+)
+def test_a_bad_sample_timeout_is_refused(monkeypatch, option, env):
+    from macrocosmos.post_training import PostTrainingClient
+
+    if env is not None:
+        monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S", env)
+    with pytest.raises(ValueError, match="(?i)sample"):
+        PostTrainingClient(
+            api_key="k", base_url="http://gw.test", sample_timeout=option
+        )

@@ -11,7 +11,8 @@ import uuid
 from typing import Any, Dict, Generator, NoReturn, Optional
 
 from . import _loop
-from ._http import Gateway, encode
+from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
+from ._http import SAMPLE_TIMEOUT_ENV, Gateway, encode
 from .errors import (
     APIStatusError,
     APITimeoutError,
@@ -27,10 +28,7 @@ from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
 from .tokenizer import Tokenizer, load_tokenizer
 from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 
-#: How long `.result()` waits for samples when no timeout is given. The first
-#: request in a session also waits for a GPU worker to start.
-DEFAULT_SAMPLE_TIMEOUT_S = 900.0
-#: After this long without results, say once that a sampler GPU may be starting.
+#: After this long without results, say once why it may be slow.
 SLOW_SAMPLE_NOTICE_S = 30.0
 #: How many samples one sampler has in flight at once, as on Tinker; more wait.
 SAMPLE_MAX_IN_FLIGHT = 2000
@@ -75,6 +73,9 @@ class SamplingClient:
         self._tokenizer_id = tokenizer_id or base_model
         self._told_slow = False
         self._limit: Optional[asyncio.Semaphore] = None
+        # When a sample of this sampler last finished: the sample timeout counts
+        # from here, so a queue that's moving never times out (Tinker's rule).
+        self._last_progress = time.monotonic()
 
     def sample(
         self, prompt: Any, num_samples: int = 1, *args: Any, **kw: Any
@@ -321,24 +322,32 @@ class SamplingClient:
             raise failed from (None if definite else e)
 
     async def _poll(self, handle: str) -> Dict[str, Any]:
-        """The one prompt's result, once the gateway has it, within
-        DEFAULT_SAMPLE_TIMEOUT_S."""
+        """The one prompt's result, once the gateway has it, within the client's
+        sample timeout (`sample_timeout=`, 2 hours by default; None: no limit)."""
         started = time.monotonic()
+        limit = self._gw.sample_timeout_s
         delay = 0.2
         while True:
             reply = await self._gw.arequest("GET", f"/sampling/{handle}")
+            now = time.monotonic()
             if reply.get("results") is not None:
+                self._last_progress = now  # the queue moved: every wait starts again
                 [result] = reply["results"]
                 return result
-            waited = time.monotonic() - started
+            waited = now - started
             if waited >= SLOW_SAMPLE_NOTICE_S:
                 self._tell_slow(waited)
-            if waited + delay > DEFAULT_SAMPLE_TIMEOUT_S:
+            idle = now - max(started, self._last_progress)
+            if limit is not None and idle + delay > limit:
+                # The gateway only says "not finished": it can't tell queued
+                # from generating, so neither can this message.
                 raise APITimeoutError(
-                    f"sampling {handle}: not finished after "
-                    f"{DEFAULT_SAMPLE_TIMEOUT_S:g}s. No GPU worker has answered session "
-                    f"{self.session_id} yet; the first request in a session waits for "
-                    "one to start. Wait again to keep waiting."
+                    f"sampling {handle}: no sample from this sampler has finished in "
+                    f"{idle:.0f}s (the sample timeout is {limit:g}s). The gateway "
+                    "hasn't reported this one finished or failed: it may still be "
+                    "queued for a sampler or generating a long answer. Wait again to "
+                    "keep waiting for it, or raise the limit with sample_timeout= or "
+                    f"{SAMPLE_TIMEOUT_ENV} (0: no limit)."
                 )
             await asyncio.sleep(delay)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)
@@ -348,12 +357,14 @@ class SamplingClient:
         # from one that's starting; say both, once per sampler.
         if not self._told_slow:
             self._told_slow = True
+            limit = self._gw.sample_timeout_s
             logger.warning(
-                "sampling in session %s has waited %.0fs: if no sampler GPU was "
-                "running, starting one takes several minutes. Still waiting, up to "
-                "the timeout.",
+                "sampling in session %s has waited %.0fs: it may be queued behind "
+                "other requests, waiting for a sampler GPU to start (several "
+                "minutes), or generating a long answer. Still waiting, %s.",
                 self.session_id,
                 waited,
+                "with no limit" if limit is None else f"up to {limit:g}s",
             )
 
 

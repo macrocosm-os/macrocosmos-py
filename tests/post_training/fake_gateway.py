@@ -80,6 +80,10 @@ class FakeGateway:
         self.sampling_delay_s = 0.0  # a slow POST /v1/sampling
         # Set: GET /v1/sampling/{handle} waits until it's set (an open poll).
         self.poll_gate: Optional[threading.Event] = None
+        # True: the next sampling batch stays unfinished until release_samples(),
+        # as a request at the back of a sampler's queue does.
+        self.hold_next_sample = False
+        self.held_batches: set = set()
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -404,6 +408,9 @@ class FakeGateway:
         if s["state"] == "closed":
             return _err(409, "session is closed")
         handle = f"batch{next(self._ids)}.{len(body['prompts'])}"
+        if self.hold_next_sample:
+            self.hold_next_sample = False
+            self.held_batches.add(handle)
         asked = body.get("adapter_version")
         if (
             asked is not None
@@ -464,9 +471,14 @@ class FakeGateway:
         self.jobs[handle] = {"polls": 0, "results": results}
         return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
 
+    def release_samples(self) -> None:
+        self.held_batches.clear()
+
     def _job_results(self, _body, handle):
         if self.poll_gate is not None:
             self.poll_gate.wait(10)
+        if handle in self.held_batches:
+            return _ok({"results": None})
         job = self.jobs.get(handle)
         if job is None:
             return _err(404, "batch not found")
