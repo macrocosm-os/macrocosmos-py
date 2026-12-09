@@ -12,7 +12,19 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 from . import context
-from .output import CliError, Output, fields, size, table, when
+from .output import (
+    CliError,
+    Output,
+    ago,
+    count,
+    fields,
+    size,
+    state_style,
+    table,
+    when,
+)
+
+CYAN = ("cyan",)
 
 _EPOCH = datetime(
     1970, 1, 1, tzinfo=timezone.utc
@@ -162,6 +174,12 @@ def model_list(args: Namespace, out: Output) -> None:
                 for m in models
             ],
             "No base models.",
+            styles=[
+                CYAN,
+                state_style,
+                lambda v: ("green",) if v == "yes" else ("red",),
+            ],
+            title=count(len(models), "base model"),
         ),
     )
 
@@ -181,11 +199,13 @@ def session_list(args: Namespace, out: Output) -> None:
                     s["state"],
                     s["base_model"],
                     s["training_run_id"],
-                    when(s["opened_at"]),
+                    ago(s["opened_at"]),
                 ]
                 for s in sessions
             ],
             "No sessions.",
+            styles=[CYAN, state_style, None, CYAN, ("dim",)],
+            title=count(len(sessions), "session"),
         ),
     )
 
@@ -214,11 +234,13 @@ def run_list(args: Namespace, out: Output) -> None:
                     r["state"],
                     r["base_model"],
                     r["lora_rank"],
-                    when(r["opened_at"]),
+                    ago(r["opened_at"]),
                 ]
                 for r in runs
             ],
             "No training runs.",
+            styles=[CYAN, state_style, None, None, ("dim",)],
+            title=count(len(runs), "training run"),
         ),
     )
 
@@ -354,10 +376,15 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
         lambda: table(
             ["PATH", "SAVED", "SIZE", "EXPIRES"],
             [
-                [c.tinker_path, when(c.time), size(c.size_bytes), when(c.expires_at)]
+                [c.tinker_path, ago(c.time), size(c.size_bytes), ago(c.expires_at)]
                 for c in checkpoints
             ],
             "No checkpoints.",
+            styles=[CYAN, ("dim",), None, ("dim",)],
+            title=f"{count(total, 'checkpoint')}"
+            + (
+                f", newest {len(checkpoints)} shown" if total > len(checkpoints) else ""
+            ),
         ),
     )
 
@@ -415,5 +442,10 @@ def checkpoint_download(args: Namespace, out: Output) -> None:
             "files": [{"name": n, "bytes": b} for n, b in files],
         },
         lambda: f"Downloaded {args.path} to {target}/ (sha256 checked):\n"
-        + table(["FILE", "SIZE"], [[n, size(b)] for n, b in files], "(no files)"),
+        + table(
+            ["FILE", "SIZE"],
+            [[n, size(b)] for n, b in files],
+            "(no files)",
+            styles=[CYAN, None],
+        ),
     )

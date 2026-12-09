@@ -189,7 +189,8 @@ def test_session_and_run_lists_filter_by_state(capsys, gw, logged_in, trained):
 
     code, out, _ = cli(capsys, "run", "list")
     assert code == 0 and trainer.model_id in out and open_trainer.model_id in out
-    assert out.splitlines()[0].startswith("TRAINING RUN")
+    assert out.splitlines()[0] == "2 training runs"
+    assert out.splitlines()[1].startswith("TRAINING RUN")
 
 
 def test_session_and_run_info(capsys, gw, logged_in, trained):
@@ -273,7 +274,8 @@ def test_options_without_a_command_show_help(capsys, gw):
 def test_model_list(capsys, gw, logged_in):
     gw.retired_models = ["Qwen/Qwen2-7B"]
     code, out, _ = cli(capsys, "model", "list")
-    assert code == 0 and out.splitlines()[0].split() == [
+    assert code == 0 and out.splitlines()[0] == "3 base models"
+    assert out.splitlines()[1].split() == [
         "MODEL",
         "STATE",
         "NEW",
@@ -292,3 +294,32 @@ def test_model_list_on_a_gateway_without_the_route(capsys, gw, logged_in):
     gw.base_models_route = False
     code, out, err = cli(capsys, "model", "list")
     assert code == 1 and out == "" and "doesn't list its base models" in err
+
+
+# --- colour -----------------------------------------------------------------------------
+
+
+def test_colour_only_when_asked_for(capsys, gw, logged_in, trained, monkeypatch):
+    _, out, _ = cli(capsys, "run", "list")  # not a terminal: plain
+    assert "\x1b[" not in out
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    _, out, _ = cli(capsys, "run", "list")
+    assert "\x1b[1m" in out and "\x1b[36m" in out and "\x1b[32mopen" in out
+    _, out, _ = cli(capsys, "run", "list", "--json")  # JSON never
+    assert "\x1b[" not in out and as_json(out)["runs"]
+    monkeypatch.setenv("NO_COLOR", "1")  # wins over FORCE_COLOR
+    _, out, _ = cli(capsys, "run", "list")
+    assert "\x1b[" not in out
+
+
+def test_relative_times():
+    from datetime import datetime, timedelta, timezone
+
+    from macrocosmos.cli.output import ago
+
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+    assert ago(now - timedelta(seconds=20), now) == "just now"
+    assert ago(now - timedelta(minutes=1), now) == "1 minute ago"
+    assert ago(now - timedelta(hours=3, minutes=5), now) == "3 hours ago"
+    assert ago(now + timedelta(days=6, hours=2), now) == "in 6 days"
+    assert ago(None, now) == "-"
