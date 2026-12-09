@@ -1,0 +1,267 @@
+"""The `macrocosmos` command, run in-process against the fake gateway."""
+
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+
+import pytest
+
+from macrocosmos.cli import context
+from macrocosmos.cli.main import main
+from macrocosmos.post_training import PostTrainingClient, credentials
+
+from .post_training.fake_gateway import FakeGateway
+from .post_training.helpers import MODEL, client
+
+GW = "http://gw.test"
+KEY_ENV = "MACROCOSMOS_POST_TRAINING_API_KEY"
+
+
+@pytest.fixture
+def gw(monkeypatch):
+    gw = FakeGateway()
+    monkeypatch.setattr(
+        context,
+        "make_client",
+        lambda base_url=None, api_key=None: PostTrainingClient(
+            api_key=api_key, base_url=base_url, transport=gw.transport
+        ),
+    )
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    return gw
+
+
+@pytest.fixture
+def logged_in(monkeypatch):
+    monkeypatch.setenv(KEY_ENV, "test-key")
+
+
+def cli(capsys, *argv, stdin=None, monkeypatch=None):
+    if stdin is not None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+    code = main(["--base-url", GW, *argv])
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def as_json(text):
+    return json.loads(text)
+
+
+@pytest.fixture
+def trained(gw):
+    """A closed training run with two saved adapters, and an open one."""
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        paths = [trainer.save_weights_for_sampler().result().path for _ in range(2)]
+    service = client(gw)
+    open_trainer = service.create_lora_training_client(MODEL).result()
+    yield trainer, paths, open_trainer
+    service.close()
+
+
+# --- version and usage ---------------------------------------------------------------
+
+
+def test_version_in_both_formats(capsys, gw):
+    from macrocosmos import __version__
+
+    code, out, _ = cli(capsys, "version")
+    assert code == 0 and out.strip() == f"macrocosmos {__version__}"
+    code, out, _ = cli(capsys, "version", "--json")
+    assert as_json(out) == {"version": __version__}
+    code, out, _ = cli(capsys, "--json", "version")  # before or after the command
+    assert as_json(out) == {"version": __version__}
+
+
+def test_bad_usage_exits_2(capsys, gw):
+    with pytest.raises(SystemExit) as e:
+        main(["run", "list", "--limit", "0"])
+    assert e.value.code == 2
+
+
+def test_help_loads_neither_the_sdk_nor_transformers():
+    code = (
+        "import sys; from macrocosmos.cli.main import build_parser; build_parser();"
+        "print('macrocosmos.post_training' in sys.modules, 'transformers' in sys.modules)"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+    assert out.stdout.strip() == "False False"
+
+
+def test_python_dash_m_runs_the_cli():
+    out = subprocess.run(
+        [sys.executable, "-m", "macrocosmos", "--help"], capture_output=True, text=True
+    )
+    assert out.returncode == 0 and "auth" in out.stdout
+
+
+# --- auth ------------------------------------------------------------------------------
+
+
+def test_login_checks_the_key_and_saves_it_for_this_gateway(capsys, gw, monkeypatch):
+    code, out, _ = cli(
+        capsys, "auth", "login", stdin="test-key\n", monkeypatch=monkeypatch
+    )
+    assert code == 0 and "Logged in" in out
+    assert credentials.stored_key(GW) == "test-key"
+    assert credentials.stored_key("https://another.gateway") is None
+    path = credentials.credentials_path()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    assert "test-key" not in out  # never printed
+
+    code, out, _ = cli(capsys, "auth", "status", "--json")
+    status = as_json(out)
+    assert code == 0 and status["source"] == "file" and status["valid"] is True
+    assert status["key"] != "test-key"
+
+
+def test_a_refused_key_is_an_auth_error_and_is_not_saved(capsys, gw, monkeypatch):
+    code, _, err = cli(
+        capsys, "auth", "login", stdin="wrong-key\n", monkeypatch=monkeypatch
+    )
+    assert code == 3 and "401" in err
+    assert not credentials.credentials_path().exists()
+
+
+def test_login_wont_replace_a_saved_key_without_force(capsys, gw, monkeypatch):
+    credentials.store_key(GW, "test-key")
+    code, _, err = cli(
+        capsys, "auth", "login", stdin="test-key\n", monkeypatch=monkeypatch
+    )
+    assert code == 1 and "--force" in err
+    code, _, _ = cli(
+        capsys, "auth", "login", "--force", stdin="test-key\n", monkeypatch=monkeypatch
+    )
+    assert code == 0
+
+
+def test_the_sdk_uses_the_saved_key_and_the_environment_comes_first(gw, monkeypatch):
+    credentials.store_key(GW, "test-key")
+    with PostTrainingClient(base_url=GW, transport=gw.transport) as service:
+        assert service._gw.key_source == "file"
+        service.create_lora_training_client(MODEL).result()  # authenticated
+    monkeypatch.setenv(KEY_ENV, "from-env")
+    with PostTrainingClient(base_url=GW, transport=gw.transport) as service:
+        assert service._gw.key_source == "environment"
+
+
+def test_logout_removes_the_key_and_status_says_so(capsys, gw):
+    credentials.store_key(GW, "test-key")
+    code, out, _ = cli(capsys, "auth", "logout")
+    assert code == 0 and "Removed" in out and credentials.stored_key(GW) is None
+    code, out, err = cli(capsys, "auth", "status")
+    assert code == 3 and "not logged in" in err
+    code, out, _ = cli(capsys, "auth", "logout", "--json")
+    assert as_json(out)["removed"] is False
+
+
+def test_no_key_is_an_auth_error_that_says_how_to_log_in(capsys, gw):
+    code, out, err = cli(capsys, "run", "list")
+    assert code == 3 and out == ""
+    assert "macrocosmos auth login" in err
+
+
+def test_errors_are_json_on_stderr_with_json(capsys, gw):
+    code, out, err = cli(capsys, "run", "list", "--json")
+    assert code == 3 and out == ""
+    assert as_json(err)["error"]["status"] == 401
+
+
+# --- sessions and runs --------------------------------------------------------------------
+
+
+def test_session_and_run_lists_filter_by_state(capsys, gw, logged_in, trained):
+    trainer, _, open_trainer = trained
+    code, out, _ = cli(capsys, "session", "list", "--json")
+    sessions = as_json(out)["sessions"]
+    assert code == 0 and len(sessions) == 2
+    assert sessions[0]["session_id"] == open_trainer.session_id  # newest first
+
+    code, out, _ = cli(capsys, "run", "list", "--state", "closed", "--json")
+    [run] = as_json(out)["runs"]
+    assert run["training_run_id"] == trainer.model_id and run["state"] == "closed"
+
+    code, out, _ = cli(capsys, "run", "list")
+    assert code == 0 and trainer.model_id in out and open_trainer.model_id in out
+    assert out.splitlines()[0].startswith("TRAINING RUN")
+
+
+def test_session_and_run_info(capsys, gw, logged_in, trained):
+    trainer, paths, _ = trained
+    code, out, _ = cli(capsys, "session", "info", trainer.session_id, "--json")
+    assert code == 0 and as_json(out)["training_run_id"] == trainer.model_id
+
+    for run_id in (trainer.model_id, trainer.session_id):  # a run id, or its session's
+        code, out, _ = cli(capsys, "run", "info", run_id, "--json")
+        run = as_json(out)
+        assert code == 0 and run["training_run_id"] == trainer.model_id
+        assert run["last_sampler_checkpoint"]["tinker_path"] == paths[-1]
+
+
+def test_an_unknown_session_is_an_error(capsys, gw, logged_in):
+    code, out, err = cli(capsys, "session", "info", "pts-nope")
+    assert code == 1 and out == "" and err.startswith("Error:")
+
+
+# --- checkpoints ------------------------------------------------------------------------------
+
+
+def test_checkpoint_list_for_one_run_and_for_all(capsys, gw, logged_in, trained):
+    trainer, paths, _ = trained
+    newest_first = paths[::-1]
+    code, out, _ = cli(
+        capsys, "checkpoint", "list", "--run", trainer.model_id, "--json"
+    )
+    listed = as_json(out)
+    assert code == 0 and listed["total"] == 2
+    assert [c["tinker_path"] for c in listed["checkpoints"]] == newest_first
+    code, out, _ = cli(capsys, "checkpoint", "list", "--json")  # every run's
+    assert [c["tinker_path"] for c in as_json(out)["checkpoints"]] == newest_first
+    code, out, err = cli(capsys, "checkpoint", "list", "--limit", "1", "--json")
+    assert [c["tinker_path"] for c in as_json(out)["checkpoints"]] == paths[-1:]
+    assert "newest 1 of 2" in err  # a note on stderr: the JSON stays clean
+    code, out, _ = cli(capsys, "checkpoint", "list", "--run", trainer.session_id)
+    assert code == 0 and paths[0] in out
+
+
+def test_checkpoint_info(capsys, gw, logged_in, trained):
+    _, paths, _ = trained
+    code, out, _ = cli(capsys, "checkpoint", "info", paths[0], "--json")
+    assert code == 0 and as_json(out)["tinker_path"] == paths[0]
+    code, _, err = cli(capsys, "checkpoint", "info", paths[0] + "9")
+    assert code == 1 and "checkpoint list" in err
+
+
+def test_checkpoint_download_checks_and_writes_the_files(
+    capsys, gw, logged_in, trained, tmp_path
+):
+    _, paths, _ = trained
+    target = tmp_path / "adapter"
+    code, out, err = cli(
+        capsys, "checkpoint", "download", paths[0], "-o", str(target), "--json"
+    )
+    result = as_json(out)
+    assert code == 0 and "Downloading" in err
+    names = {f["name"] for f in result["files"]}
+    assert (
+        names == {p.name for p in target.iterdir()} and "adapter_config.json" in names
+    )
+
+    code, _, err = cli(capsys, "checkpoint", "download", paths[0], "-o", str(target))
+    assert code == 1 and "--force" in err  # won't write into a directory with files
+    code, out, _ = cli(
+        capsys, "checkpoint", "download", paths[0], "-o", str(target), "--force"
+    )
+    assert code == 0 and "sha256 checked" in out
+
+
+def test_options_without_a_command_show_help(capsys, gw):
+    assert main(["--json"]) == 2
+    assert "usage: macrocosmos" in capsys.readouterr().err
+    assert main([]) == 0

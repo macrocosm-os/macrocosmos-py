@@ -500,12 +500,13 @@ class FakeGateway:
             {
                 "checkpoint_id": path[len(prefix) :],
                 "checkpoint_type": "sampler",
-                "time": "2026-11-20T10:00:00Z",
+                # Saved a minute apart, in the order they were saved.
+                "time": f"2026-11-20T10:{n:02d}:00Z",
                 "tinker_path": path,
                 "size_bytes": sum(len(b) for b in files.values()),
-                "expires_at": "2026-11-27T10:00:00Z",
+                "expires_at": f"2026-11-27T10:{n:02d}:00Z",
             }
-            for path, files in self.adapters.items()
+            for n, (path, files) in enumerate(self.adapters.items())
             if path.startswith(prefix)
         ]
         return _ok({"checkpoints": items, "cursor": None})

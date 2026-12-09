@@ -178,6 +178,24 @@ If your organization runs out of credit, work already sent finishes, and new wor
 
 As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches are split for you), with up to 50 MiB of a session's data queued at once; past that, `forward_backward` waits for earlier requests to finish. The gateway sets both limits, and the client reads them on first use. Override them with `mc.PostTrainingClient(max_request_bytes=..., max_inflight_bytes=...)` or `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` / `MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES` (`0` turns off the in-flight limit).
 
+### Command line
+
+The package installs a `macrocosmos` command, like Tinker's `tinker`:
+
+```bash
+macrocosmos auth login                  # paste an API key; it's checked, then saved
+macrocosmos run list                    # your training runs, newest first
+macrocosmos run info RUN_ID             # one run, and its newest checkpoint
+macrocosmos checkpoint list --run RUN_ID
+macrocosmos checkpoint download mc://<run>/adapters/rollout-3 -o ./adapter
+macrocosmos session list --state open   # sessions still holding GPUs
+```
+
+- `auth login` saves the key in `~/.macrocosmos/sdk/credentials.json` (readable only by you), for the gateway it was checked against. The Python SDK uses it too, after `api_key=` and `MACROCOSMOS_POST_TRAINING_API_KEY`. In scripts and CI: `printf %s "$KEY" | macrocosmos auth login`.
+- Every command takes `--json`: the result goes to stdout as JSON, and messages and errors to stderr.
+- Exit codes: 0 success, 1 error, 2 bad usage, 3 authentication (no key, or a key the gateway refuses), 130 interrupted.
+- `macrocosmos --help` and `macrocosmos <command> --help` list the rest.
+
 ### Migrating from Tinker
 
 Tinker scripts refer to `tinker.ServiceClient`, `tinker.types.Datum` and so on throughout. To keep all of those lines as they are:

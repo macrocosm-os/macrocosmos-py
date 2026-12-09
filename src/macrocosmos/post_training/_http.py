@@ -17,6 +17,7 @@ import httpx
 from macrocosmos import __package_name__, __version__
 
 from . import _loop
+from .credentials import stored_key
 from .errors import APIConnectionError, PostTrainingError, error_for_status
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,14 @@ BILLING_QUIET_S = 300.0
 _CREDIT_CLEARS = re.compile(r"add credit", re.IGNORECASE)
 
 
+def resolve_base_url(base_url: Optional[str] = None) -> str:
+    """The gateway URL: `base_url`, else MACROCOSMOS_POST_TRAINING_BASE_URL, else
+    the Macrocosmos gateway."""
+    return (
+        (base_url or os.environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
+    ).rstrip("/")
+
+
 def encode(body: Any) -> bytes:
     try:
         return json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
@@ -126,10 +135,21 @@ class Gateway:
         self._config: Optional[Dict[str, Any]] = None
         self._config_lock = threading.Lock()
         self._billing = _BillingPause()
-        api_key = (api_key or os.environ.get(API_KEY_ENV) or "").strip()
+        base_url = resolve_base_url(base_url)
+        # The key: given, else the environment, else saved by `macrocosmos auth
+        # login` for this gateway (never one saved for another gateway).
+        if (api_key or "").strip():
+            self.key_source = "argument"
+        elif os.environ.get(API_KEY_ENV, "").strip():
+            api_key, self.key_source = os.environ[API_KEY_ENV], "environment"
+        else:
+            api_key, self.key_source = stored_key(base_url), "file"
+        api_key = (api_key or "").strip()
         if not api_key:
             raise error_for_status(
-                401, f"No API key: pass api_key= or set {API_KEY_ENV}"
+                401,
+                f"No API key: run `macrocosmos auth login`, set {API_KEY_ENV}, "
+                "or pass api_key=",
             )
         if not api_key.isprintable() or not api_key.isascii():
             # Said without the key: an HTTP library's error would print it whole.
@@ -137,9 +157,6 @@ class Gateway:
                 "The API key has characters a header can't carry (a line break, "
                 "say, from pasting it); check it"
             )
-        base_url = (
-            (base_url or os.environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
-        ).rstrip("/")
         headers = {
             "X-API-Key": api_key,
             "x-client-id": __package_name__,
