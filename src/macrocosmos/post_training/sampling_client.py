@@ -8,9 +8,9 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Dict, Generator, NoReturn, Optional
+from typing import Any, Callable, Dict, Generator, NoReturn, Optional
 
-from . import _loop
+from . import _http, _loop
 from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
 from ._http import SAMPLE_TIMEOUT_ENV, Gateway, encode
 from .errors import (
@@ -218,7 +218,11 @@ class SamplingClient:
             raise attempt["error"]
         async with self._in_flight():
             # This wait's start, for the no-progress limit (see `_time_left`).
-            started = time.monotonic()
+            # `.future()` recovering from a network error keeps the clock it had.
+            started = attempt.get("started") if attempt.pop("keep_clock", 0) else None
+            if started is None:
+                started = time.monotonic()
+            attempt["started"] = started
             if attempt["handle"] is None:
                 try:
                     await self._check_size(body)
@@ -236,9 +240,18 @@ class SamplingClient:
                     await self._sleep_until(
                         retry_at, attempt["handle"], started, resending=True
                     )
+                    try:
+                        await self._resend(body, attempt, started)
+                    except _http.OutOfTime:
+                        # Turned away (429, 503) with no time to try again:
+                        # nothing more is sent; the next wait sends it.
+                        attempt["retry_at"] = time.monotonic()
+                        limit = self._gw.sample_timeout_s
+                        raise self._timed_out(
+                            attempt["handle"], started, limit, True
+                        ) from None
                     attempt["retry_at"] = None
                     attempt["retries"] += 1
-                    await self._resend(body, attempt)
                     attempt["replied_at"] = time.monotonic()
                 handle = attempt["handle"]
                 result = await self._poll(attempt, started)
@@ -297,22 +310,33 @@ class SamplingClient:
                 status_code=413,
             )
 
-    async def _send(self, body: Dict[str, Any]) -> str:
+    async def _send(
+        self, body: Dict[str, Any], time_left: Optional[Callable[[], float]] = None
+    ) -> str:
         # Not retried blindly: each send is a paid sampling call. A failed one is
         # sent again only by `_run`, once its result says it failed.
-        reply = await self._gw.arequest("POST", "/sampling", body, idempotent=False)
+        reply = await self._gw.arequest(
+            "POST", "/sampling", body, idempotent=False, time_left=time_left
+        )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             return reply["handle"]
         raise PostTrainingError(
             f"sampling: the gateway's reply has no job handle: {reply!r:.200}"
         )
 
-    async def _resend(self, body: Dict[str, Any], attempt: Dict[str, Any]) -> None:
+    async def _resend(
+        self, body: Dict[str, Any], attempt: Dict[str, Any], started: float
+    ) -> None:
         """Send a failed sample again. If that fails, the sample ends here: the
-        gateway may have taken it anyway, and sending it again could pay twice."""
+        gateway may have taken it anyway, and sending it again could pay twice.
+        Turned away with no time left to try again, it raises `OutOfTime`."""
         handle = attempt["handle"]
+        limit = self._gw.sample_timeout_s
+        time_left = None if limit is None else lambda: self._time_left(started, limit)
         try:
-            attempt["handle"] = await self._send(body)
+            attempt["handle"] = await self._send(body, time_left)
+        except _http.OutOfTime:
+            raise
         except Exception as e:
             # A typed refusal (402 past the pause, 422...) is kept as is; anything
             # that would otherwise be retried (5xx, 429 after its retries) ends as
@@ -503,6 +527,11 @@ class _SampleFuture(APIFuture[SampleResponse]):
             # again and wait for it here, on the caller's loop. The next wait does.
             raise error
         return self.result()  # done: returns at once
+
+    def _recovering(self) -> None:
+        # `.future()` asks again after a network error: the same wait, so the
+        # run it starts keeps this one's no-progress clock.
+        self._attempt["keep_clock"] = True
 
     def _replied_since(self, when: float) -> bool:
         # Its requests are sent from the SDK's loop, not the waiting thread.

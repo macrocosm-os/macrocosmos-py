@@ -143,6 +143,10 @@ class APIFuture(Generic[T]):
                 if now - recovering_since >= HICCUP_PATIENCE_S:
                     raise
                 time.sleep(1.0)
+                self._recovering()
+
+    def _recovering(self) -> None:
+        """Called before `.future()` asks again after a network error."""
 
     def _replied_since(self, when: float) -> bool:
         """Whether the gateway answered this future's wait since `when`. Its

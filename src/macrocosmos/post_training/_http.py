@@ -10,7 +10,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, Generator, Optional
+from typing import Any, Callable, Dict, Generator, Optional
 
 import httpx
 
@@ -18,6 +18,11 @@ from macrocosmos import __package_name__, __version__
 
 from . import _loop
 from .errors import APIConnectionError, PostTrainingError, error_for_status
+
+
+class OutOfTime(Exception):
+    """`arequest` stopped before sending again: its `time_left` ran out."""
+
 
 # When this thread last got a reply from the gateway (a `request` that returned):
 # how `.future()` tells a wait that was talking to the gateway from one that wasn't.
@@ -277,10 +282,12 @@ class Gateway:
         idempotent: bool = True,
         retries: int = _RETRIES,
         pause_on_billing: bool = True,
+        time_left: Optional[Callable[[], float]] = None,
     ) -> Any:
         """`request`, on the SDK's event loop (`_loop`): the same retries and
         credit pause, waited out with `asyncio.sleep`, so cancelling the caller
-        stops it before anything more is sent."""
+        stops it before anything more is sent. With `time_left`, a retry or
+        pause that would end past it raises `OutOfTime` instead of sending again."""
         content, headers, extra = self._prepare(body, None)
         if self._ahttp is None:
             self._ahttp = httpx.AsyncClient(**self._async_args)
@@ -298,6 +305,8 @@ class Gateway:
                         continue
                     step = steps.send(resp)
                 else:
+                    if time_left is not None and step >= time_left():
+                        raise OutOfTime(f"{method} {path}")
                     await asyncio.sleep(step)
                     step = steps.send(None)
         except StopIteration as done:
