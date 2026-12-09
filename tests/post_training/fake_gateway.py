@@ -92,6 +92,9 @@ class FakeGateway:
         # {prompt: [retry-after seconds, ...]}, one per POST, in order.
         self.refuse_prompts: Dict[tuple, List[float]] = {}
         self.held_batches: set = set()
+        # (method, path pattern): the next matching request is handled, then its reply
+        # is lost on the way back, as when the connection drops after the gateway took it.
+        self.lose_reply_next: List[Any] = []
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -146,7 +149,15 @@ class FakeGateway:
         for pattern, verb, fn in self._routes():
             m = re.fullmatch(pattern, path)
             if m and verb == method:
-                return fn(body, *m.groups())
+                response = fn(body, *m.groups())
+                for lost in self.lose_reply_next:
+                    if lost[0] == method and re.fullmatch(lost[1], path):
+                        self.lose_reply_next.remove(lost)
+                        raise httpx.RemoteProtocolError(
+                            "Server disconnected without sending a response.",
+                            request=request,
+                        )
+                return response
         return _err(404, "Not Found")
 
     def _routes(self):
@@ -183,14 +194,21 @@ class FakeGateway:
         return _ok(self.client_config)
 
     def _open(self, body):
+        if "session_id" in body and not self.client_config.get("client_session_id"):
+            return _err(422, "extra fields")  # SessionOpen refuses unknown fields
         if body["base_model"] not in self.models:
             return _err(422, f"base model {body['base_model']} is not registered")
-        sid = f"rls-{next(self._ids):024x}"
+        sid = body.get("session_id") or f"rls-{next(self._ids):024x}"
         req = {
             "max_output_tokens": None,
             "max_lora_rank": None,
             **body["requirements"],
         }
+        if sid in self.sessions:  # the client's id again: the same open, or a 409
+            s = self.sessions[sid]
+            if (s["base_model"], s["requirements"]) != (body["base_model"], req):
+                return _err(409, f"session id {sid} is taken")
+            return _ok(s, 201)
         self.sessions[sid] = {
             "session_id": sid,
             "state": "open",
@@ -413,7 +431,10 @@ class FakeGateway:
             response.headers["retry-after"] = f"{refusals.pop(0):g}"
             return response
         # The gateway's SamplingRequest and SamplePrompt refuse unknown fields.
-        if set(body) - {"session_id", "prompts", "adapter_version"} or any(
+        fields = {"session_id", "prompts", "adapter_version"}
+        if self.client_config.get("client_batch_id"):
+            fields.add("batch_id")
+        if set(body) - fields or any(
             set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]
         ):
             return _err(422, "extra fields")
@@ -422,7 +443,12 @@ class FakeGateway:
             return _err(404, "session not found")
         if s["state"] == "closed":
             return _err(409, "session is closed")
-        handle = f"batch{next(self._ids)}.{len(body['prompts'])}"
+        if body.get("batch_id"):  # the client's id: a resend gets the batch it made
+            handle = f"{body['session_id']}.{body['batch_id']}.{len(body['prompts'])}"
+            if handle in self.jobs:
+                return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
+        else:
+            handle = f"batch{next(self._ids)}.{len(body['prompts'])}"
         first = tuple(body["prompts"][0]["prompt_tokens"])
         if self.hold_next_sample or first in self.hold_prompts:
             self.hold_next_sample = False

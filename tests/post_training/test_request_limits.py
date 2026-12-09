@@ -30,11 +30,15 @@ def test_limits_come_from_the_gateway_read_once():
     assert len(gw.calls("GET", r"/v1/client/config")) == 1
 
 
-def test_the_gateway_is_asked_only_when_a_limit_is_needed():
+def test_the_config_is_read_once_on_the_first_open():
+    # Opening a session asks whether the gateway takes the client's session id; the
+    # limits come back in the same reply, so nothing reads it again.
     gw = FakeGateway()
     with client(gw) as c:
         c.create_lora_training_client(base_model=MODEL).result()
-    assert gw.calls("GET", r"/v1/client/config") == []
+        c.create_lora_training_client(base_model=MODEL).result()
+        assert c._gw.max_request_bytes == 5 << 20
+    assert len(gw.calls("GET", r"/v1/client/config")) == 1
 
 
 def test_options_and_the_environment_override_the_gateway(monkeypatch):

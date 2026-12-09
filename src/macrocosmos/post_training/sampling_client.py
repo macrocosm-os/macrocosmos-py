@@ -5,6 +5,7 @@ import concurrent.futures
 import dataclasses
 import logging
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -226,7 +227,7 @@ class SamplingClient:
             if attempt["handle"] is None:
                 try:
                     await self._check_size(body)
-                    attempt["handle"] = await self._send(body)
+                    attempt["handle"] = await self._send(body, attempt)
                 except Exception as e:
                     # Never sent again: it may have been taken, or was refused for good.
                     attempt["error"] = e
@@ -305,18 +306,39 @@ class SamplingClient:
     async def _send(
         self,
         body: Dict[str, Any],
+        attempt: Dict[str, Any],
         wait: Optional[Callable[[float], Awaitable[None]]] = None,
         ready: Optional[Callable[[], None]] = None,
     ) -> str:
-        # Not retried blindly: each send is a paid sampling call. A failed one is
-        # sent again only by `_run`, once its result says it failed.
+        # Each send is a paid sampling call. When the gateway takes the client's
+        # `batch_id`, each send names its batch (a fresh id, so a resend after a
+        # failed result never lands on the failed one's keys), and a send whose
+        # reply was lost goes again under the same id: the gateway hands back the
+        # same batch, sampled and billed once. The id is kept on the attempt until
+        # a send gets its handle, so one stopped at the sample timeout goes again
+        # under it too. Otherwise it is never sent blindly again: a failed one is
+        # sent again only by `_run`, once its result says so.
+        named = await self._takes_batch_id()
+        if named:
+            batch_id = attempt.setdefault("batch_id", secrets.token_hex(16))
+            body = {**body, "batch_id": batch_id}
         reply = await self._gw.arequest(
-            "POST", "/sampling", body, idempotent=False, wait=wait, ready=ready
+            "POST", "/sampling", body, idempotent=named, wait=wait, ready=ready
         )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
+            attempt.pop("batch_id", None)  # sent: the next send is a new batch
             return reply["handle"]
         raise PostTrainingError(
             f"sampling: the gateway's reply has no job handle: {reply!r:.200}"
+        )
+
+    async def _takes_batch_id(self) -> bool:
+        known = self._gw.known_support("client_batch_id")
+        if known is not None:
+            return known
+        # The config is read once, with a blocking request: off the loop.
+        return await asyncio.get_running_loop().run_in_executor(
+            None, self._gw.supports, "client_batch_id"
         )
 
     async def _resend(
@@ -342,7 +364,7 @@ class SamplingClient:
                 raise self._timed_out(handle, started, limit, True)
 
         try:
-            attempt["handle"] = await self._send(body, wait_out, in_time)
+            attempt["handle"] = await self._send(body, attempt, wait_out, in_time)
         except APITimeoutError:
             raise  # the limit, while turned away: not a failure of the sample
         except Exception as e:

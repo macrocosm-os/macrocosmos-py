@@ -77,6 +77,12 @@ def url_path(path: str) -> str:
 # server's config. The `max_request_bytes=` / `max_inflight_bytes=` client options
 # or the environment variables above override them; 0 turns the in-flight limit off.
 LIMITS = ("max_request_bytes", "max_inflight_bytes")
+# Optional fields a gateway says it takes, in the same config. Each lets the client
+# name what a call creates, so a call whose reply was lost can be sent again and
+# find what the first one made: a sampling batch (`batch_id`), a session
+# (`session_id`). A gateway without them ignores (or refuses) the field, so the
+# client sends it, and retries the call, only when the gateway says it takes it.
+CAPABILITIES = ("client_batch_id", "client_session_id")
 # Room in each request for seq_id, loss_fn and its config.
 _ENVELOPE_BYTES = 512
 
@@ -421,6 +427,20 @@ class Gateway:
         config = self._config
         return None if config is None else config[name]
 
+    def supports(self, name: str) -> bool:
+        """Whether the gateway takes one of the CAPABILITIES. Reads the config
+        once; a gateway whose config can't be read is taken not to, so the
+        call is sent as before rather than failed."""
+        try:
+            return bool(self._client_config()[name])
+        except Exception:  # noqa: BLE001
+            return False
+
+    def known_support(self, name: str) -> Optional[bool]:
+        """`supports`, without asking the gateway: None until the config is read."""
+        config = self._config
+        return None if config is None else bool(config[name])
+
     def _limit(self, name: str) -> int:
         override = self._overrides[name]
         return override if override is not None else self._client_config()[name]
@@ -460,6 +480,8 @@ class Gateway:
                 config["billing_pause_max_s"] = _seconds(
                     reply.get("billing_pause_max_s"), BILLING_PAUSE_MAX_S
                 )
+                for name in CAPABILITIES:  # absent on an older gateway: not taken
+                    config[name] = reply.get(name) is True
                 self._config = config
             return self._config
 
