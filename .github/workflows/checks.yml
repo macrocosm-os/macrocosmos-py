@@ -89,3 +89,10 @@ jobs:
           got="$(/tmp/wheel-check/bin/python -c 'import macrocosmos; print(macrocosmos.__version__)')"
           echo "pyproject: $expected  installed: $got"
           test "$expected" = "$got"
+      - name: Install the wheel allowing pre-releases of every dependency, and import post-training
+        # What `pip install --pre macrocosmos` does: a dependency's pre-release
+        # (httpx 1.0.dev) once broke the import.
+        run: |
+          uv venv /tmp/prerelease-check
+          uv pip install --python /tmp/prerelease-check --prerelease=allow dist/*.whl
+          /tmp/prerelease-check/bin/python -c "import macrocosmos.post_training"

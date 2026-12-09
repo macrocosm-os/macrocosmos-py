@@ -139,8 +139,9 @@ print(response)
 
 Fine-tune LoRA adapters with supervised learning or reinforcement learning on Macrocosmos GPUs. The API is [Tinker's](https://tinker-docs.thinkingmachines.ai/) (checked against Tinker 0.41), so code written for Tinker ports with two changes.
 
+<!-- At 3.2.0 final: change the install line below to `pip install macrocosmos` (IOTA-526). -->
 ```bash
-pip install --pre macrocosmos                    # Python 3.9+; --pre while 3.2 is in beta
+pip install -U "macrocosmos>=3.2.0b4"            # Python 3.9+; the beta, with stable dependencies
 export MACROCOSMOS_POST_TRAINING_API_KEY=...     # from your Macrocosmos organization
 ```
 
