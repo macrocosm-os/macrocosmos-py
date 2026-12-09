@@ -265,3 +265,30 @@ def test_options_without_a_command_show_help(capsys, gw):
     assert main(["--json"]) == 2
     assert "usage: macrocosmos" in capsys.readouterr().err
     assert main([]) == 0
+
+
+# --- models ------------------------------------------------------------------------------
+
+
+def test_model_list(capsys, gw, logged_in):
+    gw.retired_models = ["Qwen/Qwen2-7B"]
+    code, out, _ = cli(capsys, "model", "list")
+    assert code == 0 and out.splitlines()[0].split() == [
+        "MODEL",
+        "STATE",
+        "NEW",
+        "SESSIONS",
+    ]
+    assert "Qwen/Qwen2-7B  retired  no" in out
+    code, out, _ = cli(capsys, "model", "list", "--json")
+    rows = {m["model_id"]: m for m in as_json(out)["models"]}
+    assert (
+        rows["Qwen/Qwen3-8B"]["available"] is True
+        and rows["Qwen/Qwen2-7B"]["available"] is False
+    )
+
+
+def test_model_list_on_a_gateway_without_the_route(capsys, gw, logged_in):
+    gw.base_models_route = False
+    code, out, err = cli(capsys, "model", "list")
+    assert code == 1 and out == "" and "doesn't list its base models" in err

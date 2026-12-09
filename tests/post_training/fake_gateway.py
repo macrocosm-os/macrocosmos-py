@@ -47,6 +47,10 @@ class FakeGateway:
         # forward_backward bodies the trainer turns down (a test sets this).
         self.reject = lambda body: False
         self.models = list(models)
+        self.retired_models: List[
+            str
+        ] = []  # listed by GET /v1/base_models, not openable
+        self.base_models_route = True  # False: a gateway from before the route (404)
         self.polls_until_done = polls_until_done
         self.api_key = api_key
         self.sessions: Dict[str, Dict[str, Any]] = {}
@@ -138,6 +142,7 @@ class FakeGateway:
     def _routes(self):
         return [
             (r"/v1/client/config", "GET", self._client_config),
+            (r"/v1/base_models", "GET", self._base_models),
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
@@ -161,6 +166,18 @@ class FakeGateway:
         ]
 
     # --- sessions --------------------------------------------------------------
+
+    def _base_models(self, _body):
+        if not self.base_models_route:
+            return _err(404, "Not Found")
+        rows = [
+            {"model_id": m, "state": "warm", "available": True} for m in self.models
+        ]
+        rows += [
+            {"model_id": m, "state": "retired", "available": False}
+            for m in self.retired_models
+        ]
+        return _ok(sorted(rows, key=lambda r: r["model_id"]))
 
     def _client_config(self, _body):
         time.sleep(self.config_delay_s)

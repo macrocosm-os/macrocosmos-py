@@ -16,9 +16,11 @@ from .types import (
     CheckpointsListResponse,
     ExternalWeightsUrlsResponse,
     GetInfoResponse,
+    GetServerCapabilitiesResponse,
     GetSessionResponse,
     ListSessionsResponse,
     ModelData,
+    SupportedModel,
     TrainingRun,
 )
 
@@ -189,6 +191,13 @@ class RestClient:
     ) -> NoReturn:
         self.publish_checkpoint_from_tinker_path(*args, **kw)
 
+    def get_server_capabilities(self) -> APIFuture[GetServerCapabilitiesResponse]:
+        """The base models sessions can be opened on (`GET /v1/base_models`).
+        A retired one is listed as neither trainable nor sampleable."""
+        return APIFuture.completed(
+            fetch_capabilities(self._gw), label="get_server_capabilities"
+        )
+
     def get_telemetry(self) -> None:
         """None: this client sends no telemetry."""
         return None
@@ -240,7 +249,6 @@ class RestClient:
     get_billing_usage_async = unsupported_async("billing usage from the SDK")
     get_audit_log = unsupported("the audit log")
     get_audit_log_async = unsupported_async("the audit log")
-    get_server_capabilities = unsupported("listing the base models")
 
     def _get(self, path: str) -> Any:
         return self._gw.request("GET", path)
@@ -280,6 +288,21 @@ def session_id_of(model_id: str) -> Optional[str]:
     if model_id.endswith(MODEL_ID_SUFFIX) and len(model_id) > len(MODEL_ID_SUFFIX):
         return model_id[: -len(MODEL_ID_SUFFIX)]
     return None
+
+
+def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
+    """Tinker's capabilities from the gateway's base models: every model is
+    trainable and sampleable unless retired."""
+    return GetServerCapabilitiesResponse(
+        supported_models=[
+            SupportedModel(
+                model_name=m["model_id"],
+                trainable=bool(m.get("available", True)),
+                sampleable=bool(m.get("available", True)),
+            )
+            for m in gateway.request("GET", "/base_models")
+        ]
+    )
 
 
 def fetch_model_info(gateway: Gateway, model_id: str) -> GetInfoResponse:

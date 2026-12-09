@@ -127,6 +127,11 @@ def build_parser() -> argparse.ArgumentParser:
         auth, "status", commands.auth_status, "which key is used, and whether it works"
     )
 
+    model = group("model", "the base models you can train")
+    command(
+        model, "list", commands.model_list, "list the base models sessions can open on"
+    )
+
     states = ("open", "closed", "all")
     session = group("session", "your sessions (one per training run or sampler)")
     p = command(

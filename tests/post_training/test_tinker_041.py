@@ -88,9 +88,17 @@ def test_api_error_catches_gateway_errors_but_not_unsupported_features(gw, servi
     assert not issubclass(tinker.NotSupportedError, tinker.APIError)
 
 
-def test_get_server_capabilities_says_it_is_not_supported(service):
-    with pytest.raises(tinker.NotSupportedError, match="base_model="):
-        service.get_server_capabilities()
+def test_get_server_capabilities_lists_the_base_models(gw, service):
+    gw.retired_models = ["Qwen/Qwen2-7B"]
+    caps = service.get_server_capabilities()
+    models = {m.model_name: m for m in caps.supported_models}
+    assert set(models) == {"Qwen/Qwen3-4B", "Qwen/Qwen3-8B", "Qwen/Qwen2-7B"}
+    assert models["Qwen/Qwen3-8B"].trainable and models["Qwen/Qwen3-8B"].sampleable
+    assert not models["Qwen/Qwen2-7B"].trainable  # retired: no new sessions
+    assert models["Qwen/Qwen3-8B"].max_context_length is None  # not reported
+    rest = service.create_rest_client().get_server_capabilities().result()
+    assert rest == caps
+    assert asyncio.run(service.get_server_capabilities_async()) == caps
 
 
 # --- optimizers other than Adam are refused, not ignored ----------------------------

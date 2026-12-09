@@ -140,6 +140,32 @@ def _redact(key: Optional[str]) -> Optional[str]:
     return f"{key[:3]}…{key[-4:]}" if len(key) > 10 else "…"
 
 
+# --- models ---------------------------------------------------------------------------
+
+
+def model_list(args: Namespace, out: Output) -> None:
+    from macrocosmos.post_training.errors import NotFoundError
+
+    client = context.make_client(args.base_url)
+    try:
+        models = client._gw.request("GET", "/base_models")
+    except NotFoundError:
+        raise CliError("this gateway doesn't list its base models yet") from None
+    finally:
+        client.close()
+    out.emit(
+        {"models": models},
+        lambda: table(
+            ["MODEL", "STATE", "NEW SESSIONS"],
+            [
+                [m["model_id"], m["state"], "yes" if m.get("available") else "no"]
+                for m in models
+            ],
+            "No base models.",
+        ),
+    )
+
+
 # --- sessions and runs --------------------------------------------------------------
 
 

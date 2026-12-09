@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import atexit
 import threading
-from typing import Any, Dict, List, NoReturn, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 import httpx
 
@@ -13,11 +13,11 @@ from .errors import (
     RequestFailedError,
     refuse_options,
     unsupported,
-    unsupported_async,
 )
 from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
-from .rest_client import RestClient, fetch_model_info, parse_path
+from .rest_client import RestClient, fetch_capabilities, fetch_model_info, parse_path
 from .sampling_client import SamplingClient
+from .types import GetServerCapabilitiesResponse
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
 
 #: The LoRA rank when none is given, as on Tinker.
@@ -223,13 +223,14 @@ class PostTrainingClient:
             _WAITERS, self.create_sampling_client, model_path, base_model, **kw
         )
 
-    def get_server_capabilities(self) -> NoReturn:
-        raise NotSupportedError(
-            "listing the base models isn't supported yet; pass base_model= by name, "
-            'e.g. "Qwen/Qwen3-8B"'
-        )
+    def get_server_capabilities(self) -> GetServerCapabilitiesResponse:
+        """The base models a session can be opened on: each one's `model_name`
+        is a `base_model` for `create_lora_training_client`."""
+        return fetch_capabilities(self._gw)
 
-    get_server_capabilities_async = unsupported_async("listing the base models")
+    async def get_server_capabilities_async(self) -> GetServerCapabilitiesResponse:
+        return await run_in(_WAITERS, self.get_server_capabilities)
+
     copy_weights = unsupported("copying weights between accounts")
     create_custom_loss = unsupported("custom loss functions")
     get_console_url = unsupported("a web console for training runs")

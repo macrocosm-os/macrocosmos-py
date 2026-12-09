@@ -341,6 +341,22 @@ class GetSessionResponse:
 
 
 @dataclass(frozen=True)
+class SupportedModel:
+    """A base model sessions can be opened on. Tinker's fields; the gateway
+    doesn't report a context length."""
+
+    model_name: Optional[str] = None
+    max_context_length: Optional[int] = None
+    trainable: Optional[bool] = None
+    sampleable: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class GetServerCapabilitiesResponse:
+    supported_models: List[SupportedModel]
+
+
+@dataclass(frozen=True)
 class TrainingRun:
     """A model (LoRA) and its newest saves. Tinker's fields, then ours."""
 
