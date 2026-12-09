@@ -1,6 +1,6 @@
 """A complete RL loop on Macrocosmos: sample, score, train, repeat.
 
-    pip install "macrocosmos[post-training]"
+    pip install --pre macrocosmos
     export MACROCOSMOS_POST_TRAINING_API_KEY=...
     export MACROCOSMOS_POST_TRAINING_BASE_URL=...
     python examples/post_training_loop.py

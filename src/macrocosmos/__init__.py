@@ -29,8 +29,8 @@ __all__ = [
 
 
 def __getattr__(name: str):
-    # Post-training needs its extra (`pip install "macrocosmos[post-training]"`), so
-    # it loads on first use: `import macrocosmos` keeps working without it.
+    # Post-training loads on first use, so `import macrocosmos` stays quick for
+    # the other clients.
     if name in ("PostTrainingClient", "post_training"):
         import importlib
 

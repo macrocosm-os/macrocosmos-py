@@ -17,3 +17,15 @@ def test_version_matches_pyproject():
     match = re.search(r'^version = "([^"]+)"', PYPROJECT.read_text(), re.M)
     assert match, "no version in pyproject.toml"
     assert macrocosmos.__version__ == match.group(1)
+
+
+def test_post_training_needs_no_extra():
+    """`pip install macrocosmos` brings everything post-training imports."""
+    from importlib.metadata import requires
+
+    base = {
+        r.split(";")[0].split(">")[0].split("=")[0].strip().lower()
+        for r in requires("macrocosmos") or []
+        if "extra ==" not in r
+    }
+    assert {"httpx", "transformers", "jinja2"} <= base

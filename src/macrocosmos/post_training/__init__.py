@@ -19,15 +19,8 @@ inside `with tinker.ServiceClient() as service_client:` (`ServiceClient` is
 `PostTrainingClient` under Tinker's name). For libraries that import `tinker`
 themselves, such as Tinker's cookbook, call `post_training.compat.install()` first.
 
-Install with `pip install "macrocosmos[post-training]"`.
+Install with `pip install macrocosmos`.
 """
-
-try:
-    import httpx  # noqa: F401
-except ImportError as e:  # pragma: no cover
-    raise ImportError(
-        'macrocosmos.post_training needs its extra: pip install "macrocosmos[post-training]"'
-    ) from e
 
 from . import compat, types
 from .download import download
