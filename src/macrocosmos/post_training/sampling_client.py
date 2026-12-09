@@ -250,6 +250,9 @@ class SamplingClient:
                     )
                     retryable = False
                 else:
+                    # A good sample: the queue is moving, so every wait of this
+                    # sampler starts its clock again. Failed ones don't count.
+                    self._last_progress = time.monotonic()
                     return _response(result)
                 if not retryable or attempt["retries"] >= SAMPLE_RETRIES:
                     tries = (
@@ -322,35 +325,63 @@ class SamplingClient:
             raise failed from (None if definite else e)
 
     async def _poll(self, handle: str) -> Dict[str, Any]:
-        """The one prompt's result, once the gateway has it, within the client's
-        sample timeout (`sample_timeout=`, 2 hours by default; None: no limit)."""
+        """The one prompt's result, once the gateway has it. Gives up when no
+        sample of this sampler has finished for the client's sample timeout
+        (`sample_timeout=`, 2 hours by default; None: no limit) and this one has
+        waited that long too: Tinker's no-progress rule. The limit holds during
+        each GET and its retries as well."""
         started = time.monotonic()
         limit = self._gw.sample_timeout_s
         delay = 0.2
         while True:
-            reply = await self._gw.arequest("GET", f"/sampling/{handle}")
-            now = time.monotonic()
+            get = self._gw.arequest("GET", f"/sampling/{handle}")
+            if limit is None:
+                reply = await get
+            else:
+                left = self._time_left(started, limit)
+                if left <= 0:
+                    get.close()  # never started
+                    raise self._timed_out(handle, started, limit)
+                try:
+                    reply = await asyncio.wait_for(get, timeout=left)
+                except asyncio.TimeoutError as e:
+                    if isinstance(e, APITimeoutError):
+                        raise
+                    if self._time_left(started, limit) <= 0:
+                        raise self._timed_out(handle, started, limit) from None
+                    continue  # a sibling finished meanwhile: keep waiting
             if reply.get("results") is not None:
-                self._last_progress = now  # the queue moved: every wait starts again
                 [result] = reply["results"]
                 return result
-            waited = now - started
+            waited = time.monotonic() - started
             if waited >= SLOW_SAMPLE_NOTICE_S:
                 self._tell_slow(waited)
-            idle = now - max(started, self._last_progress)
-            if limit is not None and idle + delay > limit:
-                # The gateway only says "not finished": it can't tell queued
-                # from generating, so neither can this message.
-                raise APITimeoutError(
-                    f"sampling {handle}: no sample from this sampler has finished in "
-                    f"{idle:.0f}s (the sample timeout is {limit:g}s). The gateway "
-                    "hasn't reported this one finished or failed: it may still be "
-                    "queued for a sampler or generating a long answer. Wait again to "
-                    "keep waiting for it, or raise the limit with sample_timeout= or "
-                    f"{SAMPLE_TIMEOUT_ENV} (0: no limit)."
-                )
-            await asyncio.sleep(delay)
+            pause = delay
+            if limit is not None:
+                left = self._time_left(started, limit)
+                if left <= 0:
+                    raise self._timed_out(handle, started, limit)
+                pause = min(delay, left)
+            await asyncio.sleep(pause)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+    def _time_left(self, started: float, limit: float) -> float:
+        """Seconds until the no-progress limit: from the later of when this wait
+        began and when a sample of this sampler last finished."""
+        return limit - (time.monotonic() - max(started, self._last_progress))
+
+    def _timed_out(self, handle: str, started: float, limit: float) -> APITimeoutError:
+        idle = time.monotonic() - max(started, self._last_progress)
+        # The gateway only says "not finished": it can't tell queued from
+        # generating, so neither can this message.
+        return APITimeoutError(
+            f"sampling {handle}: no sample from this sampler has finished in "
+            f"{idle:.0f}s (the sample timeout is {limit:g}s). The gateway hasn't "
+            "reported this one finished or failed: it may still be queued for a "
+            "sampler or generating a long answer. Wait again to keep waiting for it, "
+            f"or raise the limit with sample_timeout= or {SAMPLE_TIMEOUT_ENV} "
+            "(0: no limit)."
+        )
 
     def _tell_slow(self, waited: float) -> None:
         # The gateway only says "not finished", so this can't tell a busy sampler

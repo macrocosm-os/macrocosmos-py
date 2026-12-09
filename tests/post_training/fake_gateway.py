@@ -83,6 +83,9 @@ class FakeGateway:
         # True: the next sampling batch stays unfinished until release_samples(),
         # as a request at the back of a sampler's queue does.
         self.hold_next_sample = False
+        # Batches whose first prompt is one of these stay unfinished too: a test
+        # holds exactly the request it means, whatever order requests arrive in.
+        self.hold_prompts: set = set()
         self.held_batches: set = set()
         self.transport = httpx.MockTransport(self._handle)
 
@@ -408,7 +411,8 @@ class FakeGateway:
         if s["state"] == "closed":
             return _err(409, "session is closed")
         handle = f"batch{next(self._ids)}.{len(body['prompts'])}"
-        if self.hold_next_sample:
+        first = tuple(body["prompts"][0]["prompt_tokens"])
+        if self.hold_next_sample or first in self.hold_prompts:
             self.hold_next_sample = False
             self.held_batches.add(handle)
         asked = body.get("adapter_version")

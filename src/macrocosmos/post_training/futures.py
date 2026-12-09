@@ -39,6 +39,9 @@ _TRANSIENT = (APITimeoutError, APIConnectionError, InternalServerError, RateLimi
 _HICCUPS = tuple(e for e in _TRANSIENT if e is not APITimeoutError)
 #: How long `.future()` keeps asking again after network errors, in all.
 HICCUP_PATIENCE_S = 1800.0  # the longest default wait, a training job's
+# A wait that ran this long before failing was waiting, not failing to reach the
+# gateway: the recovery budget starts again after it.
+_HEALTHY_WAIT_S = 60.0
 _FUTURE_LOCK = threading.Lock()  # makes each APIFuture's .future() once
 _WAITERS = ThreadPoolExecutor(
     max_workers=128, thread_name_prefix="macrocosmos-post-training"
@@ -125,14 +128,20 @@ class APIFuture(Generic[T]):
 
     def _result_through_hiccups(self) -> T:
         # `.result()` recovers from a network error or a busy gateway when asked
-        # again; this one is asked once, so it asks again itself, for at most
-        # HICCUP_PATIENCE_S in all.
-        give_up = time.monotonic() + HICCUP_PATIENCE_S
+        # again; this one is asked once, so it asks again itself. HICCUP_PATIENCE_S
+        # bounds only the recovering: a healthy wait lasts as long as the operation
+        # itself does (a training job's timeout, a sample's progress clock). A
+        # hiccup after a wait that ran a while starts a new recovery.
+        recovering_since: Optional[float] = None
         while True:
+            began = time.monotonic()
             try:
-                return self.result(max(give_up - time.monotonic(), 0.0))
+                return self.result()
             except _HICCUPS:  # not a timeout: that's the operation's own outcome
-                if time.monotonic() >= give_up:
+                now = time.monotonic()
+                if recovering_since is None or now - began >= _HEALTHY_WAIT_S:
+                    recovering_since = now
+                if now - recovering_since >= HICCUP_PATIENCE_S:
                     raise
                 time.sleep(1.0)
 

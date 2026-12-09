@@ -137,6 +137,15 @@ def test_cancelling_an_awaited_sample_stops_it(gw, sampler):
     assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1  # it stopped polling
 
 
+def sampled_prompts(gw):
+    import json
+
+    return [
+        json.loads(r.content)["prompts"][0]["prompt_tokens"]
+        for r in gw.calls("POST", r"/v1/sampling")
+    ]
+
+
 def sample_polls(gw):
     return {r.url.path for r in gw.calls("GET", r"/v1/sampling/.+")}
 
@@ -242,17 +251,107 @@ def test_a_sample_finishing_at_the_deadline_is_a_timeout_then_its_result(
 # --- the sample timeout: Tinker's no-progress rule ---------------------------------------
 
 
+HELD = [7, 7, 7]  # the prompt of the request a test holds
+
+
+def waiting(future, timeout=10.0):
+    """One wait on `future`, attached now, in a thread: (thread, outcome)."""
+    out = {}
+
+    def wait():
+        try:
+            out["value"] = future.result(timeout=timeout)
+        except BaseException as e:  # noqa: BLE001 - reported to the test
+            out["error"] = e
+        out["at"] = time.monotonic()
+
+    thread = threading.Thread(target=wait, daemon=True)
+    thread.start()
+    return thread, out
+
+
+def siblings_for(sampler, seconds, *, every=0.05):
+    """Sample, one after another, for `seconds`; how many finished and failed."""
+    done = failed = 0
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            sampler.sample([2], num_samples=1).result(timeout=5)
+            done += 1
+        except Exception:  # noqa: BLE001 - a failed sibling, as the test intends
+            failed += 1
+        time.sleep(every)
+    return done, failed
+
+
 def test_a_queued_sample_keeps_waiting_while_the_sampler_finishes_others(gw, sampler):
     sampler._gw.sample_timeout_s = 0.5
-    gw.hold_next_sample = True
-    queued = sampler.sample([1], num_samples=1)  # the back of a long queue
-    start = time.monotonic()
-    while time.monotonic() - start < 1.5:  # three timeouts' worth, the queue moving
-        assert sampler.sample([2], num_samples=1).result(timeout=5).sequences
-        time.sleep(0.1)
+    gw.hold_prompts.add(tuple(HELD))
+    queued = sampler.sample(HELD, num_samples=1)  # the back of a long queue
+    thread, out = waiting(queued)  # attached before any sibling finishes
+    done, _ = siblings_for(sampler, 1.5)  # three timeouts' worth, the queue moving
+    assert done > 5 and thread.is_alive()  # still waiting, not timed out
     gw.release_samples()
-    assert queued.result(timeout=10).sequences  # never timed out
-    assert time.monotonic() - start > 1.5
+    thread.join(10)
+    assert "error" not in out and out["value"].sequences  # that same wait succeeded
+    assert sum(1 for p in sampled_prompts(gw) if p == HELD) == 1
+
+
+def test_failed_samples_dont_count_as_progress(gw, sampler):
+    from macrocosmos import post_training as tinker
+
+    sampler._gw.sample_timeout_s = 0.4
+    gw.hold_prompts.add(tuple(HELD))
+    queued = sampler.sample(HELD, num_samples=1)
+    thread, out = waiting(queued)
+    start = time.monotonic()
+    gw.fail_next_samples = [("bad input", False)] * 1000  # every sibling fails
+    _, failed = siblings_for(sampler, 1.2)
+    thread.join(5)
+    assert failed > 5
+    assert isinstance(out.get("error"), tinker.APITimeoutError)
+    # At the limit, while siblings were still failing: their failures didn't
+    # count as progress (if they had, it would end only after they stopped).
+    assert out["at"] - start < 1.0
+
+
+def test_a_stalled_poll_ends_at_the_limit_and_a_later_wait_carries_on(
+    gw, sampler, monkeypatch
+):
+    import asyncio
+
+    from macrocosmos import post_training as tinker
+
+    sampler._gw.sample_timeout_s = 0.3
+    real = sampler._gw.arequest
+
+    async def stalled(method, path, *args, **kw):
+        if method == "GET" and path.startswith("/sampling/"):
+            await asyncio.sleep(5)  # a poll that hangs (or its retries' backoff)
+        return await real(method, path, *args, **kw)
+
+    monkeypatch.setattr(sampler._gw, "arequest", stalled)
+    future = sampler.sample([1], num_samples=1)
+    start = time.monotonic()
+    with pytest.raises(tinker.APITimeoutError, match="no sample from this sampler"):
+        future.result(timeout=5)
+    assert time.monotonic() - start < 2  # the limit, not the 5 s GET
+    monkeypatch.setattr(sampler._gw, "arequest", real)
+    assert future.result(timeout=5).sequences  # the same sample: not sent twice
+    assert posts(gw) == 1
+
+
+def test_future_follows_the_sample_not_a_fixed_deadline(gw, sampler, monkeypatch):
+    from macrocosmos.post_training import futures
+
+    monkeypatch.setattr(futures, "HICCUP_PATIENCE_S", 0.3)  # the old cap, shortened
+    sampler._gw.sample_timeout_s = None  # no limit
+    gw.hold_prompts.add(tuple(HELD))
+    concurrent_future = sampler.sample(HELD, num_samples=1).future()
+    time.sleep(1.0)  # past the old cap
+    assert not concurrent_future.done()
+    gw.release_samples()
+    assert concurrent_future.result(timeout=10).sequences
 
 
 def test_a_sampler_that_finishes_nothing_times_out_then_carries_on(gw, sampler):
