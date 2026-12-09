@@ -16,6 +16,7 @@ import warnings
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, Generator, Generic, Optional, TypeVar
 
+from . import _http
 from .errors import (
     APIConnectionError,
     APITimeoutError,
@@ -37,11 +38,9 @@ _TRANSIENT = (APITimeoutError, APIConnectionError, InternalServerError, RateLimi
 # Awaited futures wait in these threads. Waiting is mostly sleeping between
 # polls, so a generous pool lets many samples be gathered at once.
 _HICCUPS = tuple(e for e in _TRANSIENT if e is not APITimeoutError)
-#: How long `.future()` keeps asking again after network errors, in all.
+#: How long `.future()` keeps asking again after network errors with no
+#: reply from the gateway in between.
 HICCUP_PATIENCE_S = 1800.0  # the longest default wait, a training job's
-# A wait that ran this long before failing was waiting, not failing to reach the
-# gateway: the recovery budget starts again after it.
-_HEALTHY_WAIT_S = 60.0
 _FUTURE_LOCK = threading.Lock()  # makes each APIFuture's .future() once
 _WAITERS = ThreadPoolExecutor(
     max_workers=128, thread_name_prefix="macrocosmos-post-training"
@@ -129,9 +128,9 @@ class APIFuture(Generic[T]):
     def _result_through_hiccups(self) -> T:
         # `.result()` recovers from a network error or a busy gateway when asked
         # again; this one is asked once, so it asks again itself. HICCUP_PATIENCE_S
-        # bounds only the recovering: a healthy wait lasts as long as the operation
-        # itself does (a training job's timeout, a sample's progress clock). A
-        # hiccup after a wait that ran a while starts a new recovery.
+        # bounds only the recovering: a wait lasts as long as the operation itself
+        # does (a training job's timeout, a sample's progress clock). Recovery
+        # starts again only after the gateway has actually answered.
         recovering_since: Optional[float] = None
         while True:
             began = time.monotonic()
@@ -139,11 +138,16 @@ class APIFuture(Generic[T]):
                 return self.result()
             except _HICCUPS:  # not a timeout: that's the operation's own outcome
                 now = time.monotonic()
-                if recovering_since is None or now - began >= _HEALTHY_WAIT_S:
+                if recovering_since is None or self._replied_since(began):
                     recovering_since = now
                 if now - recovering_since >= HICCUP_PATIENCE_S:
                     raise
                 time.sleep(1.0)
+
+    def _replied_since(self, when: float) -> bool:
+        """Whether the gateway answered this future's wait since `when`. Its
+        requests are sent from the waiting thread."""
+        return _http.last_reply() >= when
 
     def then(self, fn: Callable[[T], U], *, label: str = "") -> "APIFuture[U]":
         """A future of `fn(result)`, resolved when it's asked for."""

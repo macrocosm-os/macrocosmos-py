@@ -19,6 +19,16 @@ from macrocosmos import __package_name__, __version__
 from . import _loop
 from .errors import APIConnectionError, PostTrainingError, error_for_status
 
+# When this thread last got a reply from the gateway (a `request` that returned):
+# how `.future()` tells a wait that was talking to the gateway from one that wasn't.
+_replies = threading.local()
+
+
+def last_reply() -> float:
+    """When this thread's latest `Gateway.request` returned (monotonic clock)."""
+    return getattr(_replies, "at", float("-inf"))
+
+
 logger = logging.getLogger(__name__)
 
 API_KEY_ENV = "MACROCOSMOS_POST_TRAINING_API_KEY"
@@ -255,6 +265,7 @@ class Gateway:
                     time.sleep(step)
                     step = steps.send(None)
         except StopIteration as done:
+            _replies.at = time.monotonic()
             return done.value
 
     async def arequest(

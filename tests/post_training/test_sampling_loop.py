@@ -405,3 +405,67 @@ def test_a_bad_sample_timeout_is_refused(monkeypatch, option, env):
         PostTrainingClient(
             api_key="k", base_url="http://gw.test", sample_timeout=option
         )
+
+
+def test_cancelling_as_a_retryable_failure_arrives_sends_nothing_more(
+    gw, sampler, monkeypatch
+):
+    monkeypatch.setattr(sampling_client, "_RETRY_BACKOFF_S", 0.05)
+    gw.fail_next_samples = [("connection reset", True)]
+    real = sampler._gw.arequest
+
+    async def cancelled_as_it_lands(method, path, *args, **kw):
+        reply = await real(method, path, *args, **kw)
+        if method == "GET" and reply.get("results") is not None:
+            # The caller gives up in the same instant the failure arrives.
+            for task in asyncio.all_tasks():
+                if task.get_coro().__qualname__.endswith("._run"):
+                    task.cancel()
+        return reply
+
+    monkeypatch.setattr(sampler._gw, "arequest", cancelled_as_it_lands)
+    future = sampler.sample([1], num_samples=1)
+    with pytest.raises(Exception, match="cancelled"):
+        future.result(timeout=5)
+    time.sleep(0.5)  # ten backoffs: a resend would have gone out
+    assert posts(gw) == 1
+
+
+def test_a_siblings_progress_doesnt_restart_a_slow_poll(gw, sampler, monkeypatch):
+    sampler._gw.sample_timeout_s = 0.3
+    real = sampler._gw.arequest
+    slow = {"handle": None, "gets": 0}
+
+    async def slow_poll(method, path, *args, **kw):
+        if method == "GET" and path == f"/sampling/{slow['handle']}":
+            slow["gets"] += 1
+            await asyncio.sleep(0.6)  # twice the limit; siblings keep it alive
+        reply = await real(method, path, *args, **kw)
+        if method == "POST" and slow["handle"] is None:
+            slow["handle"] = reply["handle"]
+        return reply
+
+    monkeypatch.setattr(sampler._gw, "arequest", slow_poll)
+    target = sampler.sample([1], num_samples=1)
+    thread, out = waiting(target)
+    done, _ = siblings_for(sampler, 1.2)
+    thread.join(5)
+    assert done > 5
+    assert "error" not in out and out["value"].sequences
+    assert slow["gets"] == 1  # one GET, never cancelled and sent again
+
+
+def test_no_resend_after_the_limit(gw, sampler, monkeypatch):
+    from macrocosmos import post_training as tinker
+
+    sampler._gw.sample_timeout_s = 0.25
+    gw.fail_next_samples = [("connection reset", True)]  # retried after 1 s
+    future = sampler.sample([1], num_samples=1)
+    start = time.monotonic()
+    with pytest.raises(tinker.APITimeoutError, match="due to be sent again"):
+        future.result(timeout=5)
+    assert time.monotonic() - start < 0.8  # the limit, not the 1 s backoff
+    assert posts(gw) == 1  # nothing sent past the limit
+    sampler._gw.sample_timeout_s = None
+    assert future.result(timeout=5).sequences  # waiting again sends it
+    assert posts(gw) == 2

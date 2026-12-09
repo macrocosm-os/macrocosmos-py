@@ -187,3 +187,55 @@ def test_without_the_flag_a_connection_reset_counts_as_retryable(
     ]
     assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
     assert len(gw.calls("POST", r"/v1/sampling")) == 2
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _hiccuping_future(monkeypatch, *, replies):
+    """A future whose every wait fails with a 503 after 100 s; `replies`: the
+    gateway answered during each wait. Gives up for good after 100 waits."""
+    from macrocosmos.post_training import _http, futures
+    from macrocosmos.post_training.errors import InternalServerError, RequestFailedError
+
+    clock = _Clock()
+    monkeypatch.setattr(futures.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(futures.time, "sleep", clock.sleep)
+    waits = []
+
+    def resolve(_timeout):
+        waits.append(clock.now)
+        clock.now += 100.0  # a slow failure: polls or retries for 100 s
+        # This waiting thread's last reply: during this wait, or long ago.
+        _http._replies.at = clock.now - 1.0 if replies else float("-inf")
+        if len(waits) > 100:
+            raise RequestFailedError("gave up")
+        raise InternalServerError("busy", status_code=503)
+
+    return futures.APIFuture(resolve, label="job"), waits
+
+
+def test_future_gives_up_on_failures_with_no_reply_in_between(monkeypatch):
+    from macrocosmos.post_training.errors import InternalServerError
+
+    future, waits = _hiccuping_future(monkeypatch, replies=False)
+    with pytest.raises(InternalServerError):
+        future.future().result(timeout=10)
+    assert len(waits) <= 19  # 30 minutes of 100 s failures
+
+
+def test_future_keeps_going_while_the_gateway_answers(monkeypatch):
+    from macrocosmos.post_training.errors import RequestFailedError
+
+    future, waits = _hiccuping_future(monkeypatch, replies=True)
+    with pytest.raises(RequestFailedError, match="gave up"):
+        future.future().result(timeout=10)
+    assert len(waits) == 101  # well past 30 minutes: each wait had replies
