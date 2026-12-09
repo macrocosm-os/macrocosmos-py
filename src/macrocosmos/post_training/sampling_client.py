@@ -327,6 +327,10 @@ class SamplingClient:
         )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             attempt.pop("batch_id", None)  # sent: the next send is a new batch
+            if named and f".{body['batch_id']}." not in reply["handle"]:
+                # This replica dropped the id (an older build behind the same
+                # address): a resend there would sample and pay twice.
+                self._gw.turn_off("client_batch_id", f"handle {reply['handle']}")
             return reply["handle"]
         raise PostTrainingError(
             f"sampling: the gateway's reply has no job handle: {reply!r:.200}"

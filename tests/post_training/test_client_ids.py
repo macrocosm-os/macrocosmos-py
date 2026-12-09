@@ -91,3 +91,36 @@ def test_an_unreadable_config_means_no_ids_rather_than_no_session(gw, service):
     service.create_lora_training_client(base_model=MODEL).result()
     [body] = _bodies(gw, r"/v1/sessions")
     assert "session_id" not in body
+
+
+def test_a_replica_that_drops_the_batch_id_turns_naming_off(takes_ids, service):
+    gw = takes_ids
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.old_build = True  # the config came from a newer replica than this one
+    sampler.sample([1, 2, 3], num_samples=2).result()
+    gw.old_build = False
+    gw.lose_reply_next.append(("POST", r"/v1/sampling"))
+    with pytest.raises(post_training.APIConnectionError):  # not sent again blindly
+        sampler.sample([1, 2, 3], num_samples=2).result()
+    named, unnamed = _bodies(gw, r"/v1/sampling")
+    assert "batch_id" in named and "batch_id" not in unnamed
+
+
+def test_a_replica_that_refuses_the_session_id_still_opens(takes_ids, service):
+    gw = takes_ids
+    gw.old_build = True
+    service.create_lora_training_client(base_model=MODEL).result()
+    gw.old_build = False
+    service.create_lora_training_client(base_model=MODEL).result()
+    named, plain, later = _bodies(gw, r"/v1/sessions")
+    assert "session_id" in named and "session_id" not in plain
+    assert "session_id" not in later  # off for the rest of this client
+    assert len(gw.sessions) == 2
+
+
+def test_a_config_that_cant_be_read_isnt_asked_for_on_every_open(gw, service):
+    gw.config_status = 503
+    service.create_lora_training_client(base_model=MODEL).result()
+    reads = len(gw.calls("GET", r"/v1/client/config"))
+    service.create_lora_training_client(base_model=MODEL).result()
+    assert len(gw.calls("GET", r"/v1/client/config")) == reads

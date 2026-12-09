@@ -12,6 +12,7 @@ from .errors import (
     NotSupportedError,
     PostTrainingError,
     RequestFailedError,
+    UnprocessableEntityError,
     refuse_options,
     unsupported,
     unsupported_async,
@@ -422,9 +423,20 @@ class PostTrainingClient:
         try:
             # Out of credit fails at once, as on Tinker: only work in a running
             # session pauses until credit is added.
-            session = self._gw.request(
-                "POST", "/sessions", body, idempotent=named, pause_on_billing=False
-            )
+            try:
+                session = self._gw.request(
+                    "POST", "/sessions", body, idempotent=named, pause_on_billing=False
+                )
+            except UnprocessableEntityError as e:
+                if not (named and "session_id" in str(e)):
+                    raise
+                # A replica on an older build refuses the field: open without it,
+                # as before (not retried blindly), and stop sending it.
+                self._gw.turn_off("client_session_id", str(e)[:200])
+                del body["session_id"]
+                session = self._gw.request(
+                    "POST", "/sessions", body, idempotent=False, pause_on_billing=False
+                )
         finally:
             with self._opened:
                 self._opening -= 1

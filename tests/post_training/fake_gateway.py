@@ -95,6 +95,9 @@ class FakeGateway:
         # (method, path pattern): the next matching request is handled, then its reply
         # is lost on the way back, as when the connection drops after the gateway took it.
         self.lose_reply_next: List[Any] = []
+        # True: the replica that answers is an older build than the config said
+        # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
+        self.old_build = False
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -193,9 +196,20 @@ class FakeGateway:
             return _err(self.config_status, self.credit_detail)
         return _ok(self.client_config)
 
+    def _takes(self, capability):
+        return bool(self.client_config.get(capability)) and not self.old_build
+
     def _open(self, body):
-        if "session_id" in body and not self.client_config.get("client_session_id"):
-            return _err(422, "extra fields")  # SessionOpen refuses unknown fields
+        if "session_id" in body and not self._takes("client_session_id"):
+            # SessionOpen refuses unknown fields, as FastAPI words it.
+            detail = [
+                {
+                    "type": "extra_forbidden",
+                    "loc": ["body", "session_id"],
+                    "msg": "Extra inputs are not permitted",
+                }
+            ]
+            return httpx.Response(422, json={"detail": detail})
         if body["base_model"] not in self.models:
             return _err(422, f"base model {body['base_model']} is not registered")
         sid = body.get("session_id") or f"rls-{next(self._ids):024x}"
@@ -430,13 +444,17 @@ class FakeGateway:
             response = _err(429, "too many samples")
             response.headers["retry-after"] = f"{refusals.pop(0):g}"
             return response
-        # The gateway's SamplingRequest and SamplePrompt refuse unknown fields.
-        fields = {"session_id", "prompts", "adapter_version"}
-        if self.client_config.get("client_batch_id"):
-            fields.add("batch_id")
-        if set(body) - fields or any(
-            set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]
-        ):
+        # Strict on other fields, so a misspelt one fails a test (the real
+        # SamplingRequest ignores it; SamplePrompt refuses it).
+        if not self._takes("client_batch_id"):
+            # SamplingRequest ignores fields it doesn't know: the id is dropped.
+            body = {k: v for k, v in body.items() if k != "batch_id"}
+        if set(body) - {
+            "session_id",
+            "prompts",
+            "adapter_version",
+            "batch_id",
+        } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
             return _err(422, "extra fields")
         s = self._session(body["session_id"])
         if s is None:
