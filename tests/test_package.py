@@ -21,10 +21,11 @@ def test_version_matches_pyproject():
 
 def test_post_training_needs_no_extra():
     """`pip install macrocosmos` brings everything post-training imports."""
+    import re
     from importlib.metadata import requires
 
     base = {
-        r.split(";")[0].split(">")[0].split("=")[0].strip().lower()
+        re.match(r"[A-Za-z0-9_.-]+", r).group(0).lower()
         for r in requires("macrocosmos") or []
         if "extra ==" not in r
     }

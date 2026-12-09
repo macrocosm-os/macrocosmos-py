@@ -1,6 +1,6 @@
 """A complete RL loop on Macrocosmos: sample, score, train, repeat.
 
-    pip install --pre macrocosmos
+    pip install -U "macrocosmos>=3.2.0b4"  # at 3.2.0 final: pip install macrocosmos (IOTA-526)
     export MACROCOSMOS_POST_TRAINING_API_KEY=...
     export MACROCOSMOS_POST_TRAINING_BASE_URL=...
     python examples/post_training_loop.py
