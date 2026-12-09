@@ -775,7 +775,7 @@ wheels = [
 
 [[package]]
 name = "macrocosmos"
-version = "3.2.0b4"
+version = "3.2.0b5"
 source = { editable = "." }
 dependencies = [
     { name = "grpcio" },
