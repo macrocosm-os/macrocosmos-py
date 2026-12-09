@@ -17,7 +17,7 @@ Lint, format check and tests must pass before you hand work back. CI (`.github/w
 ## Two halves, different rules
 
 - gRPC clients for Gravity, SN13, Billing and Logger: `src/macrocosmos/*_client.py` and `src/macrocosmos/resources`.
-- `macrocosmos.post_training` (`src/macrocosmos/post_training`): HTTP client for Macrocosmos LoRA post-training (SFT and RL), exposed as `mc.PostTrainingClient`. Needs the `post-training` extra.
+- `macrocosmos.post_training` (`src/macrocosmos/post_training`): HTTP client for Macrocosmos LoRA post-training (SFT and RL), exposed as `mc.PostTrainingClient`.
 - `src/macrocosmos/generated` is protoc output. Don't edit it by hand: change the `.proto` files under `protos/`, run `uv run scripts/build_protos.py`, and commit the protos and the regenerated code together. Ruff skips this folder.
 
 ## Python 3.9
