@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import concurrent.futures
+import os
 import secrets
 import threading
 import time
@@ -66,6 +67,10 @@ class PostTrainingClient:
     default, as Tinker's progress timeout; 0: no limit), or
     `MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S`. `.result(timeout=...)` bounds a
     single wait without giving up on the sample.
+
+    Sessions open in your organization's project `project_id=` (as on Tinker) or
+    `project_name=`, not both; else `MACROCOSMOS_POST_TRAINING_PROJECT_ID` or
+    `..._PROJECT_NAME`; else its Default project.
     """
 
     def __init__(
@@ -79,8 +84,11 @@ class PostTrainingClient:
         max_request_bytes: Optional[int] = None,
         max_inflight_bytes: Optional[int] = None,
         sample_timeout: Optional[float] = None,
-        **_tinker_options: Any,  # user_metadata, project_id, display_name: accepted, unused
+        project_id: Optional[str] = None,
+        project_name: Optional[str] = None,
+        **_tinker_options: Any,  # user_metadata, display_name: accepted, unused
     ) -> None:
+        self._project = _project(project_id, project_name)
         self._gw = Gateway(
             api_key,
             base_url,
@@ -445,7 +453,7 @@ class PostTrainingClient:
             requirements["max_lora_rank"] = lora_rank
         if max_output_tokens is not None:
             requirements["max_output_tokens"] = max_output_tokens
-        body = {"base_model": base_model, "requirements": requirements}
+        body = {"base_model": base_model, "requirements": requirements, **self._project}
         # When the gateway takes the client's `session_id`, the open names its
         # session, so it is retried like any idempotent call: one sent again
         # after a lost reply gets the session the first one opened. Otherwise it
@@ -470,6 +478,12 @@ class PostTrainingClient:
                     "POST", "/sessions", body, idempotent=named, pause_on_billing=False
                 )
             except UnprocessableEntityError as e:
+                if self._project and "extra" in str(e).lower() and "project" in str(e):
+                    raise NotSupportedError(
+                        "this gateway can't open sessions in a project yet; leave "
+                        "project_id/project_name (and their environment variables) "
+                        "unset to use the Default project"
+                    ) from e
                 if not (named and "session_id" in str(e)):
                     raise
                 # A replica on an older build refuses the field: open without it,
@@ -570,3 +584,23 @@ async def _awaited_or_abandoned(future: Any) -> Any:
     except BaseException:
         future._abandon()
         raise
+
+
+def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str, str]:
+    """The session-open fields that choose a project: the arguments, else the
+    environment, else none (the organization's Default). One of id or name."""
+    from ._http import PROJECT_ID_ENV, PROJECT_NAME_ENV
+
+    if project_id is None and project_name is None:
+        project_id = os.environ.get(PROJECT_ID_ENV, "").strip() or None
+        project_name = os.environ.get(PROJECT_NAME_ENV, "").strip() or None
+        where = f"{PROJECT_ID_ENV} and {PROJECT_NAME_ENV} are"
+    else:
+        where = "project_id= and project_name= are"
+    if project_id is not None and project_name is not None:
+        raise ValueError(f"{where} both set: choose a project by id or by name")
+    if project_id is not None:
+        return {"project_id": project_id}
+    if project_name is not None:
+        return {"project_name": project_name}
+    return {}
