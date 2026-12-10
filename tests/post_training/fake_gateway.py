@@ -86,6 +86,9 @@ class FakeGateway:
         # Batches whose first prompt is one of these stay unfinished too: a test
         # holds exactly the request it means, whatever order requests arrive in.
         self.hold_prompts: set = set()
+        # Sampling POSTs to turn away with 429 and Retry-After, by first prompt:
+        # {prompt: [retry-after seconds, ...]}, one per POST, in order.
+        self.refuse_prompts: Dict[tuple, List[float]] = {}
         self.held_batches: set = set()
         self.transport = httpx.MockTransport(self._handle)
 
@@ -400,6 +403,11 @@ class FakeGateway:
 
     def _infer(self, body):
         time.sleep(self.sampling_delay_s)
+        refusals = self.refuse_prompts.get(tuple(body["prompts"][0]["prompt_tokens"]))
+        if refusals:
+            response = _err(429, "too many samples")
+            response.headers["retry-after"] = f"{refusals.pop(0):g}"
+            return response
         # The gateway's SamplingRequest and SamplePrompt refuse unknown fields.
         if set(body) - {"session_id", "prompts", "adapter_version"} or any(
             set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]

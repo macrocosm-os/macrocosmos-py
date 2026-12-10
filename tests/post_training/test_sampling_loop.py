@@ -471,32 +471,72 @@ def test_no_resend_after_the_limit(gw, sampler, monkeypatch):
     assert posts(gw) == 2
 
 
-def test_a_turned_away_resend_isnt_retried_past_the_limit(gw, sampler, monkeypatch):
-    from macrocosmos import post_training as tinker
-    from macrocosmos.post_training import _http
+def sample_posts_of(gw, prompt):
+    """When each sampling POST for `prompt` was answered (monotonic)."""
+    return [t for t, p in gw.sample_post_times if p == tuple(prompt)]
 
+
+def failing_then_refused(gw, monkeypatch, retry_after):
+    """HELD's first result fails (retryable); its resend is turned away once."""
     monkeypatch.setattr(sampling_client, "_RETRY_BACKOFF_S", 0.05)
-    monkeypatch.setattr(_http, "_backoff", lambda attempt: 1.0)  # as Retry-After: 1
+    real = gw._infer
+
+    def infer(body):
+        first = tuple(body["prompts"][0]["prompt_tokens"])
+        gw.sample_post_times.append((time.monotonic(), first))
+        if first == tuple(HELD):
+            tries = len(sample_posts_of(gw, HELD))
+            if tries == 1:  # its own, not a sibling's
+                gw.fail_next_samples = [("connection reset", True)]
+            elif tries == 2:
+                gw.refuse_prompts[first] = [retry_after]  # the resend
+        return real(body)
+
+    gw.sample_post_times = []
+    monkeypatch.setattr(gw, "_infer", infer)
+
+
+def test_a_turned_away_resend_isnt_sent_past_the_limit(gw, sampler, monkeypatch):
+    from macrocosmos import post_training as tinker
+
+    failing_then_refused(gw, monkeypatch, retry_after=1)
     sampler._gw.sample_timeout_s = 0.5
-    gw.fail_next_samples = [("connection reset", True)]
-    real = sampler._gw.arequest
-
-    async def busy_on_resend(method, path, *args, **kw):
-        if method == "POST" and posts(gw) == 1:
-            gw.fail_next(429)  # the resend is turned away
-        return await real(method, path, *args, **kw)
-
-    monkeypatch.setattr(sampler._gw, "arequest", busy_on_resend)
-    future = sampler.sample([1], num_samples=1)
-    start = time.monotonic()
+    future = sampler.sample(HELD, num_samples=1)
     with pytest.raises(tinker.APITimeoutError, match="due to be sent again"):
         future.result(timeout=5)
-    assert time.monotonic() - start < 0.9  # not after a 1 s retry
-    time.sleep(1.2)
-    assert posts(gw) == 2  # the original and the refused resend; nothing after
+    time.sleep(1.0)
+    assert len(sample_posts_of(gw, HELD)) == 2  # the original and the refused one
+    refused_at = sample_posts_of(gw, HELD)[1]
     sampler._gw.sample_timeout_s = None
-    assert future.result(timeout=5).sequences  # waiting again sends it
-    assert posts(gw) == 3
+    assert future.result(timeout=5).sequences  # waiting again sends it...
+    sent = sample_posts_of(gw, HELD)
+    assert len(sent) == 3 and sent[2] - refused_at >= 0.95  # ...after Retry-After
+
+
+def test_an_explicit_wait_keeps_the_gateways_retry_after(gw, sampler, monkeypatch):
+    from macrocosmos import post_training as tinker
+
+    failing_then_refused(gw, monkeypatch, retry_after=2)
+    sampler._gw.sample_timeout_s = 0.4
+    future = sampler.sample(HELD, num_samples=1)
+    with pytest.raises(tinker.APITimeoutError):
+        future.result(timeout=5)
+    refused_at = sample_posts_of(gw, HELD)[1]
+    sampler._gw.sample_timeout_s = None
+    assert future.result(timeout=5).sequences  # at once, it would be 1 ms later
+    assert sample_posts_of(gw, HELD)[2] - refused_at >= 1.95
+
+
+def test_a_turned_away_resend_waits_while_the_queue_moves(gw, sampler, monkeypatch):
+    failing_then_refused(gw, monkeypatch, retry_after=1)
+    sampler._gw.sample_timeout_s = 0.5
+    future = sampler.sample(HELD, num_samples=1)
+    thread, out = waiting(future)
+    done, _ = siblings_for(sampler, 1.6)  # finishing every ~50 ms
+    thread.join(5)
+    assert done > 10
+    assert "error" not in out and out["value"].sequences  # no early timeout
+    assert len(sample_posts_of(gw, HELD)) == 3
 
 
 def test_future_ends_when_nothing_finishes_despite_network_errors(gw, sampler):

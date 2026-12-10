@@ -8,9 +8,9 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Callable, Dict, Generator, NoReturn, Optional
+from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
 
-from . import _http, _loop
+from . import _loop
 from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
 from ._http import SAMPLE_TIMEOUT_ENV, Gateway, encode
 from .errors import (
@@ -235,21 +235,13 @@ class SamplingClient:
             while True:
                 retry_at = attempt.get("retry_at")
                 if retry_at is not None:
-                    # The limit holds through the backoff too: past it, nothing
-                    # is sent; the next wait sends it.
+                    # The limit holds through the backoff and any Retry-After:
+                    # past it, nothing is sent; the next wait sends it, no
+                    # earlier than the gateway allows.
                     await self._sleep_until(
                         retry_at, attempt["handle"], started, resending=True
                     )
-                    try:
-                        await self._resend(body, attempt, started)
-                    except _http.OutOfTime:
-                        # Turned away (429, 503) with no time to try again:
-                        # nothing more is sent; the next wait sends it.
-                        attempt["retry_at"] = time.monotonic()
-                        limit = self._gw.sample_timeout_s
-                        raise self._timed_out(
-                            attempt["handle"], started, limit, True
-                        ) from None
+                    await self._resend(body, attempt, started)
                     attempt["retry_at"] = None
                     attempt["retries"] += 1
                     attempt["replied_at"] = time.monotonic()
@@ -311,12 +303,14 @@ class SamplingClient:
             )
 
     async def _send(
-        self, body: Dict[str, Any], time_left: Optional[Callable[[], float]] = None
+        self,
+        body: Dict[str, Any],
+        wait: Optional[Callable[[float], Awaitable[None]]] = None,
     ) -> str:
         # Not retried blindly: each send is a paid sampling call. A failed one is
         # sent again only by `_run`, once its result says it failed.
         reply = await self._gw.arequest(
-            "POST", "/sampling", body, idempotent=False, time_left=time_left
+            "POST", "/sampling", body, idempotent=False, wait=wait
         )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             return reply["handle"]
@@ -329,14 +323,21 @@ class SamplingClient:
     ) -> None:
         """Send a failed sample again. If that fails, the sample ends here: the
         gateway may have taken it anyway, and sending it again could pay twice.
-        Turned away with no time left to try again, it raises `OutOfTime`."""
+        Turned away (429, 503, a credit pause), it waits as the gateway asks,
+        within the no-progress limit; past the limit it raises the timeout and
+        keeps the gateway's earliest retry time for the next wait."""
         handle = attempt["handle"]
-        limit = self._gw.sample_timeout_s
-        time_left = None if limit is None else lambda: self._time_left(started, limit)
+
+        async def wait_out(seconds: float) -> None:
+            attempt["retry_at"] = time.monotonic() + seconds
+            await self._sleep_until(
+                attempt["retry_at"], handle, started, resending=True
+            )
+
         try:
-            attempt["handle"] = await self._send(body, time_left)
-        except _http.OutOfTime:
-            raise
+            attempt["handle"] = await self._send(body, wait_out)
+        except APITimeoutError:
+            raise  # the limit, while turned away: not a failure of the sample
         except Exception as e:
             # A typed refusal (402 past the pause, 422...) is kept as is; anything
             # that would otherwise be retried (5xx, 429 after its retries) ends as
