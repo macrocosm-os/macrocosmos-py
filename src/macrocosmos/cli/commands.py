@@ -1,4 +1,4 @@
-"""The `macrocosmos` commands. Each one imports the SDK only when it runs."""
+"""The `mc` commands. Each one imports the SDK only when it runs."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ _EPOCH = datetime(
 def version(args: Namespace, out: Output) -> None:
     from macrocosmos import __version__
 
-    out.emit({"version": __version__}, lambda: f"macrocosmos {__version__}")
+    out.emit({"version": __version__}, lambda: f"mc (macrocosmos) {__version__}")
 
 
 # --- auth ---------------------------------------------------------------------------
@@ -126,7 +126,7 @@ def auth_status(args: Namespace, out: Output) -> None:
     )
     if not key:
         raise CliError(
-            "not logged in: run `macrocosmos auth login` or set " + API_KEY_ENV, code=3
+            "not logged in: run `mc auth login` or set " + API_KEY_ENV, code=3
         )
 
 
@@ -138,7 +138,7 @@ def _read_key(out: Output) -> str:
     if _interactive():
         out.note("Paste an API key for your Macrocosmos organization.")
         key = getpass.getpass("API key: ")
-    else:  # piped: printf %s "$KEY" | macrocosmos auth login
+    else:  # piped: printf %s "$KEY" | mc auth login
         key = sys.stdin.readline()
     key = key.strip()
     if not key:
@@ -371,7 +371,7 @@ def checkpoint_info(args: Namespace, out: Output) -> None:
     found = next((c for c in listed if c.tinker_path == args.path.rstrip("/")), None)
     if found is None:
         raise CliError(
-            f"no checkpoint {args.path}: `macrocosmos checkpoint list --run {run_id}` lists them"
+            f"no checkpoint {args.path}: `mc checkpoint list --run {run_id}` lists them"
         )
     out.emit(
         found,

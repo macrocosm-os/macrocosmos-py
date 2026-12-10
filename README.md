@@ -180,21 +180,21 @@ As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches 
 
 ### Command line
 
-The package installs a `macrocosmos` command, like Tinker's `tinker`:
+The package installs an `mc` command, like Tinker's `tinker`:
 
 ```bash
-macrocosmos auth login                  # paste an API key; it's checked, then saved
-macrocosmos run list                    # your training runs, newest first
-macrocosmos run info RUN_ID             # one run, and its newest checkpoint
-macrocosmos checkpoint list --run RUN_ID
-macrocosmos checkpoint download mc://<run>/adapters/rollout-3 -o ./adapter
-macrocosmos session list --state open   # sessions still holding GPUs
+mc auth login                  # paste an API key; it's checked, then saved
+mc run list                    # your training runs, newest first
+mc run info RUN_ID             # one run, and its newest checkpoint
+mc checkpoint list --run RUN_ID
+mc checkpoint download mc://<run>/adapters/rollout-3 -o ./adapter
+mc session list --state open   # sessions still holding GPUs
 ```
 
-- `auth login` saves the key in `~/.macrocosmos/sdk/credentials.json` (readable only by you), for the gateway it was checked against. The Python SDK uses it too, after `api_key=` and `MACROCOSMOS_POST_TRAINING_API_KEY`. In scripts and CI: `printf %s "$KEY" | macrocosmos auth login`.
+- `auth login` saves the key in `~/.macrocosmos/sdk/credentials.json` (readable only by you), for the gateway it was checked against. The Python SDK uses it too, after `api_key=` and `MACROCOSMOS_POST_TRAINING_API_KEY`. In scripts and CI: `printf %s "$KEY" | mc auth login`.
 - Every command takes `--json`: the result goes to stdout as JSON, and messages and errors to stderr.
 - Exit codes: 0 success, 1 error, 2 bad usage, 3 authentication (no key, or a key the gateway refuses), 130 interrupted.
-- `macrocosmos --help` and `macrocosmos <command> --help` list the rest.
+- `mc --help` and `mc <command> --help` list the rest. The same command is also installed as `macrocosmos`, for machines where another `mc` (the MinIO client, Midnight Commander) comes first on the PATH.
 
 ### Migrating from Tinker
 

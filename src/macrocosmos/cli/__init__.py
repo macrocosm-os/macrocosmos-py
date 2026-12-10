@@ -1,1 +1,1 @@
-"""The `macrocosmos` command (`macrocosmos --help`)."""
+"""The `mc` command (`mc --help`), also installed as `macrocosmos`."""

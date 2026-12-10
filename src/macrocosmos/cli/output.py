@@ -1,5 +1,5 @@
 """What the CLI prints: data on stdout (a table, or JSON with --json), messages
-and errors on stderr, so `macrocosmos ... --json | jq` always gets clean JSON."""
+and errors on stderr, so `mc ... --json | jq` always gets clean JSON."""
 
 from __future__ import annotations
 
