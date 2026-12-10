@@ -101,8 +101,10 @@ def test_parallel_samples_share_one_pause_and_one_log_line(gw, trainer, caplog):
     assert len(lines(caplog, "credit is back")) == 1
 
 
-def test_the_pause_ends_at_the_gateways_limit(gw, trainer, caplog):
+def test_the_pause_ends_at_the_gateways_limit(gw, service, caplog):
     gw.client_config["billing_pause_max_s"] = 0.2
+    # Opening reads the gateway's config: the limit is set before.
+    trainer = service.create_lora_training_client(MODEL).result()
     gw.out_of_credit = True
     start = time.monotonic()
     with pytest.raises(tinker.BillingError, match="out of credit"):
@@ -117,9 +119,11 @@ def test_the_pause_ends_at_the_gateways_limit(gw, trainer, caplog):
     assert time.monotonic() - start < 0.1
 
 
-def test_a_later_refusal_starts_a_new_pause(gw, trainer, monkeypatch):
+def test_a_later_refusal_starts_a_new_pause(gw, service, monkeypatch):
     monkeypatch.setattr(_http, "BILLING_QUIET_S", 0.05)
     gw.client_config["billing_pause_max_s"] = 0.1
+    # Opening reads the gateway's config: the limit is set before.
+    trainer = service.create_lora_training_client(MODEL).result()
     gw.out_of_credit = True
     with pytest.raises(tinker.BillingError):
         within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
@@ -130,8 +134,10 @@ def test_a_later_refusal_starts_a_new_pause(gw, trainer, monkeypatch):
     assert time.monotonic() - start >= 0.1
 
 
-def test_a_limit_of_zero_fails_at_once(gw, trainer):
+def test_a_limit_of_zero_fails_at_once(gw, service):
     gw.client_config["billing_pause_max_s"] = 0
+    # Opening reads the gateway's config: the limit is set before.
+    trainer = service.create_lora_training_client(MODEL).result()
     gw.out_of_credit = True
     with pytest.raises(tinker.BillingError):
         within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
@@ -236,9 +242,11 @@ def test_a_short_wait_on_a_paused_resend_times_out_and_a_later_one_carries_on(
     assert within(lambda: future.result()).sequences  # not a cached BillingError
 
 
-def test_any_accepted_write_ends_the_pause(gw, trainer, monkeypatch):
+def test_any_accepted_write_ends_the_pause(gw, service, monkeypatch):
     monkeypatch.setattr(_http, "BILLING_QUIET_S", 60.0)
     gw.client_config["billing_pause_max_s"] = 0.2
+    # Opening reads the gateway's config: the limit is set before.
+    trainer = service.create_lora_training_client(MODEL).result()
     gw.out_of_credit = True
     with pytest.raises(tinker.BillingError):  # the pause runs out
         within(lambda: trainer.forward_backward([datum(4)], "importance_sampling"))
