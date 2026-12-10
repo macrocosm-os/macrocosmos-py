@@ -548,3 +548,39 @@ def test_future_ends_when_nothing_finishes_despite_network_errors(gw, sampler):
     concurrent_future = sampler.sample(HELD, num_samples=1).future()
     with pytest.raises(tinker.APITimeoutError):
         concurrent_future.result(timeout=8)  # the same clock across recoveries
+
+
+def test_a_resend_waiting_for_a_send_slot_isnt_sent_past_the_limit(
+    gw, sampler, monkeypatch
+):
+    from macrocosmos import post_training as tinker
+    from macrocosmos.post_training import _loop
+
+    monkeypatch.setattr(sampling_client, "_RETRY_BACKOFF_S", 0.05)
+    sampler._gw.sample_timeout_s = 0.5
+
+    async def one_slot():
+        return asyncio.Semaphore(1)  # made on the SDK's loop
+
+    slots = _loop.submit(one_slot()).result(5)
+    sampler._gw._asends = slots
+    gw.fail_next_samples = [("connection reset", True)]
+    real = sampler._gw.arequest
+
+    async def busy_when_it_failed(method, path, *args, **kw):
+        reply = await real(method, path, *args, **kw)
+        if method == "GET" and reply.get("results") is not None:
+            # Another request takes the only slot until past the limit.
+            await slots.acquire()
+            asyncio.get_running_loop().call_later(1.0, slots.release)
+        return reply
+
+    monkeypatch.setattr(sampler._gw, "arequest", busy_when_it_failed)
+    future = sampler.sample([1], num_samples=1)
+    with pytest.raises(tinker.APITimeoutError, match="due to be sent again"):
+        future.result(timeout=5)
+    assert posts(gw) == 1  # the slot came free after the limit: nothing sent
+    monkeypatch.setattr(sampler._gw, "arequest", real)
+    sampler._gw.sample_timeout_s = None
+    assert future.result(timeout=5).sequences  # waiting again sends it
+    assert posts(gw) == 2

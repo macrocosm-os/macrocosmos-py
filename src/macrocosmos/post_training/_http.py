@@ -309,12 +309,14 @@ class Gateway:
         retries: int = _RETRIES,
         pause_on_billing: bool = True,
         wait: Optional[Callable[[float], Awaitable[None]]] = None,
+        ready: Optional[Callable[[], None]] = None,
     ) -> Any:
         """`request`, on the SDK's event loop (`_loop`): the same retries and
         credit pause, waited out with `asyncio.sleep`, so cancelling the caller
         stops it before anything more is sent. `wait(seconds)`, if given, waits
         out each retry delay and credit pause instead, and may raise to stop
-        before anything more is sent."""
+        before anything more is sent. `ready()`, if given, runs just before each
+        send, once a send slot is free, and may raise to stop it."""
         content, headers, extra = self._prepare(body, None)
         if self._ahttp is None:
             self._ahttp = httpx.AsyncClient(**self._async_args)
@@ -327,6 +329,8 @@ class Gateway:
                 if step is None:
                     try:
                         async with self._asends:  # no more sends than connections
+                            if ready is not None:
+                                ready()  # after any wait for a slot
                             resp = await self._ahttp.request(
                                 method, url_path(path), content=content, headers=headers
                             )

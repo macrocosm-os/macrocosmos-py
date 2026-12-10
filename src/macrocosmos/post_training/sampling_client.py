@@ -306,11 +306,12 @@ class SamplingClient:
         self,
         body: Dict[str, Any],
         wait: Optional[Callable[[float], Awaitable[None]]] = None,
+        ready: Optional[Callable[[], None]] = None,
     ) -> str:
         # Not retried blindly: each send is a paid sampling call. A failed one is
         # sent again only by `_run`, once its result says it failed.
         reply = await self._gw.arequest(
-            "POST", "/sampling", body, idempotent=False, wait=wait
+            "POST", "/sampling", body, idempotent=False, wait=wait, ready=ready
         )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             return reply["handle"]
@@ -334,8 +335,14 @@ class SamplingClient:
                 attempt["retry_at"], handle, started, resending=True
             )
 
+        def in_time() -> None:
+            # A send slot can come free after the limit: send nothing then.
+            limit = self._gw.sample_timeout_s
+            if limit is not None and self._time_left(started, limit) <= 0:
+                raise self._timed_out(handle, started, limit, True)
+
         try:
-            attempt["handle"] = await self._send(body, wait_out)
+            attempt["handle"] = await self._send(body, wait_out, in_time)
         except APITimeoutError:
             raise  # the limit, while turned away: not a failure of the sample
         except Exception as e:
