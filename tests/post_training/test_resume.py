@@ -83,7 +83,7 @@ def test_load_state_into_the_same_model_rewinds_its_step(gw, service):
     path = trainer.save_state("one").result().path
     train(trainer, 2)
     loaded = trainer.load_state(path).result()
-    assert (loaded.path, loaded.step) == (path, 1)
+    assert loaded.path == path and trainer._step == 1
     train(trainer, 1)
     assert sent(gw, "optim_step")[-1]["at_step"] == 1
 
@@ -92,12 +92,8 @@ def test_a_save_and_a_load_can_be_sent_back_to_back(gw, service):
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     train(trainer, 1)
     saved = trainer.save_state("now")  # not waited on
-    assert (
-        trainer.load_state_with_optimizer(f"mc://{trainer.model_id}/states/now")
-        .result()
-        .step
-        == 1
-    )
+    trainer.load_state_with_optimizer(f"mc://{trainer.model_id}/states/now").result()
+    assert trainer._step == 1
     assert saved.result().path.endswith("/states/now")
 
 
@@ -135,7 +131,8 @@ def test_async_forms(gw, service):
             path
         )
         loaded = await (await trainer.load_state_async(path))
-        return trainer, loaded
+        return trainer, loaded, path
 
-    trainer, loaded = asyncio.run(main())
-    assert loaded.step == 0 and trainer.model_id in gw.trainer
+    trainer, loaded, path = asyncio.run(main())
+    assert loaded.path == path and trainer._step == 0
+    assert trainer.model_id in gw.trainer

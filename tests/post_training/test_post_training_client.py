@@ -69,7 +69,7 @@ def test_calls_can_be_queued_before_waiting(service):
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     fb = trainer.forward_backward([datum(8), datum(8)], loss_fn="importance_sampling")
     step = trainer.optim_step(types.AdamParams())
-    assert step.result().step == 1
+    assert step.result().metrics is not None and trainer._step == 1
     out = fb.result()
     assert len(out.loss_fn_outputs) == 2
     assert out.loss_fn_outputs[0]["logprobs"].tolist() == [-1.0] * 8
@@ -104,7 +104,8 @@ def test_optim_step_replays_the_step_after_a_trainer_restart(gw, service):
     gw.restart_trainer()
     result = trainer.optim_step(types.AdamParams()).result()
 
-    assert result.step == 1
+    assert result.metrics is not None
+    assert gw.trainer[trainer.model_id]["step"] == 1
     assert len(gw.calls("POST", r".+/forward_backward")) == 2  # sent again
     assert len(gw.calls("POST", r".+/optim_step")) == 2
 

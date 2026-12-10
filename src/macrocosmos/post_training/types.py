@@ -257,7 +257,6 @@ class ForwardBackwardOutput:
 @dataclass(frozen=True)
 class OptimStepResponse:
     metrics: Optional[Dict[str, float]] = None
-    step: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -276,8 +275,6 @@ class SaveWeightsResponse:
 class LoadWeightsResponse:
     path: Optional[str] = None
     """The `mc://` state that was loaded."""
-    step: Optional[int] = None
-    """The step the model is at now: the saved state's (not on Tinker's response)."""
 
 
 @dataclass(frozen=True)
