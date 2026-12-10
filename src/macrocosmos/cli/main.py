@@ -1,9 +1,9 @@
-"""`macrocosmos`: the command line for Macrocosmos post-training.
+"""`mc`: the command line for Macrocosmos post-training (also installed as `macrocosmos`).
 
-    macrocosmos auth login                       save an API key (the Python SDK uses it too)
-    macrocosmos run list                         your training runs
-    macrocosmos checkpoint list --run RUN_ID     a run's saved adapters
-    macrocosmos checkpoint download MC_PATH      get an adapter's files
+    mc auth login                      save an API key (the Python SDK uses it too)
+    mc run list                        your training runs
+    mc checkpoint list --run RUN_ID    a run's saved adapters
+    mc checkpoint download MC_PATH     get an adapter's files
 
 Every command takes --json: its result as JSON on stdout, messages on stderr.
 Exit codes: 0 success, 1 error, 2 bad usage, 3 authentication, 130 interrupted.
@@ -33,7 +33,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args.base_url = getattr(args, "base_url", None)
     out = Output(as_json=args.json)
     handler = getattr(args, "handler", None)
-    if handler is None:  # options but no command: `macrocosmos --json`
+    if handler is None:  # options but no command: `mc --json`
         parser.print_help(sys.stderr)
         return 2
     try:
@@ -76,8 +76,8 @@ class _Help(argparse.RawDescriptionHelpFormatter):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    # --json and --base-url work before or after the command (`macrocosmos --json
-    # run list` and `macrocosmos run list --json`): every parser has them, with
+    # --json and --base-url work before or after the command (`mc --json
+    # run list` and `mc run list --json`): every parser has them, with
     # SUPPRESS so a subcommand's default doesn't hide the root's value.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -91,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     parser = argparse.ArgumentParser(
-        prog="macrocosmos",
+        prog="mc",
         description=__doc__,
         formatter_class=_Help,
         parents=[common],

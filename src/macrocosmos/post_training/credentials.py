@@ -1,4 +1,4 @@
-"""API keys saved by `macrocosmos auth login`, read by the SDK and the CLI.
+"""API keys saved by `mc auth login`, read by the SDK and the CLI.
 
 One file, `~/.macrocosmos/sdk/credentials.json` (or `MACROCOSMOS_CREDENTIALS_FILE`),
 a key per gateway URL, so a key saved for one gateway is never sent to another.

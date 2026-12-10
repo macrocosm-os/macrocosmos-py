@@ -136,7 +136,7 @@ class Gateway:
         self._config_lock = threading.Lock()
         self._billing = _BillingPause()
         base_url = resolve_base_url(base_url)
-        # The key: given, else the environment, else saved by `macrocosmos auth
+        # The key: given, else the environment, else saved by `mc auth
         # login` for this gateway (never one saved for another gateway).
         if (api_key or "").strip():
             self.key_source = "argument"
@@ -148,7 +148,7 @@ class Gateway:
         if not api_key:
             raise error_for_status(
                 401,
-                f"No API key: run `macrocosmos auth login`, set {API_KEY_ENV}, "
+                f"No API key: run `mc auth login`, set {API_KEY_ENV}, "
                 "or pass api_key=",
             )
         if not api_key.isprintable() or not api_key.isascii():

@@ -70,7 +70,7 @@ def test_version_in_both_formats(capsys, gw):
     from macrocosmos import __version__
 
     code, out, _ = cli(capsys, "version")
-    assert code == 0 and out.strip() == f"macrocosmos {__version__}"
+    assert code == 0 and out.strip() == f"mc (macrocosmos) {__version__}"
     code, out, _ = cli(capsys, "version", "--json")
     assert as_json(out) == {"version": __version__}
     code, out, _ = cli(capsys, "--json", "version")  # before or after the command
@@ -130,7 +130,7 @@ def test_a_refused_key_is_an_auth_error_and_is_not_saved(capsys, gw, monkeypatch
 
 
 def test_login_takes_the_key_as_an_argument(capsys, gw, monkeypatch):
-    # For scripts and agents: `macrocosmos auth login KEY [--base-url URL]`.
+    # For scripts and agents: `mc auth login KEY [--base-url URL]`.
     code, out, _ = cli(capsys, "auth", "login", "test-key", "--base-url", GW)
     assert code == 0 and "Logged in" in out and "test-key" not in out
     assert credentials.stored_key(GW) == "test-key"
@@ -182,7 +182,7 @@ def test_logout_removes_the_key_and_status_says_so(capsys, gw):
 def test_no_key_is_an_auth_error_that_says_how_to_log_in(capsys, gw):
     code, out, err = cli(capsys, "run", "list")
     assert code == 3 and out == ""
-    assert "macrocosmos auth login" in err
+    assert "mc auth login" in err
 
 
 def test_errors_are_json_on_stderr_with_json(capsys, gw):
@@ -282,7 +282,7 @@ def test_checkpoint_download_checks_and_writes_the_files(
 
 def test_options_without_a_command_show_help(capsys, gw):
     assert main(["--json"]) == 2
-    assert "usage: macrocosmos" in capsys.readouterr().err
+    assert "usage: mc " in capsys.readouterr().err
     assert main([]) == 0
 
 
