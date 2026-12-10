@@ -17,6 +17,7 @@ from ._http import Gateway, encode
 from .errors import (
     APIStatusError,
     APITimeoutError,
+    NotFoundError,
     NotSupportedError,
     PayloadTooLargeError,
     PostTrainingError,
@@ -582,6 +583,9 @@ class TrainingClient:
     def _load_state(
         self, path: str, *, optimizer: bool
     ) -> APIFuture[LoadWeightsResponse]:
+        from .rest_client import parse_state_path
+
+        parse_state_path(path)  # an adapter's path, or a typo, fails here, not on a GPU
         # The model's step becomes the state's, and each optim_step says which step
         # it applies at: so the load is waited on here, and the step taken from it.
         previous = self._last_step
@@ -593,7 +597,16 @@ class TrainingClient:
                     "load_state would drop the gradients of the forward_backward calls "
                     "sent since the last optim_step; call optim_step first"
                 )
-            handle = self._submit("load_state", {"path": path, "optimizer": optimizer})
+            # The gateway's 404 for a state never saved names this model (the
+            # route's), not the path asked for: say the path.
+            try:
+                handle = self._submit(
+                    "load_state", {"path": path, "optimizer": optimizer}
+                )
+            except NotFoundError as e:
+                raise NotFoundError(
+                    f"no saved state at {path} ({e})", status_code=404, body=e.body
+                ) from None
             result = self._wait(handle, None)
             self._step = int(result["step"])
             self._named_saves.clear()  # their step numbers no longer mean these weights

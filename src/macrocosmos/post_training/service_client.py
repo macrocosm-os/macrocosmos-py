@@ -17,7 +17,13 @@ from .errors import (
     unsupported,
 )
 from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
-from .rest_client import RestClient, fetch_capabilities, fetch_model_info, parse_path
+from .rest_client import (
+    RestClient,
+    fetch_capabilities,
+    fetch_model_info,
+    parse_path,
+    parse_state_path,
+)
 from .sampling_client import SamplingClient
 from .types import GetServerCapabilitiesResponse
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
@@ -293,7 +299,7 @@ class PostTrainingClient:
         token: Optional[str],
     ) -> APIFuture[TrainingClient]:
         refuse_options("create_training_client_from_state", weights_access_token=token)
-        source = fetch_model_info(self._gw, parse_path(path)[0])
+        source = fetch_model_info(self._gw, parse_state_path(path))
         trained_on = source.model_data.model_name or source.model_name or ""
         if base_model is not None and base_model != trained_on:
             raise ValueError(
@@ -305,7 +311,15 @@ class PostTrainingClient:
 
         def resolve(timeout: Optional[float]) -> TrainingClient:
             trainer = created.result(timeout)
-            trainer._load_state(path, optimizer=optimizer).result()
+            try:
+                trainer._load_state(path, optimizer=optimizer).result()
+            except _TRANSIENT:
+                raise  # not final: waiting again tries the load again
+            except Exception:
+                # A resume that can't load keeps nothing: close the session it
+                # opened, so it doesn't hold a GPU until the idle timeout.
+                self._release(trainer.session_id)
+                raise
             return trainer
 
         return ClientFuture(resolve, label=f"create_training_client_from_state({path})")

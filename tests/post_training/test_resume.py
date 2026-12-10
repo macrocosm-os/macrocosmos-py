@@ -136,3 +136,38 @@ def test_async_forms(gw, service):
     trainer, loaded, path = asyncio.run(main())
     assert loaded.path == path and trainer._step == 0
     assert trainer.model_id in gw.trainer
+
+
+def open_sessions(gw):
+    return {s for s, v in gw.sessions.items() if v["state"] == "open"}
+
+
+def test_a_failed_resume_closes_the_session_it_opened(gw, service):
+    source = service.create_lora_training_client(base_model=MODEL).result()
+    before = open_sessions(gw)
+    path = f"mc://{source.model_id}/states/missing"
+    with pytest.raises(post_training.NotFoundError, match="states/missing"):
+        service.create_training_client_from_state(path).result()
+    assert open_sessions(gw) == before  # nothing left holding a GPU
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "mc://{m}/adapters/rollout-1",
+        "mc://{m}/states/",
+        "mc://{m}/state/a",
+        "mc://{m}/states/.hidden",
+        "mc://{m}/latest/",
+        "{m}/latest",
+        "mc://{m}",
+    ],
+)
+def test_a_path_that_isnt_a_state_is_refused_before_anything_opens(gw, service, path):
+    source = service.create_lora_training_client(base_model=MODEL).result()
+    opened = len(gw.calls("POST", r"/v1/sessions"))
+    with pytest.raises(ValueError, match="not a saved state's path"):
+        service.create_training_client_from_state(path.format(m=source.model_id))
+    with pytest.raises(ValueError, match="not a saved state's path"):
+        source.load_state(path.format(m=source.model_id))
+    assert len(gw.calls("POST", r"/v1/sessions")) == opened
