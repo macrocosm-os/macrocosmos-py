@@ -157,28 +157,40 @@ def _redact(key: Optional[str]) -> Optional[str]:
 
 def model_list(args: Namespace, out: Output) -> None:
     from macrocosmos.post_training.errors import NotFoundError
+    from macrocosmos.post_training.rest_client import fetch_capabilities
 
     client = context.make_client(args.base_url)
     try:
-        models = client._gw.request("GET", "/base_models")
+        models = fetch_capabilities(client._gw).supported_models
     except NotFoundError:
         raise CliError("this gateway doesn't list its base models yet") from None
     finally:
         client.close()
+    if args.substring is not None:
+        wanted = args.substring.lower()
+        models = [m for m in models if wanted in (m.model_name or "").lower()]
+        if not models:
+            raise CliError(
+                f"no model name contains {args.substring!r}; "
+                "run 'macrocosmos model list' to see every model"
+            )
+    yes_no = {True: "yes", False: "no"}
+    green_red = lambda v: ("green",) if v == "yes" else ("red",)  # noqa: E731
     out.emit(
         {"models": models},
         lambda: table(
-            ["MODEL", "STATE", "NEW SESSIONS"],
+            ["MODEL", "MAX CONTEXT", "TRAINABLE", "SAMPLEABLE"],
             [
-                [m["model_id"], m["state"], "yes" if m.get("available") else "no"]
+                [
+                    m.model_name,
+                    m.max_context_length,
+                    yes_no.get(m.trainable),
+                    yes_no.get(m.sampleable),
+                ]
                 for m in models
             ],
             "No base models.",
-            styles=[
-                CYAN,
-                state_style,
-                lambda v: ("green",) if v == "yes" else ("red",),
-            ],
+            styles=[CYAN, None, green_red, green_red],
             title=count(len(models), "base model"),
         ),
     )

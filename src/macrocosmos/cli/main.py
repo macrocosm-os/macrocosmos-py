@@ -128,8 +128,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     model = group("model", "the base models you can train")
-    command(
+    p = command(
         model, "list", commands.model_list, "list the base models sessions can open on"
+    )
+    p.add_argument(
+        "substring",
+        nargs="?",
+        help="only the models whose name contains it, ignoring case",
     )
 
     states = ("open", "closed", "all")

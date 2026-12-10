@@ -274,20 +274,28 @@ def test_options_without_a_command_show_help(capsys, gw):
 def test_model_list(capsys, gw, logged_in):
     gw.retired_models = ["Qwen/Qwen2-7B"]
     code, out, _ = cli(capsys, "model", "list")
-    assert code == 0 and out.splitlines()[0] == "3 base models"
-    assert out.splitlines()[1].split() == [
-        "MODEL",
-        "STATE",
-        "NEW",
-        "SESSIONS",
-    ]
-    assert "Qwen/Qwen2-7B  retired  no" in out
+    lines = out.splitlines()
+    assert code == 0 and lines[0] == "3 base models"
+    assert lines[1].split() == ["MODEL", "MAX", "CONTEXT", "TRAINABLE", "SAMPLEABLE"]
+    assert lines[2].split() == ["Qwen/Qwen2-7B", "5120", "no", "no"]  # retired
+    assert lines[4].split() == ["Qwen/Qwen3-8B", "5120", "yes", "yes"]
     code, out, _ = cli(capsys, "model", "list", "--json")
-    rows = {m["model_id"]: m for m in as_json(out)["models"]}
-    assert (
-        rows["Qwen/Qwen3-8B"]["available"] is True
-        and rows["Qwen/Qwen2-7B"]["available"] is False
-    )
+    rows = {m["model_name"]: m for m in as_json(out)["models"]}
+    assert rows["Qwen/Qwen3-8B"] == {  # Tinker's SupportedModel fields
+        "model_name": "Qwen/Qwen3-8B",
+        "max_context_length": 5120,
+        "trainable": True,
+        "sampleable": True,
+    }
+    assert rows["Qwen/Qwen2-7B"]["trainable"] is False
+
+
+def test_model_list_by_substring(capsys, gw, logged_in):
+    code, out, _ = cli(capsys, "model", "list", "qwen3-8", "--json")
+    assert code == 0
+    assert [m["model_name"] for m in as_json(out)["models"]] == ["Qwen/Qwen3-8B"]
+    code, out, err = cli(capsys, "model", "list", "llama")
+    assert code == 1 and out == "" and "no model name contains 'llama'" in err
 
 
 def test_model_list_on_a_gateway_without_the_route(capsys, gw, logged_in):

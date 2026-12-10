@@ -194,8 +194,9 @@ class RestClient:
     def get_server_capabilities(self) -> APIFuture[GetServerCapabilitiesResponse]:
         """The base models sessions can be opened on (`GET /v1/base_models`).
         A retired one is listed as neither trainable nor sampleable."""
-        return APIFuture.completed(
-            fetch_capabilities(self._gw), label="get_server_capabilities"
+        return APIFuture(
+            lambda _timeout: fetch_capabilities(self._gw),
+            label="get_server_capabilities",
         )
 
     def get_telemetry(self) -> None:
@@ -292,11 +293,12 @@ def session_id_of(model_id: str) -> Optional[str]:
 
 def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
     """Tinker's capabilities from the gateway's base models: every model is
-    trainable and sampleable unless retired."""
+    trainable and sampleable unless retired; its context length is the samplers'."""
     return GetServerCapabilitiesResponse(
         supported_models=[
             SupportedModel(
                 model_name=m["model_id"],
+                max_context_length=m.get("max_context_length"),
                 trainable=bool(m.get("available", True)),
                 sampleable=bool(m.get("available", True)),
             )

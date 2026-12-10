@@ -95,7 +95,7 @@ def test_get_server_capabilities_lists_the_base_models(gw, service):
     assert set(models) == {"Qwen/Qwen3-4B", "Qwen/Qwen3-8B", "Qwen/Qwen2-7B"}
     assert models["Qwen/Qwen3-8B"].trainable and models["Qwen/Qwen3-8B"].sampleable
     assert not models["Qwen/Qwen2-7B"].trainable  # retired: no new sessions
-    assert models["Qwen/Qwen3-8B"].max_context_length is None  # not reported
+    assert models["Qwen/Qwen3-8B"].max_context_length == 5120  # the samplers'
     rest = service.create_rest_client().get_server_capabilities().result()
     assert rest == caps
     assert asyncio.run(service.get_server_capabilities_async()) == caps

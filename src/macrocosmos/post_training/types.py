@@ -342,8 +342,9 @@ class GetSessionResponse:
 
 @dataclass(frozen=True)
 class SupportedModel:
-    """A base model sessions can be opened on. Tinker's fields; the gateway
-    doesn't report a context length."""
+    """A base model sessions can be opened on, in Tinker's fields.
+    `max_context_length` is prompt plus completion, in tokens: the samplers'
+    limit (None from a gateway that doesn't report it)."""
 
     model_name: Optional[str] = None
     max_context_length: Optional[int] = None

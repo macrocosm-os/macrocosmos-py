@@ -50,6 +50,7 @@ class FakeGateway:
         self.retired_models: List[
             str
         ] = []  # listed by GET /v1/base_models, not openable
+        self.max_context_length = 5120  # the samplers' --max-model-len
         self.base_models_route = True  # False: a gateway from before the route (404)
         self.polls_until_done = polls_until_done
         self.api_key = api_key
@@ -177,6 +178,8 @@ class FakeGateway:
             {"model_id": m, "state": "retired", "available": False}
             for m in self.retired_models
         ]
+        for row in rows:
+            row["max_context_length"] = self.max_context_length
         return _ok(sorted(rows, key=lambda r: r["model_id"]))
 
     def _client_config(self, _body):
