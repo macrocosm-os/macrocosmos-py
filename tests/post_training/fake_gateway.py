@@ -171,13 +171,8 @@ class FakeGateway:
     def _base_models(self, _body):
         if not self.base_models_route:
             return _err(404, "Not Found")
-        rows = [
-            {"model_id": m, "state": "warm", "available": True} for m in self.models
-        ]
-        rows += [
-            {"model_id": m, "state": "retired", "available": False}
-            for m in self.retired_models
-        ]
+        rows = [{"model_id": m, "available": True} for m in self.models]
+        rows += [{"model_id": m, "available": False} for m in self.retired_models]
         for row in rows:
             row["max_context_length"] = self.max_context_length
         return _ok(sorted(rows, key=lambda r: r["model_id"]))
