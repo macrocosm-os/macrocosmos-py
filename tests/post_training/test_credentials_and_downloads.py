@@ -111,3 +111,32 @@ def test_without_hard_links_a_file_written_meanwhile_isnt_overwritten(
         with pytest.raises(FileExistsError):
             download_files(path, str(tmp_path), client=service, overwrite=False)
     assert (tmp_path / "adapter_config.json").read_text() == "theirs"
+
+
+def test_without_hard_links_a_failed_copy_leaves_nothing_behind(
+    gw, tmp_path, monkeypatch
+):
+    import os
+    import shutil
+
+    real_copy = shutil.copyfileobj
+    failures = [OSError(28, "No space left on device")]
+
+    def full_drive_once(src, dst, *args):
+        if failures:
+            dst.write(b"par")  # part of it landed
+            raise failures.pop()
+        return real_copy(src, dst, *args)
+
+    def no_links(src, dst):
+        raise OSError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(shutil, "copyfileobj", full_drive_once)
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        path = trainer.save_weights_for_sampler().result().path
+        with pytest.raises(OSError, match="No space"):
+            download_files(path, str(tmp_path), client=service, overwrite=False)
+        assert list(tmp_path.iterdir()) == []  # nothing half written, no .part
+        assert download_files(path, str(tmp_path), client=service, overwrite=False)
