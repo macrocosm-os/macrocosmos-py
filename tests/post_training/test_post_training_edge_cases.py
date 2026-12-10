@@ -240,3 +240,15 @@ def test_finished_steps_are_freed(gw):
             trainer.optim_step(types.AdamParams()).result()
         gc.collect()
         assert first() is None  # nothing keeps the first step (or its data) alive
+
+
+def test_a_tokenizers_batch_encoding_is_read_as_its_ids():
+    # transformers 5: apply_chat_template(tokenize=True) returns a BatchEncoding, not a
+    # list (IOTA-561). A UserDict, like BatchEncoding: ids, an attention mask, maybe a batch of one.
+    from collections import UserDict
+
+    flat = UserDict(input_ids=[5, 6, 7], attention_mask=[1, 1, 1])
+    batched = UserDict(input_ids=[[5, 6, 7]], attention_mask=[[1, 1, 1]])
+    for encoding in (flat, batched):
+        assert types.ModelInput.from_ints(encoding).to_ints() == [5, 6, 7]
+        assert types.to_ints(encoding) == [5, 6, 7]
