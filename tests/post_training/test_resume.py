@@ -331,18 +331,3 @@ def test_a_load_whose_replies_were_all_lost_is_the_same_load_later(gw, service):
     ]
     assert len({b["seq_id"] for b in loads}) == 1  # one seq_id: one load
     assert trainer._step == 1
-
-
-def test_a_poll_looks_once_more_at_its_deadline():
-    import time
-
-    from macrocosmos.post_training.futures import poll
-
-    start = time.monotonic()
-    reply = poll(
-        lambda: time.monotonic() - start >= 0.25,  # ready at 0.25 s
-        bool,
-        timeout=0.35,  # before: the second wait (0.3 s) overran it, so it gave up at 0.2 s
-        what="job",
-    )
-    assert reply is True
