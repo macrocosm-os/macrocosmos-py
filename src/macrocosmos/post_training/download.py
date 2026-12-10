@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -25,6 +26,21 @@ def download(
     written. Returns `output_dir`. `client` is a `PostTrainingClient`; one is made
     from the environment if not given.
     """
+    download_files(path, output_dir, client=client)
+    return str(output_dir)
+
+
+def download_files(
+    path: str,
+    output_dir: str,
+    *,
+    client: Optional[PostTrainingClient] = None,
+    overwrite: bool = True,
+) -> Dict[str, int]:
+    """`download`, returning each file it wrote and its size: only the adapter's
+    own files, never others already in `output_dir`. With `overwrite=False`, a
+    file that already exists (even one written meanwhile by another process)
+    raises FileExistsError, and nothing of it is replaced."""
     own = client is None
     client = client or PostTrainingClient()
     try:
@@ -53,7 +69,17 @@ def download(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
-        part = out / f".{name}.part"
-        part.write_bytes(data)
-        os.replace(part, out / name)
-    return str(out)
+        # A fresh file of our own (created exclusively: never another download's,
+        # never through a symlink), then committed under its name.
+        fd, part = tempfile.mkstemp(dir=str(out), prefix=f".{name}.", suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            if overwrite:
+                os.replace(part, out / name)
+            else:
+                os.link(part, out / name)  # fails if the name exists: no overwrite
+        finally:
+            if os.path.exists(part):
+                os.unlink(part)
+    return {name: len(data) for name, data in sorted(files.items())}

@@ -47,15 +47,26 @@ def auth_login(args: Namespace, out: Output) -> None:
     from macrocosmos.post_training._http import API_KEY_ENV, resolve_base_url
 
     base_url = resolve_base_url(args.base_url)
-    if credentials.stored_key(base_url) and not args.force:
+    replace = bool(args.force)
+    if credentials.stored_key(base_url) and not replace:
         if not _interactive():
             raise CliError(
                 f"a key is already saved for {base_url}; pass --force to replace it"
             )
-        answer = input(f"A key is already saved for {base_url}. Replace it? [y/N] ")
-        if answer.strip().lower() not in ("y", "yes"):
-            out.note("Kept the saved key.")
+        # On stderr, so `--json` keeps stdout for the result.
+        print(
+            f"A key is already saved for {base_url}. Replace it? [y/N] ",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+        if input().strip().lower() not in ("y", "yes"):
+            out.emit(
+                {"base_url": base_url, "replaced": False},
+                lambda: "Kept the saved key.",
+            )
             return
+        replace = True
     key = (args.api_key or "").strip() or _read_key(out)
     # Checked before anything is saved: a refused key is an authentication error (exit 3).
     client = context.make_client(base_url, api_key=key)
@@ -63,11 +74,16 @@ def auth_login(args: Namespace, out: Output) -> None:
         client._gw.request("GET", "/client/config", retries=1)
     finally:
         client.close()
-    path = credentials.store_key(base_url, key)
+    try:
+        path = credentials.store_key(base_url, key, replace=replace)
+    except credentials.KeyAlreadySaved:
+        raise CliError(
+            f"a key was saved for {base_url} meanwhile; pass --force to replace it"
+        ) from None
     if os.environ.get(API_KEY_ENV, "").strip():
         out.note(f"Note: {API_KEY_ENV} is set, and is used before the saved key.")
     out.emit(
-        {"base_url": base_url, "credentials_file": str(path)},
+        {"base_url": base_url, "credentials_file": str(path), "replaced": replace},
         lambda: f"Logged in to {base_url}. Key saved to {path}; the Python SDK uses it too.",
     )
 
@@ -106,11 +122,19 @@ def auth_status(args: Namespace, out: Output) -> None:
         "credentials_file": str(credentials.credentials_path()),
         "valid": None,
     }
+    refused = False
     if key:
+        from macrocosmos.post_training.errors import (
+            AuthenticationError,
+            PermissionDeniedError,
+        )
+
         client = context.make_client(base_url, api_key=key)
         try:
             client._gw.request("GET", "/client/config", retries=1)
             status["valid"] = True
+        except (AuthenticationError, PermissionDeniedError):
+            status["valid"], refused = False, True
         finally:
             client.close()
     out.emit(
@@ -120,10 +144,19 @@ def auth_status(args: Namespace, out: Output) -> None:
                 ("Gateway", base_url),
                 ("Key", f"{status['key']} (from {source})" if key else "none"),
                 ("Credentials file", status["credentials_file"]),
-                ("Status", "valid" if status["valid"] else "not logged in"),
+                (
+                    "Status",
+                    "valid"
+                    if status["valid"]
+                    else "refused by the gateway"
+                    if refused
+                    else "not logged in",
+                ),
             ]
         ),
     )
+    if refused:
+        raise CliError(f"the {source}'s key was refused: run `mc auth login`", code=3)
     if not key:
         raise CliError(
             "not logged in: run `mc auth login` or set " + API_KEY_ENV, code=3
@@ -140,6 +173,17 @@ def auth_whoami(args: Namespace, out: Output) -> None:
         raise CliError(
             "not logged in: run `mc auth login` or set " + API_KEY_ENV, code=3
         )
+    me = _whoami(base_url, key)
+    orgs = [o for o in me.get("orgs") or [] if isinstance(o, dict)]
+    active = next((o for o in orgs if o.get("org_id") == me.get("active_org_id")), None)
+    _show_whoami(out, me, orgs, active)
+
+
+def _whoami(base_url: str, key: str) -> Dict[str, Any]:
+    """Liquid Compute's `GET /platform/whoami` for the key."""
+    from macrocosmos.post_training._http import check_api_key
+
+    check_api_key(key)  # never into a header it can't go in: errors would show it
     lc_url = context.LC_FOR_GATEWAY.get(base_url)
     if lc_url is None:
         raise CliError(
@@ -148,15 +192,16 @@ def auth_whoami(args: Namespace, out: Output) -> None:
     try:
         resp = context.lc_get(lc_url, "/platform/whoami", key)
     except Exception as e:  # noqa: BLE001 - the network, said in one line
-        raise CliError(f"couldn't reach {lc_url}: {e}") from None
+        # The error's type only: its text could quote the request, key and all.
+        raise CliError(f"couldn't reach {lc_url} ({type(e).__name__})") from None
     if resp.status_code in (401, 403):
         raise CliError("the key was refused: run `mc auth login` again", code=3)
     if not resp.is_success:
         raise CliError(f"whoami failed: {resp.status_code} {resp.text[:200]}")
-    me = resp.json()
-    orgs = [o for o in me.get("orgs") or [] if isinstance(o, dict)]
-    active = next((o for o in orgs if o.get("org_id") == me.get("active_org_id")), None)
+    return resp.json()
 
+
+def _show_whoami(out: Output, me: Dict[str, Any], orgs: List[Any], active: Any) -> None:
     def human() -> str:
         about = fields(
             [
@@ -223,7 +268,8 @@ def session_list(args: Namespace, out: Output) -> None:
     out.emit(
         {"sessions": sessions},
         lambda: table(
-            ["SESSION", "STATE", "BASE MODEL", "TRAINING RUN", "OPENED"],
+            ["SESSION", "STATE", "BASE MODEL", "TRAINING RUN", "OPENED"]
+            + _owner_headers(args),
             [
                 [
                     s["session_id"],
@@ -232,6 +278,7 @@ def session_list(args: Namespace, out: Output) -> None:
                     s["training_run_id"],
                     ago(s["opened_at"]),
                 ]
+                + _owner_cells(args, s)
                 for s in sessions
             ],
             "No sessions.",
@@ -258,7 +305,8 @@ def run_list(args: Namespace, out: Output) -> None:
     out.emit(
         {"runs": runs},
         lambda: table(
-            ["TRAINING RUN", "STATE", "BASE MODEL", "RANK", "OPENED"],
+            ["TRAINING RUN", "STATE", "BASE MODEL", "RANK", "OPENED"]
+            + _owner_headers(args),
             [
                 [
                     r["training_run_id"],
@@ -267,6 +315,7 @@ def run_list(args: Namespace, out: Output) -> None:
                     r["lora_rank"],
                     ago(r["opened_at"]),
                 ]
+                + _owner_cells(args, r)
                 for r in runs
             ],
             "No training runs.",
@@ -292,7 +341,10 @@ def run_info(args: Namespace, out: Output) -> None:
                 ("State", run.state),
                 ("Base model", run.base_model),
                 ("LoRA rank", run.lora_rank),
-                ("Last activity", when(run.last_request_time)),
+                (
+                    "Last save" if run.last_sampler_checkpoint else "Opened",
+                    when(run.last_request_time),
+                ),
                 (
                     "Newest checkpoint",
                     run.last_sampler_checkpoint.tinker_path
@@ -315,10 +367,28 @@ def _sessions(args: Namespace, state: str) -> List[Dict[str, Any]]:
     finally:
         client.close()
     sessions = [_session_row(r) for r in rows]
+    owners = {s["owner_user_id"] for s in sessions}
+    if len(owners) > 1 and not getattr(args, "all_owners", False):
+        # A staff key sees everyone's sessions: list only the caller's.
+        sessions = [s for s in sessions if s["owner_user_id"] == _my_user_id(args)]
     if state != "all":
         sessions = [s for s in sessions if s["state"] == state]
     sessions.sort(key=lambda s: s["opened_at"] or _EPOCH, reverse=True)
     return sessions
+
+
+def _my_user_id(args: Namespace) -> str:
+    from macrocosmos.post_training import credentials
+    from macrocosmos.post_training._http import API_KEY_ENV, resolve_base_url
+
+    base_url = resolve_base_url(args.base_url).rstrip("/")
+    key = os.environ.get(API_KEY_ENV, "").strip() or credentials.stored_key(base_url)
+    if base_url not in context.LC_FOR_GATEWAY or not key:
+        raise CliError(
+            "this key sees several people's sessions (a staff key); pass "
+            "--all-owners to list them all"
+        )
+    return str(_whoami(base_url, key).get("propel_user_id"))
 
 
 def _session_row(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -335,7 +405,19 @@ def _session_row(raw: Dict[str, Any]) -> Dict[str, Any]:
         "max_output_tokens": requirements.get("max_output_tokens"),
         "opened_at": _when(raw.get("opened_at")),
         "closed_at": _when(raw.get("closed_at")),
+        "owner_user_id": raw.get("owner_user_id"),
+        "org_id": raw.get("org_id"),
     }
+
+
+def _owner_headers(args: Namespace) -> List[str]:
+    return ["ORG", "OWNER"] if getattr(args, "all_owners", False) else []
+
+
+def _owner_cells(args: Namespace, row: Dict[str, Any]) -> List[Any]:
+    if not getattr(args, "all_owners", False):
+        return []
+    return [row.get("org_id"), row.get("owner_user_id")]
 
 
 def _run_row(session: Dict[str, Any]) -> Dict[str, Any]:
@@ -347,6 +429,8 @@ def _run_row(session: Dict[str, Any]) -> Dict[str, Any]:
         "lora_rank",
         "opened_at",
         "closed_at",
+        "owner_user_id",
+        "org_id",
     )
     return {k: session[k] for k in keys}
 
@@ -423,15 +507,23 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
 def checkpoint_info(args: Namespace, out: Output) -> None:
     from macrocosmos.post_training.rest_client import parse_path
 
-    run_id, _ = parse_path(args.path)
+    from macrocosmos.post_training.errors import NotFoundError
+    from macrocosmos.post_training.rest_client import _checkpoint
+
+    run_id, checkpoint_id = parse_path(args.path)
     client = context.make_client(args.base_url)
-    try:
-        listed = (
-            client.create_rest_client().list_checkpoints(run_id).result().checkpoints
+    try:  # this one record, not the run's whole list
+        found = _checkpoint(
+            client._gw.request(
+                "GET",
+                f"/models/{quote(run_id, safe='')}/checkpoints/"
+                f"{quote(checkpoint_id, safe='/')}",
+            )
         )
+    except NotFoundError:
+        found = None
     finally:
         client.close()
-    found = next((c for c in listed if c.tinker_path == args.path.rstrip("/")), None)
     if found is None:
         raise CliError(
             f"no checkpoint {args.path}: `mc checkpoint list --run {run_id}` lists them"
@@ -452,7 +544,7 @@ def checkpoint_info(args: Namespace, out: Output) -> None:
 
 
 def checkpoint_download(args: Namespace, out: Output) -> None:
-    from macrocosmos.post_training import download
+    from macrocosmos.post_training.download import download_files
     from macrocosmos.post_training.rest_client import parse_path
 
     run_id, checkpoint_id = parse_path(args.path)
@@ -462,10 +554,16 @@ def checkpoint_download(args: Namespace, out: Output) -> None:
     out.note(f"Downloading {args.path} ...")
     client = context.make_client(args.base_url)
     try:
-        download(args.path, str(target), client=client)
+        written = download_files(
+            args.path, str(target), client=client, overwrite=args.force
+        )
+    except FileExistsError as e:
+        raise CliError(
+            f"{e.filename} appeared while downloading; pass --force to overwrite it"
+        ) from None
     finally:
         client.close()
-    files = sorted((p.name, p.stat().st_size) for p in target.iterdir() if p.is_file())
+    files = list(written.items())  # only this adapter's files, as verified
     out.emit(
         {
             "path": args.path,

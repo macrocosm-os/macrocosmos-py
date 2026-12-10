@@ -35,6 +35,29 @@ DEFAULT_BASE_URL = "https://iota-post-training-gateway.api.macrocosmos.ai"
 API_PREFIX = (os.environ.get(API_PREFIX_ENV) or "/v1").rstrip("/")
 
 
+def check_api_key(api_key: str) -> None:
+    """Refuse a key no HTTP header can carry, without saying the key: an HTTP
+    library's own error would print it whole."""
+    if not api_key.isprintable() or not api_key.isascii():
+        raise PostTrainingError(
+            "The API key has characters a header can't carry (a line break, "
+            "say, from pasting it); check it"
+        )
+
+
+def _check_prefix(prefix: str) -> None:
+    """The prefix is a path on the gateway, never a URL: a saved key is chosen by
+    the gateway's URL, so a request must not go to another host."""
+    if (
+        not prefix.startswith("/")
+        or prefix.startswith("//")
+        or any(c in prefix for c in ":?#\\@")
+    ):
+        raise ValueError(
+            f"{API_PREFIX_ENV} must be a path, such as /v1, not {prefix!r}"
+        )
+
+
 def url_path(path: str) -> str:
     """The gateway path for a route, given relative to the prefix (`/sessions`)."""
     return API_PREFIX + path
@@ -135,6 +158,7 @@ class Gateway:
         self._config: Optional[Dict[str, Any]] = None
         self._config_lock = threading.Lock()
         self._billing = _BillingPause()
+        _check_prefix(API_PREFIX)
         base_url = resolve_base_url(base_url)
         # The key: given, else the environment, else saved by `mc auth
         # login` for this gateway (never one saved for another gateway).
@@ -150,12 +174,7 @@ class Gateway:
                 401,
                 f"No API key: run `mc auth login`, set {API_KEY_ENV}, or pass api_key=",
             )
-        if not api_key.isprintable() or not api_key.isascii():
-            # Said without the key: an HTTP library's error would print it whole.
-            raise PostTrainingError(
-                "The API key has characters a header can't carry (a line break, "
-                "say, from pasting it); check it"
-            )
+        check_api_key(api_key)
         headers = {
             "X-API-Key": api_key,
             "x-client-id": __package_name__,
