@@ -136,8 +136,8 @@ def build_parser() -> argparse.ArgumentParser:
         "api_key",
         nargs="?",
         metavar="API_KEY",
-        help="the key; without it, paste it when asked or pipe it in "
-        "(which keeps it out of your shell history)",
+        help="the key (visible in your shell history and to other local users "
+        "in the process list: prefer pasting it when asked, or piping it in)",
     )
     login.add_argument(
         "--force", action="store_true", help="replace a saved key without asking"
@@ -167,6 +167,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--state", choices=states, default="all")
     p.add_argument("--limit", type=_positive, default=20)
+    p.add_argument(
+        "--all-owners",
+        action="store_true",
+        help="with a staff key: everyone's, not only yours",
+    )
     p = command(session, "info", commands.session_info, "show one session")
     p.add_argument("session_id")
 
@@ -174,6 +179,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = command(run, "list", commands.run_list, "list your training runs, newest first")
     p.add_argument("--state", choices=states, default="all")
     p.add_argument("--limit", type=_positive, default=20)
+    p.add_argument(
+        "--all-owners",
+        action="store_true",
+        help="with a staff key: everyone's, not only yours",
+    )
     p = command(run, "info", commands.run_info, "show one training run")
     p.add_argument("run_id", help="a training run id, or its session id")
 
@@ -193,6 +203,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=10,
         metavar="N",
         help="without --run: how many runs (default 10)",
+    )
+    p.add_argument(
+        "--all-owners",
+        action="store_true",
+        help="with a staff key: everyone's, not only yours",
     )
     p = command(checkpoint, "info", commands.checkpoint_info, "show one saved adapter")
     p.add_argument("path", metavar="MC_PATH")

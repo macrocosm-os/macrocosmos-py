@@ -162,6 +162,7 @@ class FakeGateway:
                 "GET",
                 self._download_urls,
             ),
+            (r"/v1/models/([^/]+)/checkpoints/(.+)", "GET", self._one_checkpoint),
             (r"/v1/sampling", "POST", self._infer),
             (r"/v1/sampling/([^/]+)", "GET", self._job_results),
         ]
@@ -506,6 +507,13 @@ class FakeGateway:
     def _owned_model(self, model_id):
         session = self._session(model_id.rsplit("-m", 1)[0])
         return session if session is not None and session["model"] == model_id else None
+
+    def _one_checkpoint(self, _body, model_id, checkpoint_id):
+        listed = json.loads(self._checkpoints(None, model_id).content)
+        for item in listed.get("checkpoints", []):
+            if item["checkpoint_id"] == checkpoint_id:
+                return _ok(item)
+        return _err(404, "checkpoint not found")
 
     def _checkpoints(self, _body, model_id):
         if self._owned_model(model_id) is None:

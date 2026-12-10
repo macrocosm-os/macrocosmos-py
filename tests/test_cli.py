@@ -327,6 +327,8 @@ def test_model_list_on_a_gateway_without_the_route(capsys, gw, logged_in):
 
 
 def test_colour_only_when_asked_for(capsys, gw, logged_in, trained, monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)  # whatever the shell exports
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
     _, out, _ = cli(capsys, "run", "list")  # not a terminal: plain
     assert "\x1b[" not in out
     monkeypatch.setenv("FORCE_COLOR", "1")
@@ -411,3 +413,104 @@ def test_whoami_sends_the_key_only_to_a_known_liquid_compute(capsys, lc, logged_
     err = capsys.readouterr().err
     assert code == 1 and "isn't one" in err
     assert calls == []  # the key went nowhere
+
+
+# --- review fixes ---------------------------------------------------------------------
+
+
+def test_whoami_never_sends_or_shows_a_key_no_header_can_carry(capsys, lc, monkeypatch):
+    calls, _ = lc
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_API_KEY", "lc_sec\x7fret")
+    code, out, err = cli(capsys, "auth", "whoami", "--json")
+    assert code == 1 and calls == []  # never sent
+    assert "sec" not in out + err and "ret" not in out + err
+
+
+def test_whoami_shows_no_transport_error_text(capsys, lc, logged_in, monkeypatch):
+    def broken(lc_url, path, api_key):
+        raise httpx.ConnectError(f"failed sending {api_key}")
+
+    monkeypatch.setattr(context, "lc_get", broken)
+    code, _, err = cli(capsys, "auth", "whoami")
+    assert code == 1 and "ConnectError" in err and "test-key" not in err
+
+
+def test_login_json_prompt_on_stderr_and_a_json_answer_either_way(
+    capsys, gw, monkeypatch
+):
+    from macrocosmos.cli import commands
+
+    credentials.store_key(GW, "test-key")
+    monkeypatch.setattr(commands, "_interactive", lambda: True)
+    code, out, err = cli(
+        capsys, "auth", "login", "--json", stdin="n\n", monkeypatch=monkeypatch
+    )
+    assert code == 0 and as_json(out) == {"base_url": GW, "replaced": False}
+    assert "Replace it?" in err
+    code, out, _ = cli(
+        capsys,
+        "auth",
+        "login",
+        "--json",
+        stdin="y\ntest-key\n",
+        monkeypatch=monkeypatch,
+    )
+    assert code == 0 and as_json(out)["replaced"] is True
+
+
+def test_login_doesnt_replace_a_key_saved_meanwhile(capsys, gw, monkeypatch):
+    real = credentials.store_key
+
+    def saved_meanwhile(base_url, api_key, *, replace=True):
+        real(base_url, "someone-elses", replace=True)  # another process, first
+        return real(base_url, api_key, replace=replace)
+
+    monkeypatch.setattr(credentials, "store_key", saved_meanwhile)
+    code, _, err = cli(capsys, "auth", "login", "test-key")
+    assert code == 1 and "meanwhile" in err
+    assert credentials.stored_key(GW) == "someone-elses"
+
+
+def test_status_json_says_which_key_was_refused(capsys, gw, monkeypatch):
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_API_KEY", "wrong-key")
+    code, out, err = cli(capsys, "auth", "status", "--json")
+    status = as_json(out)
+    assert code == 3 and status["valid"] is False and status["source"] == "environment"
+    assert "wrong-key" not in out + err
+
+
+def test_checkpoint_info_reads_one_record(capsys, gw, logged_in, trained):
+    _, paths, _ = trained
+    code, out, _ = cli(capsys, "checkpoint", "info", paths[0], "--json")
+    assert code == 0 and as_json(out)["tinker_path"] == paths[0]
+    assert gw.calls("GET", r"/v1/models/[^/]+/checkpoints") == []  # no full list
+
+
+def test_download_lists_only_its_own_files(capsys, gw, logged_in, trained, tmp_path):
+    _, paths, _ = trained
+    (tmp_path / "notes.txt").write_text("mine")
+    code, out, _ = cli(
+        capsys,
+        "checkpoint",
+        "download",
+        paths[0],
+        "-o",
+        str(tmp_path),
+        "--force",
+        "--json",
+    )
+    names = [f["name"] for f in as_json(out)["files"]]
+    assert code == 0 and "notes.txt" not in names and names
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".part")]
+
+
+def test_a_staff_key_lists_its_own_sessions_unless_asked(
+    capsys, gw, logged_in, trained, lc
+):
+    for n, s in enumerate(gw.sessions.values()):
+        s["owner_user_id"] = "user-1" if n == 0 else "someone-else"
+    code, out, _ = cli(capsys, "session", "list", "--json")
+    owners = {s["owner_user_id"] for s in as_json(out)["sessions"]}
+    assert code == 0 and owners == {"user-1"}  # ME's propel_user_id
+    code, out, _ = cli(capsys, "session", "list", "--all-owners")
+    assert code == 0 and "OWNER" in out and "someone-else" in out
