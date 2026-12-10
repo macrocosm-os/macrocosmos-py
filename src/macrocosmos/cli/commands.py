@@ -203,7 +203,14 @@ def _whoami(base_url: str, key: str) -> Dict[str, Any]:
         # The error's type only: its text could quote the request, key and all.
         raise CliError(f"couldn't reach {lc_url} ({type(e).__name__})") from None
     if resp.status_code in (401, 403):
-        raise CliError("the key was refused: run `mc auth login` again", code=3)
+        from macrocosmos.post_training._http import API_KEY_ENV
+
+        fix = (
+            f"replace or unset {API_KEY_ENV}"
+            if os.environ.get(API_KEY_ENV, "").strip()
+            else "run `mc auth login` with a valid key"
+        )
+        raise CliError(f"the key was refused: {fix}", code=3)
     if not resp.is_success:
         raise CliError(f"whoami failed: {resp.status_code} {resp.text[:200]}")
     return resp.json()
@@ -316,11 +323,12 @@ def model_list(args: Namespace, out: Output) -> None:
 
 def session_list(args: Namespace, out: Output) -> None:
     sessions = _sessions(args, args.state)[: args.limit]
+    mixed = _mixed(sessions)
     out.emit(
         {"sessions": sessions},
         lambda: table(
             ["SESSION", "STATE", "BASE MODEL", "TRAINING RUN", "OPENED"]
-            + _owner_headers(sessions),
+            + _owner_headers(mixed),
             [
                 [
                     s["session_id"],
@@ -329,7 +337,7 @@ def session_list(args: Namespace, out: Output) -> None:
                     s["training_run_id"],
                     ago(s["opened_at"]),
                 ]
-                + _owner_cells(sessions, s)
+                + _owner_cells(mixed, s)
                 for s in sessions
             ],
             "No sessions.",
@@ -353,11 +361,12 @@ def session_info(args: Namespace, out: Output) -> None:
 def run_list(args: Namespace, out: Output) -> None:
     runs = [_run_row(s) for s in _sessions(args, args.state) if s["training_run_id"]]
     runs = runs[: args.limit]
+    mixed = _mixed(runs)
     out.emit(
         {"runs": runs},
         lambda: table(
             ["TRAINING RUN", "STATE", "BASE MODEL", "RANK", "OPENED"]
-            + _owner_headers(runs),
+            + _owner_headers(mixed),
             [
                 [
                     r["training_run_id"],
@@ -366,7 +375,7 @@ def run_list(args: Namespace, out: Output) -> None:
                     r["lora_rank"],
                     ago(r["opened_at"]),
                 ]
-                + _owner_cells(runs, r)
+                + _owner_cells(mixed, r)
                 for r in runs
             ],
             "No training runs.",
@@ -460,12 +469,12 @@ def _mixed(rows: List[Dict[str, Any]]) -> bool:
     return len({r.get("owner_user_id") for r in rows}) > 1
 
 
-def _owner_headers(rows: List[Dict[str, Any]]) -> List[str]:
-    return ["ORG", "OWNER"] if _mixed(rows) else []
+def _owner_headers(mixed: bool) -> List[str]:
+    return ["ORG", "OWNER"] if mixed else []
 
 
-def _owner_cells(rows: List[Dict[str, Any]], row: Dict[str, Any]) -> List[Any]:
-    return [row.get("org_id"), row.get("owner_user_id")] if _mixed(rows) else []
+def _owner_cells(mixed: bool, row: Dict[str, Any]) -> List[Any]:
+    return [row.get("org_id"), row.get("owner_user_id")] if mixed else []
 
 
 def _run_row(session: Dict[str, Any]) -> Dict[str, Any]:
@@ -552,10 +561,10 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
     out.emit(
         {"checkpoints": rows, "total": total},
         lambda: table(
-            ["PATH", "SAVED", "SIZE", "EXPIRES"] + _owner_headers(runs),
+            ["PATH", "SAVED", "SIZE", "EXPIRES"] + _owner_headers(mixed),
             [
                 [c.tinker_path, ago(c.time), size(c.size_bytes), ago(c.expires_at)]
-                + _owner_cells(runs, o)
+                + _owner_cells(mixed, o)
                 for c, o in zip(checkpoints, owners)
             ],
             "No checkpoints.",

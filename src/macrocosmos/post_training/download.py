@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Dict, Optional
@@ -86,13 +87,16 @@ def download_files(
 
 
 def _commit_new(part: str, final: Path) -> None:
-    """Move `part` to `final` only if nothing is there: a hard link refuses an
-    existing name; where links aren't supported (exFAT), check, then rename."""
+    """Put `part` at `final` only if nothing is there, even if another process
+    writes it meanwhile: a hard link refuses an existing name; where links aren't
+    supported (exFAT), `final` is created exclusively and filled from `part`."""
     try:
         os.link(part, final)
+        return
     except FileExistsError:
         raise
     except OSError:
-        if final.exists():
-            raise FileExistsError(17, "File exists", str(final)) from None
-        os.replace(part, final)
+        pass
+    fd = os.open(final, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    with os.fdopen(fd, "wb") as dst, open(part, "rb") as src:
+        shutil.copyfileobj(src, dst)
