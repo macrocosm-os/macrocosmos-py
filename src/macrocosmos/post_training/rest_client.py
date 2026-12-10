@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar
 from urllib.parse import quote
 
 from ._http import Gateway
-from .errors import NotSupportedError, unsupported, unsupported_async
+from .errors import APITimeoutError, NotSupportedError, unsupported, unsupported_async
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
     Checkpoint,
@@ -31,10 +32,25 @@ MODEL_ID_SUFFIX = "-m0"  # a session's one model: f"{session_id}-m0"
 
 
 class RestClient:
-    """Made by `PostTrainingClient.create_rest_client()`."""
+    """Made by `PostTrainingClient.create_rest_client()`, or on its own as on
+    Tinker: `RestClient()` takes its key and gateway from `api_key=` /
+    `base_url=`, the environment, or the key `mc auth login` saved."""
 
-    def __init__(self, gateway: Gateway) -> None:
-        self._gw = gateway
+    def __init__(
+        self,
+        gateway: Optional[Gateway] = None,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ) -> None:
+        self._own_gw = gateway is None
+        self._gw = gateway if gateway is not None else Gateway(api_key, base_url)
+
+    def close(self) -> None:
+        """Close a client made on its own; one from a service client is the
+        service client's to close."""
+        if self._own_gw:
+            self._gw.close()
 
     def list_checkpoints(
         self, training_run_id: str
@@ -194,10 +210,19 @@ class RestClient:
     def get_server_capabilities(self) -> APIFuture[GetServerCapabilitiesResponse]:
         """The base models sessions can be opened on (`GET /v1/base_models`).
         A retired one is listed as neither trainable nor sampleable."""
-        return APIFuture(
-            lambda _timeout: fetch_capabilities(self._gw),
-            label="get_server_capabilities",
-        )
+        # Sent now, once; each wait is bounded by its own timeout, and a later
+        # wait gets the same result.
+        sent = _WAITERS.submit(fetch_capabilities, self._gw)
+
+        def wait(timeout: Optional[float]) -> GetServerCapabilitiesResponse:
+            try:
+                return sent.result(timeout)
+            except concurrent.futures.TimeoutError:
+                raise APITimeoutError(
+                    f"get_server_capabilities: not finished after {timeout:g}s"
+                ) from None
+
+        return APIFuture(wait, label="get_server_capabilities")
 
     def get_telemetry(self) -> None:
         """None: this client sends no telemetry."""

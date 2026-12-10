@@ -212,3 +212,46 @@ def test_a_save_of_a_closed_session_is_refused(gw, service, trainer):
     service._close_session(trainer.session_id)
     with pytest.raises(tinker.NotSupportedError, match="open training sessions"):
         service.create_sampling_client(model_path=saved.path)
+
+
+def test_capabilities_honour_the_callers_timeout_and_run_once(gw, service, monkeypatch):
+    import threading
+
+    from macrocosmos.post_training import rest_client
+
+    release, calls = threading.Event(), []
+    real = rest_client.fetch_capabilities
+
+    def slow(gateway):
+        calls.append(1)
+        release.wait(5)
+        return real(gateway)
+
+    monkeypatch.setattr(rest_client, "fetch_capabilities", slow)
+    future = service.create_rest_client().get_server_capabilities()
+    with pytest.raises(tinker.APITimeoutError):
+        future.result(timeout=0.05)
+    release.set()
+    assert future.result(timeout=5).supported_models
+    assert len(calls) == 1  # one request, however many waits
+
+
+def test_a_rest_client_made_on_its_own_as_the_cookbook_does(gw, monkeypatch):
+    # lr_calibration builds `tinker.RestClient()` itself, under compat.install().
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_API_KEY", "test-key")
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_BASE_URL", "http://gw.test")
+    from macrocosmos.post_training import rest_client
+
+    gateway = rest_client.Gateway  # the class RestClient builds
+    real = gateway.__init__
+
+    def on_the_fake(self, *args, **kw):
+        real(self, *args, transport=gw.transport, **kw)
+
+    monkeypatch.setattr(gateway, "__init__", on_the_fake)
+    rest = tinker.RestClient()
+    try:
+        models = rest.get_server_capabilities().result().supported_models
+    finally:
+        rest.close()
+    assert "Qwen/Qwen3-8B" in [m.model_name for m in models]
