@@ -82,6 +82,16 @@ class FakeGateway:
         self.sampling_delay_s = 0.0  # a slow POST /v1/sampling
         # Set: GET /v1/sampling/{handle} waits until it's set (an open poll).
         self.poll_gate: Optional[threading.Event] = None
+        # True: the next sampling batch stays unfinished until release_samples(),
+        # as a request at the back of a sampler's queue does.
+        self.hold_next_sample = False
+        # Batches whose first prompt is one of these stay unfinished too: a test
+        # holds exactly the request it means, whatever order requests arrive in.
+        self.hold_prompts: set = set()
+        # Sampling POSTs to turn away with 429 and Retry-After, by first prompt:
+        # {prompt: [retry-after seconds, ...]}, one per POST, in order.
+        self.refuse_prompts: Dict[tuple, List[float]] = {}
+        self.held_batches: set = set()
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -397,6 +407,11 @@ class FakeGateway:
 
     def _infer(self, body):
         time.sleep(self.sampling_delay_s)
+        refusals = self.refuse_prompts.get(tuple(body["prompts"][0]["prompt_tokens"]))
+        if refusals:
+            response = _err(429, "too many samples")
+            response.headers["retry-after"] = f"{refusals.pop(0):g}"
+            return response
         # The gateway's SamplingRequest and SamplePrompt refuse unknown fields.
         if set(body) - {"session_id", "prompts", "adapter_version"} or any(
             set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]
@@ -408,6 +423,10 @@ class FakeGateway:
         if s["state"] == "closed":
             return _err(409, "session is closed")
         handle = f"batch{next(self._ids)}.{len(body['prompts'])}"
+        first = tuple(body["prompts"][0]["prompt_tokens"])
+        if self.hold_next_sample or first in self.hold_prompts:
+            self.hold_next_sample = False
+            self.held_batches.add(handle)
         asked = body.get("adapter_version")
         if (
             asked is not None
@@ -468,9 +487,14 @@ class FakeGateway:
         self.jobs[handle] = {"polls": 0, "results": results}
         return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
 
+    def release_samples(self) -> None:
+        self.held_batches.clear()
+
     def _job_results(self, _body, handle):
         if self.poll_gate is not None:
             self.poll_gate.wait(10)
+        if handle in self.held_batches:
+            return _ok({"results": None})
         job = self.jobs.get(handle)
         if job is None:
             return _err(404, "batch not found")

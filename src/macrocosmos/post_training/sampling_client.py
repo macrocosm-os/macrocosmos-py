@@ -8,10 +8,11 @@ import re
 import threading
 import time
 import uuid
-from typing import Any, Dict, Generator, NoReturn, Optional
+from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
 
 from . import _loop
-from ._http import Gateway, encode
+from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
+from ._http import SAMPLE_TIMEOUT_ENV, Gateway, encode
 from .errors import (
     APIStatusError,
     APITimeoutError,
@@ -27,10 +28,7 @@ from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
 from .tokenizer import Tokenizer, load_tokenizer
 from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 
-#: How long `.result()` waits for samples when no timeout is given. The first
-#: request in a session also waits for a GPU worker to start.
-DEFAULT_SAMPLE_TIMEOUT_S = 900.0
-#: After this long without results, say once that a sampler GPU may be starting.
+#: After this long without results, say once why it may be slow.
 SLOW_SAMPLE_NOTICE_S = 30.0
 #: How many samples one sampler has in flight at once, as on Tinker; more wait.
 SAMPLE_MAX_IN_FLIGHT = 2000
@@ -75,6 +73,9 @@ class SamplingClient:
         self._tokenizer_id = tokenizer_id or base_model
         self._told_slow = False
         self._limit: Optional[asyncio.Semaphore] = None
+        # When a sample of this sampler last finished: the sample timeout counts
+        # from here, so a queue that's moving never times out (Tinker's rule).
+        self._last_progress = time.monotonic()
 
     def sample(
         self, prompt: Any, num_samples: int = 1, *args: Any, **kw: Any
@@ -216,6 +217,12 @@ class SamplingClient:
         if attempt.get("error") is not None:
             raise attempt["error"]
         async with self._in_flight():
+            # This wait's start, for the no-progress limit (see `_time_left`).
+            # `.future()` recovering from a network error keeps the clock it had.
+            started = attempt.get("started") if attempt.pop("keep_clock", 0) else None
+            if started is None:
+                started = time.monotonic()
+            attempt["started"] = started
             if attempt["handle"] is None:
                 try:
                     await self._check_size(body)
@@ -224,15 +231,22 @@ class SamplingClient:
                     # Never sent again: it may have been taken, or was refused for good.
                     attempt["error"] = e
                     raise
+                attempt["replied_at"] = time.monotonic()
             while True:
                 retry_at = attempt.get("retry_at")
                 if retry_at is not None:
-                    await asyncio.sleep(max(retry_at - time.monotonic(), 0.0))
+                    # The limit holds through the backoff and any Retry-After:
+                    # past it, nothing is sent; the next wait sends it, no
+                    # earlier than the gateway allows.
+                    await self._sleep_until(
+                        retry_at, attempt["handle"], started, resending=True
+                    )
+                    await self._resend(body, attempt, started)
                     attempt["retry_at"] = None
                     attempt["retries"] += 1
-                    await self._resend(body, attempt)
+                    attempt["replied_at"] = time.monotonic()
                 handle = attempt["handle"]
-                result = await self._poll(handle)
+                result = await self._poll(attempt, started)
                 policy_version = result.get("policy_version")
                 if result.get("state") != "done":
                     error, retryable = result.get("error"), _retryable(result)
@@ -249,6 +263,9 @@ class SamplingClient:
                     )
                     retryable = False
                 else:
+                    # A good sample: the queue is moving, so every wait of this
+                    # sampler starts its clock again. Failed ones don't count.
+                    self._last_progress = time.monotonic()
                     return _response(result)
                 if not retryable or attempt["retries"] >= SAMPLE_RETRIES:
                     tries = (
@@ -285,22 +302,49 @@ class SamplingClient:
                 status_code=413,
             )
 
-    async def _send(self, body: Dict[str, Any]) -> str:
+    async def _send(
+        self,
+        body: Dict[str, Any],
+        wait: Optional[Callable[[float], Awaitable[None]]] = None,
+        ready: Optional[Callable[[], None]] = None,
+    ) -> str:
         # Not retried blindly: each send is a paid sampling call. A failed one is
         # sent again only by `_run`, once its result says it failed.
-        reply = await self._gw.arequest("POST", "/sampling", body, idempotent=False)
+        reply = await self._gw.arequest(
+            "POST", "/sampling", body, idempotent=False, wait=wait, ready=ready
+        )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             return reply["handle"]
         raise PostTrainingError(
             f"sampling: the gateway's reply has no job handle: {reply!r:.200}"
         )
 
-    async def _resend(self, body: Dict[str, Any], attempt: Dict[str, Any]) -> None:
+    async def _resend(
+        self, body: Dict[str, Any], attempt: Dict[str, Any], started: float
+    ) -> None:
         """Send a failed sample again. If that fails, the sample ends here: the
-        gateway may have taken it anyway, and sending it again could pay twice."""
+        gateway may have taken it anyway, and sending it again could pay twice.
+        Turned away (429, 503, a credit pause), it waits as the gateway asks,
+        within the no-progress limit; past the limit it raises the timeout and
+        keeps the gateway's earliest retry time for the next wait."""
         handle = attempt["handle"]
+
+        async def wait_out(seconds: float) -> None:
+            attempt["retry_at"] = time.monotonic() + seconds
+            await self._sleep_until(
+                attempt["retry_at"], handle, started, resending=True
+            )
+
+        def in_time() -> None:
+            # A send slot can come free after the limit: send nothing then.
+            limit = self._gw.sample_timeout_s
+            if limit is not None and self._time_left(started, limit) <= 0:
+                raise self._timed_out(handle, started, limit, True)
+
         try:
-            attempt["handle"] = await self._send(body)
+            attempt["handle"] = await self._send(body, wait_out, in_time)
+        except APITimeoutError:
+            raise  # the limit, while turned away: not a failure of the sample
         except Exception as e:
             # A typed refusal (402 past the pause, 422...) is kept as is; anything
             # that would otherwise be retried (5xx, 429 after its retries) ends as
@@ -320,40 +364,105 @@ class SamplingClient:
             attempt["error"] = failed
             raise failed from (None if definite else e)
 
-    async def _poll(self, handle: str) -> Dict[str, Any]:
-        """The one prompt's result, once the gateway has it, within
-        DEFAULT_SAMPLE_TIMEOUT_S."""
-        started = time.monotonic()
+    async def _poll(self, attempt: Dict[str, Any], started: float) -> Dict[str, Any]:
+        """The one prompt's result, once the gateway has it. Gives up when no
+        sample of this sampler has finished for the client's sample timeout
+        (`sample_timeout=`, 2 hours by default; None: no limit) and this one has
+        waited that long too: Tinker's no-progress rule."""
+        handle = attempt["handle"]
         delay = 0.2
         while True:
-            reply = await self._gw.arequest("GET", f"/sampling/{handle}")
+            reply = await self._get_result(handle, started)
+            attempt["replied_at"] = time.monotonic()  # the gateway answered
             if reply.get("results") is not None:
                 [result] = reply["results"]
                 return result
             waited = time.monotonic() - started
             if waited >= SLOW_SAMPLE_NOTICE_S:
                 self._tell_slow(waited)
-            if waited + delay > DEFAULT_SAMPLE_TIMEOUT_S:
-                raise APITimeoutError(
-                    f"sampling {handle}: not finished after "
-                    f"{DEFAULT_SAMPLE_TIMEOUT_S:g}s. No GPU worker has answered session "
-                    f"{self.session_id} yet; the first request in a session waits for "
-                    "one to start. Wait again to keep waiting."
-                )
-            await asyncio.sleep(delay)
+            await self._sleep_until(time.monotonic() + delay, handle, started)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+    async def _get_result(self, handle: str, started: float) -> Dict[str, Any]:
+        """One GET of the result, with its own retries, given up only at the
+        no-progress limit. A sibling finishing moves the limit without
+        restarting the GET (so its retries keep their Retry-After waits), and
+        cancelling the caller cancels it: `asyncio.wait`, unlike `wait_for` on
+        Python < 3.12, never trades a cancellation for a result."""
+        get = self._gw.arequest("GET", f"/sampling/{handle}")
+        limit = self._gw.sample_timeout_s
+        if limit is None:
+            return await get
+        if self._time_left(started, limit) <= 0:
+            get.close()  # never started
+            raise self._timed_out(handle, started, limit)
+        task = asyncio.ensure_future(get)
+        try:
+            while True:
+                await asyncio.wait({task}, timeout=self._time_left(started, limit))
+                if task.done():
+                    return task.result()
+                if self._time_left(started, limit) <= 0:
+                    raise self._timed_out(handle, started, limit)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def _sleep_until(
+        self, until: float, handle: str, started: float, *, resending: bool = False
+    ) -> None:
+        """Sleep until `until`, or raise the no-progress timeout if the limit
+        comes first."""
+        while True:
+            pause = until - time.monotonic()
+            limit = self._gw.sample_timeout_s
+            if limit is not None:
+                left = self._time_left(started, limit)
+                if left <= 0:
+                    raise self._timed_out(handle, started, limit, resending)
+                pause = min(pause, left)  # then check again: a sibling may move it
+            if pause <= 0:
+                return
+            await asyncio.sleep(pause)
+
+    def _time_left(self, started: float, limit: float) -> float:
+        """Seconds until the no-progress limit: from the later of when this wait
+        began and when a sample of this sampler last finished."""
+        return limit - (time.monotonic() - max(started, self._last_progress))
+
+    def _timed_out(
+        self, handle: str, started: float, limit: float, resending: bool = False
+    ) -> APITimeoutError:
+        idle = time.monotonic() - max(started, self._last_progress)
+        # The gateway only says "not finished": it can't tell queued from
+        # generating, so neither can this message.
+        state = (
+            "This one failed on a sampler and is due to be sent again; waiting "
+            "again sends it."
+            if resending
+            else "The gateway hasn't reported this one finished or failed: it may "
+            "still be queued for a sampler or generating a long answer. Wait again "
+            "to keep waiting for it."
+        )
+        return APITimeoutError(
+            f"sampling {handle}: no sample from this sampler has finished in "
+            f"{idle:.0f}s (the sample timeout is {limit:g}s). {state} Raise the "
+            f"limit with sample_timeout= or {SAMPLE_TIMEOUT_ENV} (0: no limit)."
+        )
 
     def _tell_slow(self, waited: float) -> None:
         # The gateway only says "not finished", so this can't tell a busy sampler
         # from one that's starting; say both, once per sampler.
         if not self._told_slow:
             self._told_slow = True
+            limit = self._gw.sample_timeout_s
             logger.warning(
-                "sampling in session %s has waited %.0fs: if no sampler GPU was "
-                "running, starting one takes several minutes. Still waiting, up to "
-                "the timeout.",
+                "sampling in session %s has waited %.0fs: it may be queued behind "
+                "other requests, waiting for a sampler GPU to start (several "
+                "minutes), or generating a long answer. Still waiting, %s.",
                 self.session_id,
                 waited,
+                "with no limit" if limit is None else f"up to {limit:g}s",
             )
 
 
@@ -426,6 +535,15 @@ class _SampleFuture(APIFuture[SampleResponse]):
             # again and wait for it here, on the caller's loop. The next wait does.
             raise error
         return self.result()  # done: returns at once
+
+    def _recovering(self) -> None:
+        # `.future()` asks again after a network error: the same wait, so the
+        # run it starts keeps this one's no-progress clock.
+        self._attempt["keep_clock"] = True
+
+    def _replied_since(self, when: float) -> bool:
+        # Its requests are sent from the SDK's loop, not the waiting thread.
+        return self._attempt.get("replied_at", float("-inf")) >= when
 
     def _still_running(self, timeout: Optional[float]) -> APITimeoutError:
         waited = "" if timeout is None else f" after {timeout:g}s"

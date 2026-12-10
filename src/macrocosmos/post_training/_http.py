@@ -10,7 +10,7 @@ import os
 import re
 import threading
 import time
-from typing import Any, Dict, Generator, Optional
+from typing import Any, Awaitable, Callable, Dict, Generator, Optional
 
 import httpx
 
@@ -19,6 +19,17 @@ from macrocosmos import __package_name__, __version__
 from . import _loop
 from .errors import APIConnectionError, PostTrainingError, error_for_status
 
+
+# When this thread last got a reply from the gateway (a `request` that returned):
+# how `.future()` tells a wait that was talking to the gateway from one that wasn't.
+_replies = threading.local()
+
+
+def last_reply() -> float:
+    """When this thread's latest `Gateway.request` returned (monotonic clock)."""
+    return getattr(_replies, "at", float("-inf"))
+
+
 logger = logging.getLogger(__name__)
 
 API_KEY_ENV = "MACROCOSMOS_POST_TRAINING_API_KEY"
@@ -26,6 +37,16 @@ BASE_URL_ENV = "MACROCOSMOS_POST_TRAINING_BASE_URL"
 API_PREFIX_ENV = "MACROCOSMOS_POST_TRAINING_API_PREFIX"
 MAX_REQUEST_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES"
 MAX_INFLIGHT_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES"
+SAMPLE_TIMEOUT_ENV = "MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S"
+
+#: A sample gives up when no sample from its sampler has finished for this long
+#: (and it has waited this long itself), unless `sample_timeout=` or
+#: MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S say otherwise (0: no limit). Tinker's
+#: rule and number (its RetryConfig.progress_timeout): a sample at the back of a
+#: long queue keeps waiting while the queue moves; only a sampler that finishes
+#: nothing at all is given up on. The gateway fails stuck work sooner itself: a
+#: batch no sampler takes within 30 minutes, or one whose sampler is lost.
+DEFAULT_SAMPLE_TIMEOUT_S = 2 * 3600.0
 
 # Used when neither base_url= nor MACROCOSMOS_POST_TRAINING_BASE_URL is given.
 DEFAULT_BASE_URL = "https://iota-post-training-gateway.api.macrocosmos.ai"
@@ -58,6 +79,31 @@ def url_path(path: str) -> str:
 LIMITS = ("max_request_bytes", "max_inflight_bytes")
 # Room in each request for seq_id, loss_fn and its config.
 _ENVELOPE_BYTES = 512
+
+
+def _sample_timeout(value: Optional[float]) -> Optional[float]:
+    """The sample timeout in seconds: `sample_timeout=`, else the environment,
+    else DEFAULT_SAMPLE_TIMEOUT_S. 0 means no limit (None)."""
+    if value is None:
+        raw = os.environ.get(SAMPLE_TIMEOUT_ENV, "").strip()
+        if not raw:
+            return DEFAULT_SAMPLE_TIMEOUT_S
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(
+                f"{SAMPLE_TIMEOUT_ENV} must be a number of seconds (0: no limit), got {raw!r}"
+            ) from None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+    ):
+        raise ValueError(
+            f"sample_timeout must be a number of seconds >= 0 (0: no limit), got {value!r}"
+        )
+    return None if value == 0 else float(value)
 
 
 def _override(value: Optional[int], env: str) -> Optional[int]:
@@ -130,7 +176,10 @@ class Gateway:
         transport: Optional[httpx.BaseTransport] = None,
         max_request_bytes: Optional[int] = None,
         max_inflight_bytes: Optional[int] = None,
+        sample_timeout: Optional[float] = None,
     ) -> None:
+        #: How long a sample waits for its result, in seconds; None: no limit.
+        self.sample_timeout_s = _sample_timeout(sample_timeout)
         self._overrides = {
             "max_request_bytes": _override(max_request_bytes, MAX_REQUEST_BYTES_ENV),
             "max_inflight_bytes": _override(max_inflight_bytes, MAX_INFLIGHT_BYTES_ENV),
@@ -247,6 +296,7 @@ class Gateway:
                     time.sleep(step)
                     step = steps.send(None)
         except StopIteration as done:
+            _replies.at = time.monotonic()
             return done.value
 
     async def arequest(
@@ -258,10 +308,15 @@ class Gateway:
         idempotent: bool = True,
         retries: int = _RETRIES,
         pause_on_billing: bool = True,
+        wait: Optional[Callable[[float], Awaitable[None]]] = None,
+        ready: Optional[Callable[[], None]] = None,
     ) -> Any:
         """`request`, on the SDK's event loop (`_loop`): the same retries and
         credit pause, waited out with `asyncio.sleep`, so cancelling the caller
-        stops it before anything more is sent."""
+        stops it before anything more is sent. `wait(seconds)`, if given, waits
+        out each retry delay and credit pause instead, and may raise to stop
+        before anything more is sent. `ready()`, if given, runs just before each
+        send, once a send slot is free, and may raise to stop it."""
         content, headers, extra = self._prepare(body, None)
         if self._ahttp is None:
             self._ahttp = httpx.AsyncClient(**self._async_args)
@@ -274,6 +329,8 @@ class Gateway:
                 if step is None:
                     try:
                         async with self._asends:  # no more sends than connections
+                            if ready is not None:
+                                ready()  # after any wait for a slot
                             resp = await self._ahttp.request(
                                 method, url_path(path), content=content, headers=headers
                             )
@@ -282,7 +339,7 @@ class Gateway:
                         continue
                     step = steps.send(resp)
                 else:
-                    await asyncio.sleep(step)
+                    await (asyncio.sleep(step) if wait is None else wait(step))
                     step = steps.send(None)
         except StopIteration as done:
             return done.value
