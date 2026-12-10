@@ -451,8 +451,9 @@ def test_login_json_prompt_on_stderr_and_a_json_answer_either_way(
         capsys,
         "auth",
         "login",
+        "test-key",
         "--json",
-        stdin="y\ntest-key\n",
+        stdin="y\n",
         monkeypatch=monkeypatch,
     )
     assert code == 0 and as_json(out)["replaced"] is True
