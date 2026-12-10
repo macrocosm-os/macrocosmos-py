@@ -214,26 +214,11 @@ def test_a_save_of_a_closed_session_is_refused(gw, service, trainer):
         service.create_sampling_client(model_path=saved.path)
 
 
-def test_capabilities_honour_the_callers_timeout_and_run_once(gw, service, monkeypatch):
-    import threading
-
-    from macrocosmos.post_training import rest_client
-
-    release, calls = threading.Event(), []
-    real = rest_client.fetch_capabilities
-
-    def slow(gateway):
-        calls.append(1)
-        release.wait(5)
-        return real(gateway)
-
-    monkeypatch.setattr(rest_client, "fetch_capabilities", slow)
+def test_capabilities_are_one_request_and_a_done_future(gw, service):
     future = service.create_rest_client().get_server_capabilities()
-    with pytest.raises(tinker.APITimeoutError):
-        future.result(timeout=0.05)
-    release.set()
-    assert future.result(timeout=5).supported_models
-    assert len(calls) == 1  # one request, however many waits
+    assert future.done() and future.result(timeout=0).supported_models
+    assert future.result().supported_models
+    assert len(gw.calls("GET", r"/v1/base_models")) == 1
 
 
 def test_a_rest_client_made_on_its_own_as_the_cookbook_does(gw, monkeypatch):

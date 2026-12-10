@@ -3,14 +3,13 @@
 
 from __future__ import annotations
 
-import concurrent.futures
 import re
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar
 from urllib.parse import quote
 
 from ._http import Gateway
-from .errors import APITimeoutError, NotSupportedError, unsupported, unsupported_async
+from .errors import NotSupportedError, unsupported, unsupported_async
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
     Checkpoint,
@@ -210,19 +209,11 @@ class RestClient:
     def get_server_capabilities(self) -> APIFuture[GetServerCapabilitiesResponse]:
         """The base models sessions can be opened on (`GET /v1/base_models`).
         A retired one is listed as neither trainable nor sampleable."""
-        # Sent now, once; each wait is bounded by its own timeout, and a later
-        # wait gets the same result.
-        sent = _WAITERS.submit(fetch_capabilities, self._gw)
-
-        def wait(timeout: Optional[float]) -> GetServerCapabilitiesResponse:
-            try:
-                return sent.result(timeout)
-            except concurrent.futures.TimeoutError:
-                raise APITimeoutError(
-                    f"get_server_capabilities: not finished after {timeout:g}s"
-                ) from None
-
-        return APIFuture(wait, label="get_server_capabilities")
+        # Fetched now, like the other REST calls here: the future is already
+        # done, with the result or the request's own error.
+        return APIFuture.completed(
+            fetch_capabilities(self._gw), label="get_server_capabilities"
+        )
 
     def get_telemetry(self) -> None:
         """None: this client sends no telemetry."""
