@@ -54,6 +54,15 @@ DEFAULT_BASE_URL = "https://iota-post-training-gateway.api.macrocosmos.ai"
 # Every post-training route sits under this prefix on the gateway.
 API_PREFIX = (os.environ.get(API_PREFIX_ENV) or "/v1").rstrip("/")
 
+# Connections each HTTP client may open to one host, every one of them kept open
+# between requests (see Gateway.__init__). Also how many of the async client's
+# requests go out at once; the rest wait their turn in `arequest`. Up to
+# SAMPLE_MAX_IN_FLIGHT samples submit and poll through that client, and httpcore's
+# pool rescans every request it holds whenever one starts or ends: with ~2,000
+# queued in it, that blocked the loop long enough for queued requests to wait out
+# the 30 s pool timeout (`PoolTimeout`) while connections sat free (C7, 9 Dec).
+MAX_CONNECTIONS = 100
+
 
 def url_path(path: str) -> str:
     """The gateway path for a route, given relative to the prefix (`/sessions`)."""
@@ -123,6 +132,10 @@ _NOT_ACCEPTED = frozenset({429, 503})
 _MAYBE_DONE = frozenset({502, 504})
 _MAX_RETRY_AFTER_S = 30.0
 _RETRIES = 4
+# Never sent: the connection was refused or not made in time, or no connection of
+# our own pool came free in time (`PoolTimeout`). Sending it again is safe for any
+# call, as for _NOT_ACCEPTED.
+_NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 
 # Out of credit (402), as on Tinker: the gateway refuses new work before it
 # reaches a GPU, keeps the session, and reads the balance on every request. So
@@ -198,22 +211,39 @@ class Gateway:
             headers["x-source"] = app_name
         self.base_url = base_url
         self.closed = False
+        # Keep as many idle connections as a client may open. With httpx's
+        # default (100 open, 20 kept), httpcore prunes idle connections on every
+        # request once more than 20 are open, outside its lock, and can close one
+        # it has just handed to another request: that request then fails with
+        # "[Errno 9] Bad file descriptor", or hangs until its timeout. Many
+        # threads share these clients, and a sampling submission isn't sent
+        # again after such an error, so it reaches the caller.
+        limits = httpx.Limits(
+            max_connections=MAX_CONNECTIONS, max_keepalive_connections=MAX_CONNECTIONS
+        )
         self._http = httpx.Client(
-            base_url=base_url, headers=headers, timeout=timeout, transport=transport
+            base_url=base_url,
+            headers=headers,
+            timeout=timeout,
+            transport=transport,
+            limits=limits,
         )
         # For `arequest`, made on the SDK's event loop when first used there.
         self._async_args = {
             "base_url": base_url,
             "headers": headers,
             "timeout": timeout,
+            "limits": limits,
             "transport": transport
             if transport is None or hasattr(transport, "handle_async_request")
             else _AsyncOverSync(transport),
         }
         self._ahttp: Optional[httpx.AsyncClient] = None
+        # At most MAX_CONNECTIONS of `arequest`'s sends at once (made with `_ahttp`).
+        self._asends: Optional[asyncio.Semaphore] = None
         # Signed storage URLs carry their own authorisation: never send them the API key.
         self._storage = httpx.Client(
-            timeout=300.0, transport=transport, follow_redirects=True
+            timeout=300.0, transport=transport, follow_redirects=True, limits=limits
         )
 
     def request(
@@ -288,15 +318,18 @@ class Gateway:
         content, headers, extra = self._prepare(body, None)
         if self._ahttp is None:
             self._ahttp = httpx.AsyncClient(**self._async_args)
+        if self._asends is None:  # made on the SDK's loop, as the client
+            self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
         steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
         try:
             step = next(steps)
             while True:
                 if step is None:
                     try:
-                        resp = await self._ahttp.request(
-                            method, url_path(path), content=content, headers=headers
-                        )
+                        async with self._asends:  # no more sends than connections
+                            resp = await self._ahttp.request(
+                                method, url_path(path), content=content, headers=headers
+                            )
                     except httpx.TransportError as e:
                         step = steps.throw(e)
                         continue
@@ -335,7 +368,7 @@ class Gateway:
             last = attempt == retries
             try:
                 resp = yield None
-            except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+            except _NOT_SENT as e:
                 if last:
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             except httpx.TransportError as e:

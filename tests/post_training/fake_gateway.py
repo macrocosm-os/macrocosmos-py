@@ -58,6 +58,8 @@ class FakeGateway:
         self._ids = itertools.count(1)
         self._restart_next = False
         self._fail_next: List[Optional[int]] = []
+        # The next requests raise these transport errors before the gateway sees them.
+        self.raise_next: List[BaseException] = []
         self._rng = random.Random(0)  # made-up losses and samples, the same every run
         # The next sampling calls fail with these: (error, retryable flag or None).
         self.fail_next_samples: List[Any] = []
@@ -121,6 +123,8 @@ class FakeGateway:
     def _handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host == "storage.test":
             return self._storage(request)
+        if self.raise_next and request.url.path != "/v1/client/config":
+            raise self.raise_next.pop(0)  # never reached the gateway: not recorded
         self.requests.append(request)
         if self._fail_next and request.url.path != "/v1/client/config":
             status = self._fail_next.pop(0)
