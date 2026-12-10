@@ -208,7 +208,12 @@ class RestClient:
 
     def get_server_capabilities(self) -> APIFuture[GetServerCapabilitiesResponse]:
         """The base models sessions can be opened on (`GET /v1/base_models`).
-        A retired one is listed as neither trainable nor sampleable."""
+        A retired one is listed as neither trainable nor sampleable.
+
+        Fetched when called, like the other REST calls here, so the future is
+        already done. From async code, `await
+        service_client.get_server_capabilities_async()` keeps the event loop free
+        and honours `asyncio` deadlines."""
         # Fetched now, like the other REST calls here: the future is already
         # done, with the result or the request's own error.
         return APIFuture.completed(
