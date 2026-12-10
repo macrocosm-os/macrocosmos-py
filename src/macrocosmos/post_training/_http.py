@@ -148,8 +148,7 @@ class Gateway:
         if not api_key:
             raise error_for_status(
                 401,
-                f"No API key: run `mc auth login`, set {API_KEY_ENV}, "
-                "or pass api_key=",
+                f"No API key: run `mc auth login`, set {API_KEY_ENV}, or pass api_key=",
             )
         if not api_key.isprintable() or not api_key.isascii():
             # Said without the key: an HTTP library's error would print it whole.

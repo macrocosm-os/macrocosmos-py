@@ -184,6 +184,7 @@ The package installs an `mc` command, like Tinker's `tinker`:
 
 ```bash
 mc auth login                  # paste an API key; it's checked, then saved
+mc auth whoami                 # who the key belongs to: your email, org and role
 mc model list                  # the base models you can train
 mc run list                    # your training runs, newest first
 mc run info RUN_ID             # one run, and its newest checkpoint

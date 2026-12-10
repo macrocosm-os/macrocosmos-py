@@ -130,6 +130,69 @@ def auth_status(args: Namespace, out: Output) -> None:
         )
 
 
+def auth_whoami(args: Namespace, out: Output) -> None:
+    from macrocosmos.post_training import credentials
+    from macrocosmos.post_training._http import API_KEY_ENV, resolve_base_url
+
+    base_url = resolve_base_url(args.base_url).rstrip("/")
+    key = os.environ.get(API_KEY_ENV, "").strip() or credentials.stored_key(base_url)
+    if not key:
+        raise CliError(
+            "not logged in: run `mc auth login` or set " + API_KEY_ENV, code=3
+        )
+    lc_url = context.LC_FOR_GATEWAY.get(base_url)
+    if lc_url is None:
+        raise CliError(
+            f"whoami works with the Macrocosmos gateways; {base_url} isn't one"
+        )
+    try:
+        resp = context.lc_get(lc_url, "/platform/whoami", key)
+    except Exception as e:  # noqa: BLE001 - the network, said in one line
+        raise CliError(f"couldn't reach {lc_url}: {e}") from None
+    if resp.status_code in (401, 403):
+        raise CliError("the key was refused: run `mc auth login` again", code=3)
+    if not resp.is_success:
+        raise CliError(f"whoami failed: {resp.status_code} {resp.text[:200]}")
+    me = resp.json()
+    orgs = [o for o in me.get("orgs") or [] if isinstance(o, dict)]
+    active = next((o for o in orgs if o.get("org_id") == me.get("active_org_id")), None)
+
+    def human() -> str:
+        about = fields(
+            [
+                ("Email", me.get("email")),
+                ("User", me.get("propel_user_id")),
+                (
+                    "Org",
+                    f"{active.get('name')} ({active.get('org_id')}), {active.get('role')}"
+                    if active
+                    else me.get("active_org_id"),
+                ),
+            ]
+        )
+        rows = [
+            [
+                o.get("name"),
+                o.get("org_id"),
+                o.get("role"),
+                "yes" if o.get("approved") else "pending",
+            ]
+            for o in orgs
+        ]
+        return (
+            about
+            + "\n\n"
+            + table(
+                ["ORG", "ORG ID", "ROLE", "APPROVED"],
+                rows,
+                "Not a member of any org.",
+                title=count(len(orgs), "org"),
+            )
+        )
+
+    out.emit(me, human)
+
+
 def _interactive() -> bool:
     return sys.stdin.isatty()
 

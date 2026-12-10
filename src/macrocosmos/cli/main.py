@@ -148,6 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     command(
         auth, "status", commands.auth_status, "which key is used, and whether it works"
     )
+    command(auth, "whoami", commands.auth_whoami, "who the key belongs to, and its org")
 
     model = group("model", "the base models you can train")
     p = command(

@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 
+import httpx
 import pytest
 
 from macrocosmos.cli import context
@@ -349,3 +350,64 @@ def test_relative_times():
     assert ago(now - timedelta(hours=3, minutes=5), now) == "3 hours ago"
     assert ago(now + timedelta(days=6, hours=2), now) == "in 6 days"
     assert ago(None, now) == "-"
+
+
+# --- whoami ---------------------------------------------------------------------------
+
+ME = {
+    "propel_user_id": "user-1",
+    "email": "dev@example.com",
+    "is_macrocosmos": False,
+    "macrocosmos_ignored": False,
+    "orgs": [
+        {"org_id": "org-a", "name": "Acme", "role": "Member", "approved": True},
+        {"org_id": "org-b", "name": "Beta", "role": "Admin", "approved": False},
+    ],
+    "active_org_id": "org-a",
+}
+
+
+@pytest.fixture
+def lc(monkeypatch):
+    """Liquid Compute for the test gateway: records each call, answers `reply`."""
+    calls = []
+    state = {"status": 200, "body": ME}
+
+    def lc_get(lc_url, path, api_key):
+        calls.append((lc_url, path, api_key))
+        return httpx.Response(state["status"], json=state["body"])
+
+    monkeypatch.setattr(context, "lc_get", lc_get)
+    monkeypatch.setitem(context.LC_FOR_GATEWAY, GW, "https://lc.test")
+    return calls, state
+
+
+def test_whoami_shows_the_keys_user_and_orgs(capsys, lc, logged_in):
+    calls, _ = lc
+    code, out, _ = cli(capsys, "auth", "whoami")
+    assert code == 0 and "dev@example.com" in out
+    assert "Acme (org-a), Member" in out and "Beta" in out and "pending" in out
+    assert calls == [("https://lc.test", "/platform/whoami", "test-key")]
+    code, out, _ = cli(capsys, "auth", "whoami", "--json")
+    assert as_json(out) == ME
+
+
+def test_whoami_without_a_key_or_with_a_refused_one_is_an_auth_error(
+    capsys, lc, monkeypatch
+):
+    calls, state = lc
+    monkeypatch.delenv("MACROCOSMOS_POST_TRAINING_API_KEY", raising=False)
+    code, _, err = cli(capsys, "auth", "whoami")
+    assert code == 3 and "mc auth login" in err and calls == []
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_API_KEY", "bad-key")
+    state["status"], state["body"] = 401, {"detail": "invalid API key"}
+    code, _, err = cli(capsys, "auth", "whoami")
+    assert code == 3 and "refused" in err
+
+
+def test_whoami_sends_the_key_only_to_a_known_liquid_compute(capsys, lc, logged_in):
+    calls, _ = lc
+    code = main(["--base-url", "https://my.gateway.example", "auth", "whoami"])
+    err = capsys.readouterr().err
+    assert code == 1 and "isn't one" in err
+    assert calls == []  # the key went nowhere
