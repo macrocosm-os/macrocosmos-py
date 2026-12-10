@@ -216,9 +216,13 @@ def poll(
         reply = fetch()
         if ready(reply):
             return reply
-        if deadline is not None and time.monotonic() + delay > deadline:
-            raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
-        time.sleep(delay)
+        pause = delay
+        if deadline is not None:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
+            pause = min(delay, left)  # the last look comes at the deadline
+        time.sleep(pause)
         delay = min(delay * 1.5, MAX_POLL_DELAY_S)
 
 

@@ -607,9 +607,18 @@ class TrainingClient:
                 )
             handle = (job or {}).get("handle")
             if handle is None:
+                seq = None
+                if job is not None:
+                    # Taken once: if every reply to the POST is lost, a later
+                    # wait resends under it and gets that same load back, not
+                    # a new one of a `latest` that may have moved since.
+                    if "seq" not in job:
+                        self._seq += 1
+                        job["seq"] = self._seq
+                    seq = job["seq"]
                 try:
                     handle = self._submit(
-                        "load_state", {"path": path, "optimizer": optimizer}
+                        "load_state", {"path": path, "optimizer": optimizer}, seq
                     )
                 except NotFoundError as e:
                     # The gateway's 404 names this model (the route's): say the path.
@@ -733,13 +742,17 @@ class TrainingClient:
 
     # --- plumbing -------------------------------------------------------------------
 
-    def _submit(self, op: str, body: Dict[str, Any]) -> str:
-        """Queue one op. Call with the lock held, so `seq_id`s go out in order."""
-        self._seq += 1
+    def _submit(self, op: str, body: Dict[str, Any], seq: Optional[int] = None) -> str:
+        """Queue one op. Call with the lock held, so `seq_id`s go out in order.
+        `seq` resends an op under the `seq_id` it was first sent with: the
+        gateway answers with that op's job rather than starting another."""
+        if seq is None:
+            self._seq += 1
+            seq = self._seq
         reply = self._gw.request(
             "POST",
             f"/models/{self.model_id}/{op}",
-            {"seq_id": self._seq, **body},
+            {"seq_id": seq, **body},
         )
         return _handle_of(reply, op)
 

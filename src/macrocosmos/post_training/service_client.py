@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import atexit
+import concurrent.futures
 import secrets
 import threading
 import time
@@ -193,7 +195,11 @@ class PostTrainingClient:
             self._trainers[trainer.model_id] = trainer
             return trainer
 
-        return ClientFuture(resolve, label=f"create_lora_training_client({base_model})")
+        future = ClientFuture(
+            resolve, label=f"create_lora_training_client({base_model})"
+        )
+        future._session_id = session_id  # type: ignore[attr-defined]  # for a resume's cleanup
+        return future
 
     def create_sampling_client(
         self,
@@ -339,16 +345,12 @@ class PostTrainingClient:
 
         def abandon() -> None:
             """The caller can't get this resume any more (an async wait that
-            failed or was cancelled): close its session once it has one."""
-
-            def close() -> None:
-                try:
-                    trainer = created.result()
-                except Exception:  # noqa: BLE001 - nothing opened, or already reported
-                    return
-                self._release(trainer.session_id)
-
-            _WAITERS.submit(close)
+            failed or was cancelled): close the session it opened, by its id,
+            whatever became of the model."""
+            try:
+                _WAITERS.submit(self._release, created._session_id)
+            except RuntimeError:  # the interpreter is shutting down: close it now
+                self._release(created._session_id)
 
         future._abandon = abandon  # type: ignore[attr-defined]
         return future
@@ -356,18 +358,14 @@ class PostTrainingClient:
     async def create_training_client_from_state_async(
         self, path: str, **kw: Any
     ) -> TrainingClient:
-        future = await run_in(
-            _WAITERS, self.create_training_client_from_state, path, **kw
-        )
-        return await _awaited_or_abandoned(future)
+        return await _resume_async(self.create_training_client_from_state, path, kw)
 
     async def create_training_client_from_state_with_optimizer_async(
         self, path: str, **kw: Any
     ) -> TrainingClient:
-        future = await run_in(
-            _WAITERS, self.create_training_client_from_state_with_optimizer, path, **kw
+        return await _resume_async(
+            self.create_training_client_from_state_with_optimizer, path, kw
         )
-        return await _awaited_or_abandoned(future)
 
     def create_rest_client(self) -> RestClient:
         """Tinker's `RestClient`: here, signed download URLs for saved adapters."""
@@ -543,6 +541,24 @@ try:
     threading._register_atexit(_close_open_clients)  # type: ignore[attr-defined]
 except (AttributeError, RuntimeError):  # pragma: no cover - before Python 3.9
     atexit.register(_close_open_clients)
+
+
+async def _resume_async(start: Any, path: str, kw: Dict[str, Any]) -> Any:
+    """An async resume. It owns what it starts until the caller has the
+    trainer: cancelled while the session is still being opened, it closes that
+    session once the opening finishes."""
+    started = _WAITERS.submit(start, path, **kw)
+    try:
+        future = await asyncio.wrap_future(started)
+    except BaseException:
+
+        def abandon_when_opened(f: "concurrent.futures.Future[Any]") -> None:
+            if not f.cancelled() and f.exception() is None:
+                f.result()._abandon()
+
+        started.add_done_callback(abandon_when_opened)
+        raise
+    return await _awaited_or_abandoned(future)
 
 
 async def _awaited_or_abandoned(future: Any) -> Any:
