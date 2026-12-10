@@ -98,5 +98,9 @@ def _commit_new(part: str, final: Path) -> None:
     except OSError:
         pass
     fd = os.open(final, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-    with os.fdopen(fd, "wb") as dst, open(part, "rb") as src:
-        shutil.copyfileobj(src, dst)
+    try:
+        with os.fdopen(fd, "wb") as dst, open(part, "rb") as src:
+            shutil.copyfileobj(src, dst)
+    except BaseException:
+        os.unlink(final)  # ours, half written: a retry starts clean
+        raise
