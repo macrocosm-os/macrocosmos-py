@@ -338,6 +338,23 @@ class GetSessionResponse:
 
 
 @dataclass(frozen=True)
+class SupportedModel:
+    """A base model sessions can be opened on, in Tinker's fields.
+    `max_context_length` is prompt plus completion, in tokens: the samplers'
+    limit (None from a gateway that doesn't report it)."""
+
+    model_name: Optional[str] = None
+    max_context_length: Optional[int] = None
+    trainable: Optional[bool] = None
+    sampleable: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class GetServerCapabilitiesResponse:
+    supported_models: List[SupportedModel]
+
+
+@dataclass(frozen=True)
 class TrainingRun:
     """A model (LoRA) and its newest saves. Tinker's fields, then ours."""
 

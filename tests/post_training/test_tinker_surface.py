@@ -35,14 +35,12 @@ STUBS = {
         "whoami",
         "get_billing_usage",
         "get_audit_log",
-        "get_server_capabilities",
         "list_user_checkpoints",
         "delete_checkpoint_from_tinker_path",
         "publish_checkpoint_from_tinker_path",
     ],
 }
 ASYNC_STUBS = {
-    "service": ["get_server_capabilities_async"],
     "rest": [
         "delete_checkpoint_async",
         "set_checkpoint_ttl_from_tinker_path_async",

@@ -16,9 +16,11 @@ from .types import (
     CheckpointsListResponse,
     ExternalWeightsUrlsResponse,
     GetInfoResponse,
+    GetServerCapabilitiesResponse,
     GetSessionResponse,
     ListSessionsResponse,
     ModelData,
+    SupportedModel,
     TrainingRun,
 )
 
@@ -29,10 +31,25 @@ MODEL_ID_SUFFIX = "-m0"  # a session's one model: f"{session_id}-m0"
 
 
 class RestClient:
-    """Made by `PostTrainingClient.create_rest_client()`."""
+    """Made by `PostTrainingClient.create_rest_client()`, or on its own as on
+    Tinker: `RestClient()` takes its key and gateway from `api_key=` /
+    `base_url=`, the environment, or the key `mc auth login` saved."""
 
-    def __init__(self, gateway: Gateway) -> None:
-        self._gw = gateway
+    def __init__(
+        self,
+        gateway: Optional[Gateway] = None,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ) -> None:
+        self._own_gw = gateway is None
+        self._gw = gateway if gateway is not None else Gateway(api_key, base_url)
+
+    def close(self) -> None:
+        """Close a client made on its own; one from a service client is the
+        service client's to close."""
+        if self._own_gw:
+            self._gw.close()
 
     def list_checkpoints(
         self, training_run_id: str
@@ -189,6 +206,20 @@ class RestClient:
     ) -> NoReturn:
         self.publish_checkpoint_from_tinker_path(*args, **kw)
 
+    def get_server_capabilities(self) -> APIFuture[GetServerCapabilitiesResponse]:
+        """The base models sessions can be opened on (`GET /v1/base_models`).
+        A retired one is listed as neither trainable nor sampleable.
+
+        Fetched when called, like the other REST calls here, so the future is
+        already done. From async code, `await
+        service_client.get_server_capabilities_async()` keeps the event loop free
+        and honours `asyncio` deadlines."""
+        # Fetched now, like the other REST calls here: the future is already
+        # done, with the result or the request's own error.
+        return APIFuture.completed(
+            fetch_capabilities(self._gw), label="get_server_capabilities"
+        )
+
     def get_telemetry(self) -> None:
         """None: this client sends no telemetry."""
         return None
@@ -240,7 +271,6 @@ class RestClient:
     get_billing_usage_async = unsupported_async("billing usage from the SDK")
     get_audit_log = unsupported("the audit log")
     get_audit_log_async = unsupported_async("the audit log")
-    get_server_capabilities = unsupported("listing the base models")
 
     def _get(self, path: str) -> Any:
         return self._gw.request("GET", path)
@@ -280,6 +310,22 @@ def session_id_of(model_id: str) -> Optional[str]:
     if model_id.endswith(MODEL_ID_SUFFIX) and len(model_id) > len(MODEL_ID_SUFFIX):
         return model_id[: -len(MODEL_ID_SUFFIX)]
     return None
+
+
+def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
+    """Tinker's capabilities from the gateway's base models: every model is
+    trainable and sampleable unless retired; its context length is the samplers'."""
+    return GetServerCapabilitiesResponse(
+        supported_models=[
+            SupportedModel(
+                model_name=m["model_id"],
+                max_context_length=m.get("max_context_length"),
+                trainable=bool(m.get("available", True)),
+                sampleable=bool(m.get("available", True)),
+            )
+            for m in gateway.request("GET", "/base_models")
+        ]
+    )
 
 
 def fetch_model_info(gateway: Gateway, model_id: str) -> GetInfoResponse:

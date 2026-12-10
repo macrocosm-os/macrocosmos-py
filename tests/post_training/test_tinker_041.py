@@ -88,9 +88,17 @@ def test_api_error_catches_gateway_errors_but_not_unsupported_features(gw, servi
     assert not issubclass(tinker.NotSupportedError, tinker.APIError)
 
 
-def test_get_server_capabilities_says_it_is_not_supported(service):
-    with pytest.raises(tinker.NotSupportedError, match="base_model="):
-        service.get_server_capabilities()
+def test_get_server_capabilities_lists_the_base_models(gw, service):
+    gw.retired_models = ["Qwen/Qwen2-7B"]
+    caps = service.get_server_capabilities()
+    models = {m.model_name: m for m in caps.supported_models}
+    assert set(models) == {"Qwen/Qwen3-4B", "Qwen/Qwen3-8B", "Qwen/Qwen2-7B"}
+    assert models["Qwen/Qwen3-8B"].trainable and models["Qwen/Qwen3-8B"].sampleable
+    assert not models["Qwen/Qwen2-7B"].trainable  # retired: no new sessions
+    assert models["Qwen/Qwen3-8B"].max_context_length == 5120  # the samplers'
+    rest = service.create_rest_client().get_server_capabilities().result()
+    assert rest == caps
+    assert asyncio.run(service.get_server_capabilities_async()) == caps
 
 
 # --- optimizers other than Adam are refused, not ignored ----------------------------
@@ -204,3 +212,31 @@ def test_a_save_of_a_closed_session_is_refused(gw, service, trainer):
     service._close_session(trainer.session_id)
     with pytest.raises(tinker.NotSupportedError, match="open training sessions"):
         service.create_sampling_client(model_path=saved.path)
+
+
+def test_capabilities_are_one_request_and_a_done_future(gw, service):
+    future = service.create_rest_client().get_server_capabilities()
+    assert future.done() and future.result(timeout=0).supported_models
+    assert future.result().supported_models
+    assert len(gw.calls("GET", r"/v1/base_models")) == 1
+
+
+def test_a_rest_client_made_on_its_own_as_the_cookbook_does(gw, monkeypatch):
+    # lr_calibration builds `tinker.RestClient()` itself, under compat.install().
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_API_KEY", "test-key")
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_BASE_URL", "http://gw.test")
+    from macrocosmos.post_training import rest_client
+
+    gateway = rest_client.Gateway  # the class RestClient builds
+    real = gateway.__init__
+
+    def on_the_fake(self, *args, **kw):
+        real(self, *args, transport=gw.transport, **kw)
+
+    monkeypatch.setattr(gateway, "__init__", on_the_fake)
+    rest = tinker.RestClient()
+    try:
+        models = rest.get_server_capabilities().result().supported_models
+    finally:
+        rest.close()
+    assert "Qwen/Qwen3-8B" in [m.model_name for m in models]
