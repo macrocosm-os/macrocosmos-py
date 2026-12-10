@@ -159,7 +159,8 @@ def test_recovering_from_a_failed_poll_doesnt_block_the_callers_loop(
     # Only the HTTP retry backoff: `no_backoff` would also skip the slow send below.
     monkeypatch.setattr(_http, "_backoff", lambda _attempt: 0.0)
 
-    gw.fail_next(None, *([502] * 5))  # the sample is taken; its poll fails for good
+    # The sample is taken; its poll fails for good.
+    gw.fail_next(None, *([502] * (sampling_client.SAMPLE_BUSY_RETRIES + 1)))
     # A slow send, so the first wait has begun when the run fails (the path where
     # result_async used to start polling again and wait for it on the caller's loop).
     gw.sampling_delay_s = 0.3
@@ -352,6 +353,19 @@ def test_future_follows_the_sample_not_a_fixed_deadline(gw, sampler, monkeypatch
     assert not concurrent_future.done()
     gw.release_samples()
     assert concurrent_future.result(timeout=10).sequences
+
+
+def test_a_sample_turned_away_past_its_retries_ends(gw, sampler):
+    from macrocosmos import post_training as tinker
+
+    gw.refuse_prompts[(7,)] = [0] * 1000  # 429 with Retry-After: 0, every time
+    future = sampler.sample([7], num_samples=1)
+    with pytest.raises(tinker.RateLimitError):
+        future.result(timeout=10)
+    assert posts(gw) == sampling_client.SAMPLE_BUSY_RETRIES + 1
+    with pytest.raises(tinker.RateLimitError):
+        future.result(timeout=5)  # ends for good: nothing more is sent
+    assert posts(gw) == sampling_client.SAMPLE_BUSY_RETRIES + 1
 
 
 def test_a_sampler_that_finishes_nothing_times_out_then_carries_on(gw, sampler):

@@ -36,6 +36,11 @@ SAMPLE_MAX_IN_FLIGHT = 2000
 #: How many times a sample that failed with a retryable error is sent again.
 SAMPLE_RETRIES = 3
 _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
+#: How many times a sampling send or result check is retried, up from the 4 other
+#: calls get, so a busy gateway (429, 503) is waited out: with a 10 s
+#: `Retry-After` and its jitter, 5 to 7.5 minutes. It also covers the other
+#: errors a call retries (502, 504, dropped connections).
+SAMPLE_BUSY_RETRIES = 30
 # When the gateway doesn't say whether a failure is `retryable`, these errors from a
 # sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
@@ -323,7 +328,13 @@ class SamplingClient:
             batch_id = attempt.setdefault("batch_id", secrets.token_hex(16))
             body = {**body, "batch_id": batch_id}
         reply = await self._gw.arequest(
-            "POST", "/sampling", body, idempotent=named, wait=wait, ready=ready
+            "POST",
+            "/sampling",
+            body,
+            idempotent=named,
+            retries=SAMPLE_BUSY_RETRIES,
+            wait=wait,
+            ready=ready,
         )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             attempt.pop("batch_id", None)  # sent: the next send is a new batch
@@ -415,7 +426,9 @@ class SamplingClient:
         restarting the GET (so its retries keep their Retry-After waits), and
         cancelling the caller cancels it: `asyncio.wait`, unlike `wait_for` on
         Python < 3.12, never trades a cancellation for a result."""
-        get = self._gw.arequest("GET", f"/sampling/{handle}")
+        get = self._gw.arequest(
+            "GET", f"/sampling/{handle}", retries=SAMPLE_BUSY_RETRIES
+        )
         limit = self._gw.sample_timeout_s
         if limit is None:
             return await get
