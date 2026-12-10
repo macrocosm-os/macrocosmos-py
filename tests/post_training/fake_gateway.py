@@ -184,6 +184,7 @@ class FakeGateway:
                 "GET",
                 self._download_urls,
             ),
+            (r"/v1/models/([^/]+)/checkpoints/(.+)", "GET", self._one_checkpoint),
             (r"/v1/sampling", "POST", self._infer),
             (r"/v1/sampling/([^/]+)", "GET", self._job_results),
         ]
@@ -564,6 +565,13 @@ class FakeGateway:
         session = self._session(model_id.rsplit("-m", 1)[0])
         return session if session is not None and session["model"] == model_id else None
 
+    def _one_checkpoint(self, _body, model_id, checkpoint_id):
+        listed = json.loads(self._checkpoints(None, model_id).content)
+        for item in listed.get("checkpoints", []):
+            if item["checkpoint_id"] == checkpoint_id:
+                return _ok(item)
+        return _err(404, "checkpoint not found")
+
     def _checkpoints(self, _body, model_id):
         if self._owned_model(model_id) is None:
             return _err(404, "model not found")
@@ -572,12 +580,13 @@ class FakeGateway:
             {
                 "checkpoint_id": path[len(prefix) :],
                 "checkpoint_type": "sampler",
-                "time": "2026-11-20T10:00:00Z",
+                # Saved a minute apart, in the order they were saved.
+                "time": f"2026-11-20T10:{n:02d}:00Z",
                 "tinker_path": path,
                 "size_bytes": sum(len(b) for b in files.values()),
-                "expires_at": "2026-11-27T10:00:00Z",
+                "expires_at": f"2026-11-27T10:{n:02d}:00Z",
             }
-            for path, files in self.adapters.items()
+            for n, (path, files) in enumerate(self.adapters.items())
             if path.startswith(prefix)
         ]
         return _ok({"checkpoints": items, "cursor": None})

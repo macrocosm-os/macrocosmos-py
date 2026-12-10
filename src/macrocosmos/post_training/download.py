@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -25,6 +27,21 @@ def download(
     written. Returns `output_dir`. `client` is a `PostTrainingClient`; one is made
     from the environment if not given.
     """
+    download_files(path, output_dir, client=client)
+    return str(output_dir)
+
+
+def download_files(
+    path: str,
+    output_dir: str,
+    *,
+    client: Optional[PostTrainingClient] = None,
+    overwrite: bool = True,
+) -> Dict[str, int]:
+    """`download`, returning each file it wrote and its size: only the adapter's
+    own files, never others already in `output_dir`. With `overwrite=False`, a
+    file that already exists (even one written meanwhile by another process)
+    raises FileExistsError, and nothing of it is replaced."""
     own = client is None
     client = client or PostTrainingClient()
     try:
@@ -53,7 +70,37 @@ def download(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     for name, data in files.items():
-        part = out / f".{name}.part"
-        part.write_bytes(data)
-        os.replace(part, out / name)
-    return str(out)
+        # A fresh file of our own (created exclusively: never another download's,
+        # never through a symlink), then committed under its name.
+        fd, part = tempfile.mkstemp(dir=str(out), prefix=f".{name}.", suffix=".part")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            if overwrite:
+                os.replace(part, out / name)
+            else:
+                _commit_new(part, out / name)
+        finally:
+            if os.path.exists(part):
+                os.unlink(part)
+    return {name: len(data) for name, data in sorted(files.items())}
+
+
+def _commit_new(part: str, final: Path) -> None:
+    """Put `part` at `final` only if nothing is there, even if another process
+    writes it meanwhile: a hard link refuses an existing name; where links aren't
+    supported (exFAT), `final` is created exclusively and filled from `part`."""
+    try:
+        os.link(part, final)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    fd = os.open(final, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    try:
+        with os.fdopen(fd, "wb") as dst, open(part, "rb") as src:
+            shutil.copyfileobj(src, dst)
+    except BaseException:
+        os.unlink(final)  # ours, half written: a retry starts clean
+        raise

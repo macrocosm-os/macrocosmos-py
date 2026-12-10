@@ -27,6 +27,10 @@ dependencies = [
     "jinja2>=3.1",  # transformers' apply_chat_template
 ]
 
+[project.scripts]
+mc = "macrocosmos.cli.main:run"
+macrocosmos = "macrocosmos.cli.main:run"  # the same command, where another `mc` comes first
+
 [project.optional-dependencies]
 # Kept, empty, so `pip install "macrocosmos[post-training]"` still works:
 # post-training's dependencies are part of every install now.

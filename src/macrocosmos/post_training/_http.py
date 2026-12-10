@@ -17,6 +17,7 @@ import httpx
 from macrocosmos import __package_name__, __version__
 
 from . import _loop
+from .credentials import stored_key
 from .errors import APIConnectionError, PostTrainingError, error_for_status
 
 
@@ -62,6 +63,30 @@ API_PREFIX = (os.environ.get(API_PREFIX_ENV) or "/v1").rstrip("/")
 # queued in it, that blocked the loop long enough for queued requests to wait out
 # the 30 s pool timeout (`PoolTimeout`) while connections sat free.
 MAX_CONNECTIONS = 100
+
+
+def check_api_key(api_key: str) -> None:
+    """Refuse a key no HTTP header can carry, without saying the key: an HTTP
+    library's own error would print it whole."""
+    if not api_key.isprintable() or not api_key.isascii():
+        raise PostTrainingError(
+            "The API key has characters a header can't carry (a line break, "
+            "say, from pasting it); check it"
+        )
+
+
+def _check_prefix(prefix: str) -> None:
+    """The prefix is a path on the gateway, never a URL: a saved key is chosen by
+    the gateway's URL, so a request must not go to another host. Empty ("/")
+    is the gateway's root."""
+    if prefix and (
+        not prefix.startswith("/")
+        or prefix.startswith("//")
+        or any(c in prefix for c in ":?#\\@")
+    ):
+        raise ValueError(
+            f"{API_PREFIX_ENV} must be a path, such as /v1, not {prefix!r}"
+        )
 
 
 def url_path(path: str) -> str:
@@ -164,6 +189,14 @@ BILLING_QUIET_S = 300.0
 _CREDIT_CLEARS = re.compile(r"add credit", re.IGNORECASE)
 
 
+def resolve_base_url(base_url: Optional[str] = None) -> str:
+    """The gateway URL: `base_url`, else MACROCOSMOS_POST_TRAINING_BASE_URL, else
+    the Macrocosmos gateway."""
+    return (
+        (base_url or os.environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
+    ).rstrip("/")
+
+
 def encode(body: Any) -> bytes:
     try:
         return json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
@@ -202,20 +235,23 @@ class Gateway:
         # replica on an older build): off for the rest of this client.
         self._turned_off: set = set()
         self._billing = _BillingPause()
-        api_key = (api_key or os.environ.get(API_KEY_ENV) or "").strip()
+        _check_prefix(API_PREFIX)
+        base_url = resolve_base_url(base_url)
+        # The key: given, else the environment, else saved by `mc auth
+        # login` for this gateway (never one saved for another gateway).
+        if (api_key or "").strip():
+            self.key_source = "argument"
+        elif os.environ.get(API_KEY_ENV, "").strip():
+            api_key, self.key_source = os.environ[API_KEY_ENV], "environment"
+        else:
+            api_key, self.key_source = stored_key(base_url), "file"
+        api_key = (api_key or "").strip()
         if not api_key:
             raise error_for_status(
-                401, f"No API key: pass api_key= or set {API_KEY_ENV}"
+                401,
+                f"No API key: run `mc auth login`, set {API_KEY_ENV}, or pass api_key=",
             )
-        if not api_key.isprintable() or not api_key.isascii():
-            # Said without the key: an HTTP library's error would print it whole.
-            raise PostTrainingError(
-                "The API key has characters a header can't carry (a line break, "
-                "say, from pasting it); check it"
-            )
-        base_url = (
-            (base_url or os.environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
-        ).rstrip("/")
+        check_api_key(api_key)
         headers = {
             "X-API-Key": api_key,
             "x-client-id": __package_name__,
