@@ -129,6 +129,24 @@ def test_a_refused_key_is_an_auth_error_and_is_not_saved(capsys, gw, monkeypatch
     assert not credentials.credentials_path().exists()
 
 
+def test_login_takes_the_key_as_an_argument(capsys, gw, monkeypatch):
+    # For scripts and agents: `macrocosmos auth login KEY [--base-url URL]`.
+    code, out, _ = cli(capsys, "auth", "login", "test-key", "--base-url", GW)
+    assert code == 0 and "Logged in" in out and "test-key" not in out
+    assert credentials.stored_key(GW) == "test-key"
+    code, _, err = cli(capsys, "auth", "login", "wrong-key", "--force")
+    assert code == 3 and credentials.stored_key(GW) == "test-key"  # refused: kept
+
+
+def test_help_has_no_bare_command_line(capsys):
+    for argv in (["--help"], ["auth", "--help"]):
+        with pytest.raises(SystemExit):
+            main(argv)
+        lines = [line.strip() for line in capsys.readouterr().out.splitlines()]
+        assert "commands:" in lines and "COMMAND" not in lines
+        assert any(line.startswith(("auth ", "login ")) for line in lines)
+
+
 def test_login_wont_replace_a_saved_key_without_force(capsys, gw, monkeypatch):
     credentials.store_key(GW, "test-key")
     code, _, err = cli(

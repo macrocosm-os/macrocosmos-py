@@ -56,7 +56,7 @@ def auth_login(args: Namespace, out: Output) -> None:
         if answer.strip().lower() not in ("y", "yes"):
             out.note("Kept the saved key.")
             return
-    key = _read_key(out)
+    key = (args.api_key or "").strip() or _read_key(out)
     # Checked before anything is saved: a refused key is an authentication error (exit 3).
     client = context.make_client(base_url, api_key=key)
     try:
