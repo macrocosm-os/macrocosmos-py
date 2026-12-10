@@ -294,10 +294,10 @@ def test_model_list(capsys, gw, logged_in):
     gw.retired_models = ["Qwen/Qwen2-7B"]
     code, out, _ = cli(capsys, "model", "list")
     lines = out.splitlines()
-    assert code == 0 and lines[0] == "3 base models"
-    assert lines[1].split() == ["MODEL", "MAX", "CONTEXT", "TRAINABLE", "SAMPLEABLE"]
-    assert lines[2].split() == ["Qwen/Qwen2-7B", "5120", "no", "no"]  # retired
-    assert lines[4].split() == ["Qwen/Qwen3-8B", "5120", "yes", "yes"]
+    assert code == 0 and len(lines) == 4  # the header and 3 models, no title
+    assert lines[0].split() == ["MODEL", "MAX", "CONTEXT", "TRAINABLE", "SAMPLEABLE"]
+    assert lines[1].split() == ["Qwen/Qwen2-7B", "5120", "no", "no"]  # retired
+    assert lines[3].split() == ["Qwen/Qwen3-8B", "5120", "yes", "yes"]
     code, out, _ = cli(capsys, "model", "list", "--json")
     rows = {m["model_name"]: m for m in as_json(out)["models"]}
     assert rows["Qwen/Qwen3-8B"] == {  # Tinker's SupportedModel fields

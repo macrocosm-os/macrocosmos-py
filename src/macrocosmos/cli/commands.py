@@ -254,8 +254,7 @@ def model_list(args: Namespace, out: Output) -> None:
             ],
             "No base models.",
             styles=[CYAN, None, green_red, green_red],
-            title=count(len(models), "base model"),
-        ),
+        ),  # no title, as Tinker's `model list`
     )
 
 
