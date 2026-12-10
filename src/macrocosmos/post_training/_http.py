@@ -39,7 +39,7 @@ API_PREFIX = (os.environ.get(API_PREFIX_ENV) or "/v1").rstrip("/")
 # SAMPLE_MAX_IN_FLIGHT samples submit and poll through that client, and httpcore's
 # pool rescans every request it holds whenever one starts or ends: with ~2,000
 # queued in it, that blocked the loop long enough for queued requests to wait out
-# the 30 s pool timeout (`PoolTimeout`) while connections sat free (C7, 9 Dec).
+# the 30 s pool timeout (`PoolTimeout`) while connections sat free.
 MAX_CONNECTIONS = 100
 
 

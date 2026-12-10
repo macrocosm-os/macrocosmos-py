@@ -180,7 +180,7 @@ def test_a_failure_that_is_not_retryable_is_not_sent_again(gw, service):
 
 def test_a_submission_that_got_no_connection_from_the_pool_is_sent_again(gw, service):
     # PoolTimeout: no connection of the client's own pool came free in time, so the
-    # request never left (C7, 9 Dec: it ended a run as "APIConnectionError: POST /sampling: ").
+    # request never left (it used to end a run as "APIConnectionError: POST /sampling: ").
     sampler = service.create_sampling_client(base_model=MODEL)
     gw.raise_next.append(httpx.PoolTimeout("no connection came free"))
     assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
@@ -206,7 +206,7 @@ def test_opening_a_session_after_a_pool_timeout_opens_one_session(gw, service):
 
 def test_async_sends_never_outnumber_the_pools_connections(monkeypatch):
     # With thousands of requests queued in it, httpcore's pool stalled the loop long
-    # enough for them to time out waiting (C7): the SDK hands it no more than it can send.
+    # enough for them to time out waiting: the SDK hands it no more than it can send.
     monkeypatch.setattr(_http, "MAX_CONNECTIONS", 3)
     now = most = 0
 
