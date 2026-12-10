@@ -78,8 +78,21 @@ def download_files(
             if overwrite:
                 os.replace(part, out / name)
             else:
-                os.link(part, out / name)  # fails if the name exists: no overwrite
+                _commit_new(part, out / name)
         finally:
             if os.path.exists(part):
                 os.unlink(part)
     return {name: len(data) for name, data in sorted(files.items())}
+
+
+def _commit_new(part: str, final: Path) -> None:
+    """Move `part` to `final` only if nothing is there: a hard link refuses an
+    existing name; where links aren't supported (exFAT), check, then rename."""
+    try:
+        os.link(part, final)
+    except FileExistsError:
+        raise
+    except OSError:
+        if final.exists():
+            raise FileExistsError(17, "File exists", str(final)) from None
+        os.replace(part, final)

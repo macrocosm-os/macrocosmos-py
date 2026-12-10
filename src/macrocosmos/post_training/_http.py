@@ -47,8 +47,9 @@ def check_api_key(api_key: str) -> None:
 
 def _check_prefix(prefix: str) -> None:
     """The prefix is a path on the gateway, never a URL: a saved key is chosen by
-    the gateway's URL, so a request must not go to another host."""
-    if (
+    the gateway's URL, so a request must not go to another host. Empty ("/")
+    is the gateway's root."""
+    if prefix and (
         not prefix.startswith("/")
         or prefix.startswith("//")
         or any(c in prefix for c in ":?#\\@")

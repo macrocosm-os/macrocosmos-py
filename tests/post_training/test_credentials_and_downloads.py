@@ -47,6 +47,11 @@ def test_replace_false_keeps_a_saved_key():
     assert credentials.stored_key("https://gw.test") == "first"
 
 
+def test_the_gateway_root_is_a_valid_prefix(monkeypatch):
+    monkeypatch.setattr(_http, "API_PREFIX", "")  # MACROCOSMOS_..._API_PREFIX=/
+    _http.Gateway(api_key="k", base_url="https://gw.test").close()
+
+
 @pytest.mark.parametrize("prefix", ["https://evil.test/v1", "//evil.test/v1", "v1"])
 def test_the_api_prefix_must_be_a_path(monkeypatch, prefix):
     monkeypatch.setattr(_http, "API_PREFIX", prefix)
@@ -64,3 +69,19 @@ def test_a_download_doesnt_overwrite_unless_asked(gw, tmp_path):
             download_files(path, str(tmp_path), client=service, overwrite=False)
     assert (tmp_path / "adapter_config.json").read_text() == "edited"
     assert sorted(written) == sorted(p.name for p in tmp_path.iterdir())
+
+
+def test_a_download_works_where_hard_links_dont(gw, tmp_path, monkeypatch):
+    import os
+
+    def no_links(src, dst):
+        raise OSError(1, "Operation not permitted")  # exFAT and the like
+
+    monkeypatch.setattr(os, "link", no_links)
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        path = trainer.save_weights_for_sampler().result().path
+        written = download_files(path, str(tmp_path), client=service, overwrite=False)
+        assert written
+        with pytest.raises(FileExistsError):
+            download_files(path, str(tmp_path), client=service, overwrite=False)

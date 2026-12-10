@@ -109,6 +109,15 @@ def to_json(value: Any) -> Any:
     return value
 
 
+def _printable(value: Any) -> str:
+    """Text from the service, with control characters shown escaped (`\\x1b`),
+    so a name can't move the cursor or recolour the terminal or a log."""
+    text = str(value)
+    if text.isprintable():
+        return text
+    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in text)
+
+
 def table(
     headers: Sequence[str],
     rows: List[Sequence[Any]],
@@ -121,7 +130,7 @@ def table(
     or a function of the cell's value. Padding is measured before colouring."""
     if not rows:
         return empty
-    text = [["-" if c in (None, "") else str(c) for c in r] for r in rows]
+    text = [["-" if c in (None, "") else _printable(c) for c in r] for r in rows]
     widths = [
         max([len(str(h))] + [len(r[i]) for r in text]) for i, h in enumerate(headers)
     ]
@@ -145,7 +154,8 @@ def fields(pairs: Sequence[Sequence[Any]]) -> str:
     """`label: value` lines, labels aligned and bold."""
     width = max(len(str(label)) for label, _ in pairs)
     return "\n".join(
-        f"{paint(f'{label}:'.ljust(width + 1), 'bold')} {'-' if value in (None, '') else value}"
+        f"{paint(f'{label}:'.ljust(width + 1), 'bold')} "
+        f"{'-' if value in (None, '') else _printable(value)}"
         for label, value in pairs
     )
 
