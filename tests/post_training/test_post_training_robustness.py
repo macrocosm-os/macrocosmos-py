@@ -112,7 +112,9 @@ def test_async_variants_follow_tinkers_shapes(service):
 
     fb, step, response = asyncio.run(main())
     assert (
-        len(fb.loss_fn_outputs) == 1 and step.step == 1 and len(response.sequences) == 3
+        len(fb.loss_fn_outputs) == 1
+        and step.metrics is not None
+        and len(response.sequences) == 3
     )
 
 

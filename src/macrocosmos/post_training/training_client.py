@@ -314,8 +314,7 @@ class TrainingClient:
                 result = self._wait(handle, _remaining(deadline))
                 if not result.get("replay"):
                     return OptimStepResponse(
-                        metrics=_optim_metrics(result.get("metrics")),
-                        step=result.get("step"),
+                        metrics=_optim_metrics(result.get("metrics"))
                     )
                 # The trainer restarted and lost this step's gradients: send them again.
                 replays += 1
@@ -571,13 +570,13 @@ class TrainingClient:
         return APIFuture(resolve, label=f"save_state({name})")
 
     def load_state(self, path: str) -> APIFuture[LoadWeightsResponse]:
-        """Load a saved state's weights and step; AdamW starts fresh. `path` is one
+        """Load a saved state's weights; AdamW starts fresh. `path` is one
         `save_state` returned, or `mc://{model_id}/latest`, of this model or of
         another session's (open or closed) on the same base model and LoRA rank."""
         return self._load_state(path, optimizer=False)
 
     def load_state_with_optimizer(self, path: str) -> APIFuture[LoadWeightsResponse]:
-        """Load a saved state exactly: weights, step and AdamW's moments."""
+        """Load a saved state exactly: weights and AdamW's moments."""
         return self._load_state(path, optimizer=True)
 
     def _load_state(
@@ -596,10 +595,10 @@ class TrainingClient:
                 )
             handle = self._submit("load_state", {"path": path, "optimizer": optimizer})
             result = self._wait(handle, None)
-            step = self._step = int(result["step"])
+            self._step = int(result["step"])
             self._named_saves.clear()  # their step numbers no longer mean these weights
         return APIFuture.completed(
-            LoadWeightsResponse(path=path, step=step), label=f"load_state({path})"
+            LoadWeightsResponse(path=path), label=f"load_state({path})"
         )
 
     # --- async variants, shaped like Tinker's: await once to submit, again for the result

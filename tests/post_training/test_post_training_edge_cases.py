@@ -47,7 +47,8 @@ def test_an_optim_step_that_fails_to_send_can_be_sent_again(gw):
         gw.fail_next(500)
         with pytest.raises(post_training.InternalServerError):
             trainer.optim_step(types.AdamParams())
-        assert trainer.optim_step(types.AdamParams()).result().step == 1
+        trainer.optim_step(types.AdamParams()).result()
+        assert gw.trainer[trainer.model_id]["step"] == 1
         sent = [json.loads(r.content) for r in gw.calls("POST", r".+/optim_step")]
         assert [(b["at_step"], b["pending"]) for b in sent] == [(0, 1), (0, 1)]
 
@@ -61,7 +62,8 @@ def test_a_split_batch_that_fails_halfway_is_reconciled_by_the_next_step(gw):
             trainer.forward_backward(big, "importance_sampling")
         # The call failed, so none of it is part of the step, as on Tinker. The
         # trainer holds its first request: the step's count makes it drop that.
-        assert trainer.optim_step(types.AdamParams()).result().step == 1
+        trainer.optim_step(types.AdamParams()).result()
+        assert gw.trainer[trainer.model_id]["step"] == 1
         assert len(gw.calls("POST", r".+/forward_backward")) == 2  # nothing resent
 
 
@@ -75,7 +77,8 @@ def test_a_replay_interrupted_by_a_timeout_resumes_without_resending_twice(gw):
         with pytest.raises(post_training.APITimeoutError):
             step.result(timeout=0.3)
         gw.release()
-        assert step.result().step == 1
+        step.result()
+        assert gw.trainer[trainer.model_id]["step"] == 1
         assert (
             len(gw.calls("POST", r".+/forward_backward")) == 2
         )  # original + one resend

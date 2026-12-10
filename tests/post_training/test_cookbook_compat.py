@@ -109,7 +109,8 @@ def test_a_step_still_applies_after_the_trainer_turns_a_call_down(picky, trainer
     trainer.forward_backward([sft_datum(5)], "cross_entropy").result()
     with pytest.raises(tinker.RequestFailedError, match="turned this request down"):
         trainer.forward_backward([bad_datum(5)], "cross_entropy").result()
-    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+    trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+    assert trainer._step == 1
     sent = json.loads(picky.calls("POST", r".*/optim_step")[-1].content)
     assert sent["pending"] == 1  # the turned-down call isn't counted
 
@@ -117,7 +118,8 @@ def test_a_step_still_applies_after_the_trainer_turns_a_call_down(picky, trainer
 def test_a_turned_down_call_nobody_waited_for_is_left_out_of_a_replay(picky, trainer):
     trainer.forward_backward([sft_datum(5)], "cross_entropy")
     trainer.forward_backward([bad_datum(5)], "cross_entropy")  # its future isn't read
-    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+    trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+    assert trainer._step == 1
     sent = [json.loads(r.content) for r in picky.calls("POST", r".*/forward_backward")]
     # Only the good one is resent.
     assert [BAD in r["data"][0]["tokens"] for r in sent] == [False, True, False]
@@ -154,9 +156,8 @@ def test_a_split_call_with_a_rejected_part_leaves_none_of_it_in_the_step(gw):
             ).result()
         sent = gw.calls("POST", r".*/forward_backward")
         assert len(sent) == 2  # split in two, and the trainer took the first part
-        assert (
-            trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
-        )
+        trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+        assert gw.trainer[trainer.model_id]["step"] == 1
         # Part of the failed call may be on the trainer (here: its first request),
         # so the step's count is one it can't hold (0 live + 2 + 1): the trainer
         # drops the step's data, and nothing of the failed call is resent.
@@ -312,7 +313,8 @@ def test_a_call_turned_down_when_resent_doesnt_stop_the_step(
     trainer.forward_backward([bad_datum(5)], "cross_entropy")  # not read
     monkeypatch.setattr(trainer, "_job_failed", lambda h: False)  # an inconclusive look
     picky.restart_trainer()  # the step is replayed, and the bad call resent
-    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+    trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+    assert trainer._step == 1
 
 
 def test_a_model_that_cant_be_read_releases_its_session(gw, monkeypatch):
@@ -356,7 +358,8 @@ def test_a_call_turned_down_when_resent_says_so_to_its_future(
     picky.restart_trainer()
     # When the step resends it, the trainer turns it down.
     picky.reject = lambda body: len(body["data"][0]["tokens"]) == 6
-    assert trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
+    trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+    assert trainer._step == 1
     assert good.result().loss_fn_outputs
     with pytest.raises(tinker.RequestFailedError):
         flaky.result()  # its gradients were dropped: no false success
@@ -584,9 +587,8 @@ def test_a_replay_finishes_even_when_warnings_are_errors(picky, trainer, monkeyp
     picky.reject = lambda body: len(body["data"][0]["tokens"]) == 6
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        assert (
-            trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result().step == 1
-        )
+        trainer.optim_step(tinker.AdamParams(learning_rate=1e-4)).result()
+        assert trainer._step == 1
 
 
 def test_adam_params_are_numbers_only_whatever_their_form():
@@ -782,7 +784,8 @@ def test_a_replay_that_cant_resend_a_call_whole_fails_it_and_the_rest(gw, monkey
         monkeypatch.setattr(trainer, "_submit_data", down_partway)
         gw.restart_trainer()
         step = trainer.optim_step(tinker.AdamParams(learning_rate=1e-4))
-        assert step.result().step == 1  # it went on without them
+        step.result()  # it went on without them
+        assert gw.trainer[trainer.model_id]["step"] == 1
         # Neither call was resent whole: their futures fail for good, not with a
         # network error they'd keep raising unsettled, nor with a lost result.
         for future in (split, later):

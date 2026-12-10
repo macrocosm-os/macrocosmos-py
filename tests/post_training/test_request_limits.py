@@ -162,7 +162,8 @@ def test_a_split_call_stops_sending_once_a_part_is_turned_down():
         with pytest.raises(post_training.RequestFailedError, match="turned this"):
             future.result()
         step = trainer.optim_step(post_training.AdamParams(learning_rate=1e-4))
-        assert step.result().step == 1
+        step.result()
+        assert trainer._step == 1
         # Nothing of the call reached the trainer, so the step holds nothing.
         sent = [json.loads(r.content) for r in gw.calls("POST", r".*/optim_step")]
         assert [s["pending"] for s in sent] == [0]
