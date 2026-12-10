@@ -311,6 +311,7 @@ class Gateway:
         *,
         idempotent: bool = True,
         retries: int = _RETRIES,
+        busy_retries: Optional[int] = None,
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
     ) -> Any:
@@ -326,14 +327,20 @@ class Gateway:
 
         `retries` and `timeout` (seconds) change this per call: fewer for calls
         that must not linger, such as closing sessions at exit; more for
-        sampling (SAMPLE_BUSY_RETRIES).
+        sampling result checks (SAMPLE_BUSY_RETRIES). `busy_retries`, if given,
+        counts the retries of a request the gateway didn't take (429, 503, never
+        sent) apart from `retries`, which then covers only the rest: a sampling
+        send waits out a busy gateway without resending, as often, a batch the
+        gateway may already have.
 
         A 402 that credit can clear pauses and sends the request again, as on
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once.
         """
         content, headers, extra = self._prepare(body, timeout)
-        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        steps = self._exchange(
+            method, path, idempotent, retries, busy_retries, pause_on_billing
+        )
         try:
             step = next(steps)
             while True:
@@ -365,6 +372,7 @@ class Gateway:
         *,
         idempotent: bool = True,
         retries: int = _RETRIES,
+        busy_retries: Optional[int] = None,
         pause_on_billing: bool = True,
         wait: Optional[Callable[[float], Awaitable[None]]] = None,
         ready: Optional[Callable[[], None]] = None,
@@ -380,7 +388,9 @@ class Gateway:
             self._ahttp = httpx.AsyncClient(**self._async_args)
         if self._asends is None:  # made on the SDK's loop, as the client
             self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
-        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        steps = self._exchange(
+            method, path, idempotent, retries, busy_retries, pause_on_billing
+        )
         try:
             step = next(steps)
             while True:
@@ -418,31 +428,43 @@ class Gateway:
         path: str,
         idempotent: bool,
         retries: int,
+        busy_retries: Optional[int],
         pause_on_billing: bool,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
         or the transport error thrown in), or a number of seconds to wait, and
         returns the decoded reply."""
-        attempt = -1
-        while attempt < retries:
-            attempt += 1
-            last = attempt == retries
+        # Retries left: of a request the gateway didn't take, and of the rest.
+        # Without `busy_retries` both draw on `retries`.
+        left = {"busy": busy_retries or 0, "other": retries}
+        spent = 0
+
+        def again(busy: bool) -> bool:
+            """Whether to retry; if so, counts it."""
+            nonlocal spent
+            kind = "busy" if busy and busy_retries is not None else "other"
+            if left[kind] <= 0:
+                return False
+            left[kind] -= 1
+            spent += 1
+            return True
+
+        while True:
             try:
                 resp = yield None
             except _NOT_SENT as e:
-                if last:
+                if not again(busy=True):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             except httpx.TransportError as e:
-                if last or not idempotent:
+                if not (idempotent and again(busy=False)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
                 status = resp.status_code
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))
                     if delay is not None:
-                        yield delay
-                        attempt -= 1  # a pause isn't one of the retries
+                        yield delay  # a pause isn't one of the retries
                         continue
                 elif (
                     resp.is_success and method != "GET" and not path.endswith("/close")
@@ -450,17 +472,17 @@ class Gateway:
                     # The gateway checks credit on every write but close: this one
                     # passed, so any pause is over, whoever was waiting it out.
                     self._billing.resumed()
-                retry = status in _NOT_ACCEPTED or (
-                    idempotent and status in _MAYBE_DONE
-                )
-                if last or not retry:
+                if status in _NOT_ACCEPTED:
+                    retry = again(busy=True)
+                else:
+                    retry = idempotent and status in _MAYBE_DONE and again(busy=False)
+                if not retry:
                     return _decode(resp)
                 wait = _retry_after(resp)
                 if wait is not None:
                     yield wait
                     continue
-            yield _backoff(attempt)
-        raise AssertionError("unreachable")
+            yield _backoff(spent - 1)
 
     @property
     def max_request_bytes(self) -> int:

@@ -38,8 +38,8 @@ SAMPLE_RETRIES = 3
 _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 #: How many times a sampling send or result check is retried, up from the 4 other
 #: calls get, so a busy gateway (429, 503) is waited out: with a 10 s
-#: `Retry-After` and its jitter, 5 to 7.5 minutes. It also covers the other
-#: errors a call retries (502, 504, dropped connections).
+#: `Retry-After` and its jitter, 5 to 7.5 minutes. A result check, a read, also
+#: retries 502, 504 and dropped connections this often; a send doesn't.
 SAMPLE_BUSY_RETRIES = 30
 # When the gateway doesn't say whether a failure is `retryable`, these errors from a
 # sampler's own infrastructure are treated as retryable.
@@ -332,7 +332,11 @@ class SamplingClient:
             "/sampling",
             body,
             idempotent=named,
-            retries=SAMPLE_BUSY_RETRIES,
+            # Only turned away: the gateway spots a resent batch only on the
+            # replica that took it, so after a 502, 504 or a lost reply a resend
+            # landing on another one samples it again (billed once). Those get
+            # the usual few retries.
+            busy_retries=SAMPLE_BUSY_RETRIES,
             wait=wait,
             ready=ready,
         )
