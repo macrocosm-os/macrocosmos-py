@@ -85,3 +85,29 @@ def test_a_download_works_where_hard_links_dont(gw, tmp_path, monkeypatch):
         assert written
         with pytest.raises(FileExistsError):
             download_files(path, str(tmp_path), client=service, overwrite=False)
+
+
+def test_without_hard_links_a_file_written_meanwhile_isnt_overwritten(
+    gw, tmp_path, monkeypatch
+):
+    import os
+
+    real_open = os.open
+
+    def no_links(src, dst):
+        raise OSError(1, "Operation not permitted")
+
+    def another_writer_first(path, flags, *args):
+        if str(path).endswith("adapter_config.json"):  # it lands between our steps
+            with open(path, "w") as f:
+                f.write("theirs")
+        return real_open(path, flags, *args)
+
+    monkeypatch.setattr(os, "link", no_links)
+    monkeypatch.setattr(os, "open", another_writer_first)
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        path = trainer.save_weights_for_sampler().result().path
+        with pytest.raises(FileExistsError):
+            download_files(path, str(tmp_path), client=service, overwrite=False)
+    assert (tmp_path / "adapter_config.json").read_text() == "theirs"
