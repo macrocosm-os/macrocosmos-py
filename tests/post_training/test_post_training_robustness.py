@@ -3,10 +3,11 @@
 import asyncio
 import json
 
+import httpx
 import pytest
 
 from macrocosmos import post_training
-from macrocosmos.post_training import types
+from macrocosmos.post_training import _http, types
 
 from .helpers import MODEL
 
@@ -179,6 +180,65 @@ def test_a_failure_that_is_not_retryable_is_not_sent_again(gw, service):
     assert len(gw.calls("POST", r"/v1/sampling")) == 1
 
 
+def test_a_submission_that_got_no_connection_from_the_pool_is_sent_again(gw, service):
+    # PoolTimeout: no connection of the client's own pool came free in time, so the
+    # request never left (it used to end a run as "APIConnectionError: POST /sampling: ").
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.raise_next.append(httpx.PoolTimeout("no connection came free"))
+    assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
+    # The gateway saw it once: paid once.
+    assert len(gw.calls("POST", r"/v1/sampling")) == 1
+
+
+def test_a_submission_whose_answer_timed_out_is_still_not_sent_again(gw, service):
+    # A read timeout comes after the request went out: the gateway may have taken it.
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.raise_next.append(httpx.ReadTimeout("no answer"))
+    with pytest.raises(post_training.APIConnectionError):
+        sampler.sample([1, 2, 3], num_samples=2).result()
+    assert gw.calls("POST", r"/v1/sampling") == []  # no second try reached the gateway
+
+
+def test_opening_a_session_after_a_pool_timeout_opens_one_session(gw, service):
+    gw.raise_next.append(httpx.PoolTimeout("no connection came free"))
+    service.create_lora_training_client(base_model=MODEL).result()
+    assert len(gw.calls("POST", r"/v1/sessions")) == 1
+    assert len(gw.sessions) == 1
+
+
+def test_async_sends_never_outnumber_the_pools_connections(monkeypatch):
+    # With thousands of requests queued in it, httpcore's pool stalled the loop long
+    # enough for them to time out waiting: the SDK hands it no more than it can send.
+    monkeypatch.setattr(_http, "MAX_CONNECTIONS", 3)
+    now = most = 0
+
+    async def handler(request):
+        nonlocal now, most
+        now += 1
+        most = max(most, now)
+        await asyncio.sleep(0.01)
+        now -= 1
+        return httpx.Response(200, json={"handle": "h"})
+
+    gw = _http.Gateway(
+        api_key="test-key",
+        base_url="http://gw.test",
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def submit_all():
+        await asyncio.gather(
+            *(
+                gw.arequest("POST", "/sampling", {"i": i}, idempotent=False)
+                for i in range(20)
+            )
+        )
+
+    asyncio.run(submit_all())
+    assert most == 3
+    assert gw._async_args["limits"].max_keepalive_connections == 3
+
+
 def test_without_the_flag_a_connection_reset_counts_as_retryable(
     gw, service, no_backoff
 ):
@@ -189,3 +249,55 @@ def test_without_the_flag_a_connection_reset_counts_as_retryable(
     ]
     assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
     assert len(gw.calls("POST", r"/v1/sampling")) == 2
+
+
+class _Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _hiccuping_future(monkeypatch, *, replies):
+    """A future whose every wait fails with a 503 after 100 s; `replies`: the
+    gateway answered during each wait. Gives up for good after 100 waits."""
+    from macrocosmos.post_training import _http, futures
+    from macrocosmos.post_training.errors import InternalServerError, RequestFailedError
+
+    clock = _Clock()
+    monkeypatch.setattr(futures.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(futures.time, "sleep", clock.sleep)
+    waits = []
+
+    def resolve(_timeout):
+        waits.append(clock.now)
+        clock.now += 100.0  # a slow failure: polls or retries for 100 s
+        # This waiting thread's last reply: during this wait, or long ago.
+        _http._replies.at = clock.now - 1.0 if replies else float("-inf")
+        if len(waits) > 100:
+            raise RequestFailedError("gave up")
+        raise InternalServerError("busy", status_code=503)
+
+    return futures.APIFuture(resolve, label="job"), waits
+
+
+def test_future_gives_up_on_failures_with_no_reply_in_between(monkeypatch):
+    from macrocosmos.post_training.errors import InternalServerError
+
+    future, waits = _hiccuping_future(monkeypatch, replies=False)
+    with pytest.raises(InternalServerError):
+        future.future().result(timeout=10)
+    assert len(waits) <= 19  # 30 minutes of 100 s failures
+
+
+def test_future_keeps_going_while_the_gateway_answers(monkeypatch):
+    from macrocosmos.post_training.errors import RequestFailedError
+
+    future, waits = _hiccuping_future(monkeypatch, replies=True)
+    with pytest.raises(RequestFailedError, match="gave up"):
+        future.future().result(timeout=10)
+    assert len(waits) == 101  # well past 30 minutes: each wait had replies

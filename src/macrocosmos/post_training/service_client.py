@@ -49,6 +49,11 @@ class PostTrainingClient:
     queued at once, as on Tinker. The gateway sets both (5 MiB and 50 MiB today);
     pass them, or set `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` /
     `..._MAX_INFLIGHT_BYTES`, to override it.
+
+    A sample waits up to `sample_timeout` seconds for its result (2 hours by
+    default, as Tinker's progress timeout; 0: no limit), or
+    `MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S`. `.result(timeout=...)` bounds a
+    single wait without giving up on the sample.
     """
 
     def __init__(
@@ -61,6 +66,7 @@ class PostTrainingClient:
         transport: Optional[httpx.BaseTransport] = None,
         max_request_bytes: Optional[int] = None,
         max_inflight_bytes: Optional[int] = None,
+        sample_timeout: Optional[float] = None,
         **_tinker_options: Any,  # user_metadata, project_id, display_name: accepted, unused
     ) -> None:
         self._gw = Gateway(
@@ -71,6 +77,7 @@ class PostTrainingClient:
             transport=transport,
             max_request_bytes=max_request_bytes,
             max_inflight_bytes=max_inflight_bytes,
+            sample_timeout=sample_timeout,
         )
         self._sessions: List[str] = []
         self._closed: Set[str] = set()
