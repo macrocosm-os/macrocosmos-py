@@ -34,7 +34,12 @@ DEFAULT_BASE_URL = "https://iota-post-training-gateway.api.macrocosmos.ai"
 API_PREFIX = (os.environ.get(API_PREFIX_ENV) or "/v1").rstrip("/")
 
 # Connections each HTTP client may open to one host, every one of them kept open
-# between requests (see Gateway.__init__).
+# between requests (see Gateway.__init__). Also how many of the async client's
+# requests go out at once; the rest wait their turn in `arequest`. Up to
+# SAMPLE_MAX_IN_FLIGHT samples submit and poll through that client, and httpcore's
+# pool rescans every request it holds whenever one starts or ends: with ~2,000
+# queued in it, that blocked the loop long enough for queued requests to wait out
+# the 30 s pool timeout (`PoolTimeout`) while connections sat free (C7, 9 Dec).
 MAX_CONNECTIONS = 100
 
 
@@ -85,17 +90,6 @@ _RETRIES = 4
 # our own pool came free in time (`PoolTimeout`). Sending it again is safe for any
 # call, as for _NOT_ACCEPTED.
 _NOT_SENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
-
-# Connections the async client (sampling, on the SDK's loop) keeps to the gateway,
-# and how many of its requests go out at once; the rest wait their turn here. Up to
-# SAMPLE_MAX_IN_FLIGHT samples submit and poll through it at once, and httpcore's
-# pool rescans every request it holds whenever one starts or ends: with ~2,000
-# queued in it, that blocked the loop long enough for queued requests to wait out
-# the 30 s pool timeout (`PoolTimeout`) while connections sat free (C7, 9 Dec).
-# Every connection is kept alive: a pool that prunes idle ones above a lower
-# keep-alive count reopens them under load, and can close one a request was just
-# handed.
-ASYNC_CONNECTIONS = 100
 
 # Out of credit (402), as on Tinker: the gateway refuses new work before it
 # reaches a GPU, keeps the session, and reads the balance on every request. So
@@ -194,13 +188,9 @@ class Gateway:
             "transport": transport
             if transport is None or hasattr(transport, "handle_async_request")
             else _AsyncOverSync(transport),
-            "limits": httpx.Limits(
-                max_connections=ASYNC_CONNECTIONS,
-                max_keepalive_connections=ASYNC_CONNECTIONS,
-            ),
         }
         self._ahttp: Optional[httpx.AsyncClient] = None
-        # At most ASYNC_CONNECTIONS of `arequest`'s sends at once (made with `_ahttp`).
+        # At most MAX_CONNECTIONS of `arequest`'s sends at once (made with `_ahttp`).
         self._asends: Optional[asyncio.Semaphore] = None
         # Signed storage URLs carry their own authorisation: never send them the API key.
         self._storage = httpx.Client(
@@ -276,7 +266,7 @@ class Gateway:
         if self._ahttp is None:
             self._ahttp = httpx.AsyncClient(**self._async_args)
         if self._asends is None:  # made on the SDK's loop, as the client
-            self._asends = asyncio.Semaphore(ASYNC_CONNECTIONS)
+            self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
         steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
         try:
             step = next(steps)
