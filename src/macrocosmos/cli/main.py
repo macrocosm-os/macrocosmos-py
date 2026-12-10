@@ -64,6 +64,17 @@ def _is_auth(error: BaseException) -> bool:
     return isinstance(error, (AuthenticationError, PermissionDeniedError))
 
 
+class _Help(argparse.RawDescriptionHelpFormatter):
+    """argparse's help, without the bare `COMMAND` line it prints above the list
+    of commands."""
+
+    def _format_action(self, action: argparse.Action) -> str:
+        text = super()._format_action(action)
+        if isinstance(action, argparse._SubParsersAction):
+            text = text.split("\n", 1)[-1]
+        return text
+
+
 def build_parser() -> argparse.ArgumentParser:
     # --json and --base-url work before or after the command (`macrocosmos --json
     # run list` and `macrocosmos run list --json`): every parser has them, with
@@ -82,7 +93,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="macrocosmos",
         description=__doc__,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_Help,
         parents=[common],
     )
     # No set_defaults for --json/--base-url here: `parents` shares one option
@@ -97,14 +108,18 @@ def build_parser() -> argparse.ArgumentParser:
         run: Callable[..., None],
         help: str,
     ) -> argparse.ArgumentParser:
-        p = sub.add_parser(name, parents=[common], help=help, description=help)
+        p = sub.add_parser(
+            name, parents=[common], help=help, description=help, formatter_class=_Help
+        )
         p.set_defaults(handler=run)
         return p
 
     def group(
         name: str, help: str
     ) -> "argparse._SubParsersAction[argparse.ArgumentParser]":
-        p = groups.add_parser(name, parents=[common], help=help, description=help)
+        p = groups.add_parser(
+            name, parents=[common], help=help, description=help, formatter_class=_Help
+        )
         p.set_defaults(handler=lambda args, out: p.print_help())
         return p.add_subparsers(title="commands", metavar="COMMAND")
 
@@ -116,6 +131,13 @@ def build_parser() -> argparse.ArgumentParser:
         "login",
         commands.auth_login,
         "check an API key and save it for this gateway",
+    )
+    login.add_argument(
+        "api_key",
+        nargs="?",
+        metavar="API_KEY",
+        help="the key; without it, paste it when asked or pipe it in "
+        "(which keeps it out of your shell history)",
     )
     login.add_argument(
         "--force", action="store_true", help="replace a saved key without asking"
