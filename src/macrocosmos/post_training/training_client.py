@@ -581,8 +581,16 @@ class TrainingClient:
         return self._load_state(path, optimizer=True)
 
     def _load_state(
-        self, path: str, *, optimizer: bool
+        self,
+        path: str,
+        *,
+        optimizer: bool,
+        job: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
     ) -> APIFuture[LoadWeightsResponse]:
+        """Load a saved state and wait for it. With `job`, the load it submits is
+        kept there, so waiting again (after a network error) polls that same load
+        rather than sending another, which could load a newer `latest`."""
         from .rest_client import parse_state_path
 
         parse_state_path(path)  # an adapter's path, or a typo, fails here, not on a GPU
@@ -597,17 +605,29 @@ class TrainingClient:
                     "load_state would drop the gradients of the forward_backward calls "
                     "sent since the last optim_step; call optim_step first"
                 )
-            # The gateway's 404 for a state never saved names this model (the
-            # route's), not the path asked for: say the path.
+            handle = (job or {}).get("handle")
+            if handle is None:
+                try:
+                    handle = self._submit(
+                        "load_state", {"path": path, "optimizer": optimizer}
+                    )
+                except NotFoundError as e:
+                    # The gateway's 404 names this model (the route's): say the path.
+                    raise NotFoundError(
+                        f"no saved state at {path} ({e})"
+                        if "state not found" in str(e)
+                        else f"{e} (loading {path})",
+                        status_code=404,
+                        body=e.body,
+                    ) from None
+                if job is not None:
+                    job["handle"] = handle
             try:
-                handle = self._submit(
-                    "load_state", {"path": path, "optimizer": optimizer}
-                )
-            except NotFoundError as e:
-                raise NotFoundError(
-                    f"no saved state at {path} ({e})", status_code=404, body=e.body
+                result = self._wait(handle, timeout)
+            except RequestFailedError as e:  # the job failed: say what it loaded
+                raise RequestFailedError(
+                    f"loading {path}: {e}", handle=e.handle, retryable=e.retryable
                 ) from None
-            result = self._wait(handle, None)
             self._step = int(result["step"])
             self._named_saves.clear()  # their step numbers no longer mean these weights
         return APIFuture.completed(

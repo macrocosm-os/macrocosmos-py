@@ -171,3 +171,86 @@ def test_a_path_that_isnt_a_state_is_refused_before_anything_opens(gw, service, 
     with pytest.raises(ValueError, match="not a saved state's path"):
         source.load_state(path.format(m=source.model_id))
     assert len(gw.calls("POST", r"/v1/sessions")) == opened
+
+
+def _flaky_load_poll(monkeypatch):
+    """The first poll of a load_state job fails with a network error."""
+    from macrocosmos.post_training.training_client import TrainingClient
+
+    real_submit, real_wait = TrainingClient._submit, TrainingClient._wait
+    state = {"last": None, "failed": False}
+
+    def submit(self, op, body):
+        state["last"] = op
+        return real_submit(self, op, body)
+
+    def wait(self, handle, timeout):
+        if state["last"] == "load_state" and not state["failed"]:
+            state["failed"] = True
+            raise post_training.APIConnectionError("connection reset")
+        return real_wait(self, handle, timeout)
+
+    monkeypatch.setattr(TrainingClient, "_submit", submit)
+    monkeypatch.setattr(TrainingClient, "_wait", wait)
+
+
+def test_waiting_again_polls_the_same_load(gw, service, monkeypatch):
+    source = service.create_lora_training_client(base_model=MODEL).result()
+    train(source, 1)
+    _flaky_load_poll(monkeypatch)
+    future = service.create_training_client_from_state(f"mc://{source.model_id}/latest")
+    with pytest.raises(post_training.APIConnectionError):
+        future.result()
+    train(source, 1)  # `latest` moves on meanwhile
+    trainer = future.result()  # the same load, not a second one of the newer latest
+    assert len(gw.calls("POST", r"/v1/models/[^/]+/load_state")) == 1
+    assert trainer._step == 1
+
+
+def test_an_async_resume_that_fails_closes_its_session(gw, service, monkeypatch):
+    import time
+
+    source = service.create_lora_training_client(base_model=MODEL).result()
+    before = open_sessions(gw)
+    _flaky_load_poll(monkeypatch)
+    with pytest.raises(post_training.APIConnectionError):
+        asyncio.run(
+            service.create_training_client_from_state_async(
+                f"mc://{source.model_id}/latest"
+            )
+        )
+    deadline = time.monotonic() + 5
+    while open_sessions(gw) != before and time.monotonic() < deadline:
+        time.sleep(0.02)  # closed in the background
+    assert open_sessions(gw) == before
+
+
+def test_a_resume_honours_the_callers_timeout(gw, service):
+    import time
+
+    source = service.create_lora_training_client(base_model=MODEL).result()
+    gw.hold.add("load_state")
+    future = service.create_training_client_from_state(f"mc://{source.model_id}/latest")
+    start = time.monotonic()
+    with pytest.raises(post_training.APITimeoutError):
+        future.result(timeout=0.2)
+    assert time.monotonic() - start < 2
+    gw.release()
+    assert future.result(timeout=5).model_id
+    assert len(gw.calls("POST", r"/v1/models/[^/]+/load_state")) == 1
+
+
+def test_a_404_that_isnt_a_missing_state_keeps_its_reason(gw, service, monkeypatch):
+    from macrocosmos.post_training.training_client import TrainingClient
+
+    def gone(self, op, body):
+        raise post_training.NotFoundError(
+            "POST /v1/models/x/load_state: 404 model not found", status_code=404
+        )
+
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    monkeypatch.setattr(TrainingClient, "_submit", gone)
+    with pytest.raises(post_training.NotFoundError) as e:
+        trainer.load_state(f"mc://{trainer.model_id}/latest")
+    assert "model not found" in str(e.value) and "no saved state" not in str(e.value)
+    assert f"mc://{trainer.model_id}/latest" in str(e.value)
