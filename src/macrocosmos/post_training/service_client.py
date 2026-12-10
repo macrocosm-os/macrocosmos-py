@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import secrets
 import threading
 from typing import Any, Dict, List, NoReturn, Optional, Set
 
@@ -11,6 +12,7 @@ from .errors import (
     NotSupportedError,
     PostTrainingError,
     RequestFailedError,
+    UnprocessableEntityError,
     refuse_options,
     unsupported,
     unsupported_async,
@@ -402,9 +404,15 @@ class PostTrainingClient:
         if max_output_tokens is not None:
             requirements["max_output_tokens"] = max_output_tokens
         body = {"base_model": base_model, "requirements": requirements}
-        # Not retried blindly: a retry could open a second session. If the
-        # connection drops after sending, the session may exist anyway; the
-        # gateway's idle timeout closes it.
+        # When the gateway takes the client's `session_id`, the open names its
+        # session, so it is retried like any idempotent call: one sent again
+        # after a lost reply gets the session the first one opened. Otherwise it
+        # is not retried blindly, since a retry could open a second session: if
+        # the connection drops after sending, the session may exist anyway, and
+        # the gateway's idle timeout closes it.
+        named = self._gw.supports("client_session_id")
+        if named:
+            body["session_id"] = f"pts-{secrets.token_hex(12)}"
         with self._opened:
             if self._closing:
                 raise PostTrainingError("this client is closed")
@@ -415,9 +423,20 @@ class PostTrainingClient:
         try:
             # Out of credit fails at once, as on Tinker: only work in a running
             # session pauses until credit is added.
-            session = self._gw.request(
-                "POST", "/sessions", body, idempotent=False, pause_on_billing=False
-            )
+            try:
+                session = self._gw.request(
+                    "POST", "/sessions", body, idempotent=named, pause_on_billing=False
+                )
+            except UnprocessableEntityError as e:
+                if not (named and "session_id" in str(e)):
+                    raise
+                # A replica on an older build refuses the field: open without it,
+                # as before (not retried blindly), and stop sending it.
+                self._gw.turn_off("client_session_id", str(e)[:200])
+                del body["session_id"]
+                session = self._gw.request(
+                    "POST", "/sessions", body, idempotent=False, pause_on_billing=False
+                )
         finally:
             with self._opened:
                 self._opening -= 1

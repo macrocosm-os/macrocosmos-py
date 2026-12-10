@@ -406,8 +406,10 @@ def test_a_client_whose_first_open_fails_isnt_kept_for_exit(gw):
     assert service not in service_client._OPEN_CLIENTS
 
 
-def test_a_402_on_a_resent_sample_past_the_pause_stays_a_billing_error(gw, trainer):
+def test_a_402_on_a_resent_sample_past_the_pause_stays_a_billing_error(gw, service):
     gw.client_config["billing_pause_max_s"] = 0  # the gateway turns the pause off
+    # Opening reads the gateway's config: the limit is set before.
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
     future = sampler.sample([1, 2, 3], num_samples=1)

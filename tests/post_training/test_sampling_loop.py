@@ -584,3 +584,41 @@ def test_a_resend_waiting_for_a_send_slot_isnt_sent_past_the_limit(
     sampler._gw.sample_timeout_s = None
     assert future.result(timeout=5).sequences  # waiting again sends it
     assert posts(gw) == 2
+
+
+def test_a_named_resend_stopped_at_the_limit_keeps_its_batch_id(
+    gw, service, monkeypatch
+):
+    import json
+
+    from macrocosmos import post_training as tinker
+    from macrocosmos.post_training import _http
+
+    from .helpers import MODEL
+
+    gw.client_config["client_batch_id"] = True  # the gateway takes batch_id
+    monkeypatch.setattr(sampling_client, "_RETRY_BACKOFF_S", 0.05)
+    monkeypatch.setattr(_http, "_backoff", lambda attempt: 1.0)
+    sampler = service.create_sampling_client(base_model=MODEL)
+    sampler._gw.sample_timeout_s = 0.4
+    gw.fail_next_samples = [("connection reset", True)]
+    real = sampler._gw.arequest
+
+    async def lose_the_resends_reply(method, path, *args, **kw):
+        reply = await real(method, path, *args, **kw)
+        if method == "GET" and reply.get("results") is not None:
+            gw.lose_reply_next.append(("POST", r"/v1/sampling"))
+        return reply
+
+    monkeypatch.setattr(sampler._gw, "arequest", lose_the_resends_reply)
+    future = sampler.sample([1], num_samples=1)
+    with pytest.raises(tinker.APITimeoutError):
+        future.result(timeout=5)  # the gateway took the resend; its reply was lost
+    monkeypatch.setattr(sampler._gw, "arequest", real)
+    sampler._gw.sample_timeout_s = None
+    assert future.result(timeout=5).sequences  # waiting again sends it again...
+    first, resent, again = [
+        json.loads(r.content)["batch_id"] for r in gw.calls("POST", r"/v1/sampling")
+    ]
+    assert resent == again != first  # ...under the same id: one batch, paid once
+    assert len([h for h in gw.jobs if resent in h]) == 1

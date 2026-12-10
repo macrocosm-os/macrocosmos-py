@@ -77,6 +77,16 @@ def url_path(path: str) -> str:
 # server's config. The `max_request_bytes=` / `max_inflight_bytes=` client options
 # or the environment variables above override them; 0 turns the in-flight limit off.
 LIMITS = ("max_request_bytes", "max_inflight_bytes")
+# Optional fields a gateway says it takes, in the same config. Each lets the client
+# name what a call creates, so a call whose reply was lost can be sent again and
+# find what the first one made: a sampling batch (`batch_id`), a session
+# (`session_id`). A gateway without them ignores (or refuses) the field, so the
+# client sends it, and retries the call, only when the gateway says it takes it.
+CAPABILITIES = ("client_batch_id", "client_session_id")
+# After the config couldn't be read, the capabilities count as absent this long
+# before it is asked for again, so a gateway that can't answer it isn't asked
+# (with its retries and backoff) on every open and every sample.
+CONFIG_RETRY_S = 60.0
 # Room in each request for seq_id, loss_fn and its config.
 _ENVELOPE_BYTES = 512
 
@@ -187,6 +197,10 @@ class Gateway:
         _check_request_limit(self._overrides["max_request_bytes"])
         self._config: Optional[Dict[str, Any]] = None
         self._config_lock = threading.Lock()
+        self._config_failed_at = -math.inf  # the last failed read, for `supports`
+        # Capabilities a reply showed this gateway doesn't have after all (one
+        # replica on an older build): off for the rest of this client.
+        self._turned_off: set = set()
         self._billing = _BillingPause()
         api_key = (api_key or os.environ.get(API_KEY_ENV) or "").strip()
         if not api_key:
@@ -421,6 +435,39 @@ class Gateway:
         config = self._config
         return None if config is None else config[name]
 
+    def supports(self, name: str) -> bool:
+        """Whether the gateway takes one of the CAPABILITIES. Reads the config
+        once; a gateway whose config can't be read is taken not to, so the
+        call is sent as before rather than failed, and isn't asked again for
+        CONFIG_RETRY_S."""
+        known = self.known_support(name)
+        if known is not None:
+            return known
+        if time.monotonic() - self._config_failed_at < CONFIG_RETRY_S:
+            return False
+        try:
+            self._client_config()
+        except Exception:  # noqa: BLE001
+            self._config_failed_at = time.monotonic()
+            return False
+        return bool(self.known_support(name))
+
+    def known_support(self, name: str) -> Optional[bool]:
+        """`supports`, without asking the gateway: None until the config is read."""
+        if name in self._turned_off:
+            return False
+        config = self._config
+        return None if config is None else bool(config[name])
+
+    def turn_off(self, name: str, why: str) -> None:
+        """A reply showed the gateway doesn't take capability `name` after all (a
+        replica on an older build): stop using it, so no call relies on it."""
+        if name not in self._turned_off:
+            self._turned_off.add(name)
+            logger.warning(
+                "the gateway doesn't take %s after all (%s): not using it", name, why
+            )
+
     def _limit(self, name: str) -> int:
         override = self._overrides[name]
         return override if override is not None else self._client_config()[name]
@@ -460,6 +507,8 @@ class Gateway:
                 config["billing_pause_max_s"] = _seconds(
                     reply.get("billing_pause_max_s"), BILLING_PAUSE_MAX_S
                 )
+                for name in CAPABILITIES:  # absent on an older gateway: not taken
+                    config[name] = reply.get(name) is True
                 self._config = config
             return self._config
 
