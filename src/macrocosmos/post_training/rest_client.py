@@ -286,6 +286,25 @@ def parse_path(path: str) -> Tuple[str, str]:
     return model_id, checkpoint_id
 
 
+# A saved state's path, exactly as the gateway parses it (`parse_state_path` in
+# its checkpoints service): a model id and a state name are each one segment.
+_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+_STATE_PATH = re.compile(rf"mc://(?P<model_id>{_SEGMENT})/(?:latest|states/{_SEGMENT})")
+
+
+def parse_state_path(path: str) -> str:
+    """The model id of a saved state's path: `mc://{model_id}/states/{name}`
+    (from `save_state`) or `mc://{model_id}/latest`. Anything else, an
+    adapter's path included, raises ValueError."""
+    m = _STATE_PATH.fullmatch(path)
+    if m is None:
+        raise ValueError(
+            f"not a saved state's path: {path!r} (expected mc://<model_id>/states/"
+            "<name> from save_state, or mc://<model_id>/latest)"
+        )
+    return m["model_id"]
+
+
 def _checkpoint(raw: Dict[str, Any]) -> Checkpoint:
     return Checkpoint(
         checkpoint_id=raw["checkpoint_id"],

@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import atexit
+import concurrent.futures
 import secrets
 import threading
+import time
 from typing import Any, Dict, List, Optional, Set
 
 import httpx
 
 from ._http import Gateway
 from .errors import (
+    NotFoundError,
     NotSupportedError,
     PostTrainingError,
     RequestFailedError,
@@ -17,7 +21,13 @@ from .errors import (
     unsupported,
 )
 from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
-from .rest_client import RestClient, fetch_capabilities, fetch_model_info, parse_path
+from .rest_client import (
+    RestClient,
+    fetch_capabilities,
+    fetch_model_info,
+    parse_path,
+    parse_state_path,
+)
 from .sampling_client import SamplingClient
 from .types import GetServerCapabilitiesResponse
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
@@ -185,7 +195,11 @@ class PostTrainingClient:
             self._trainers[trainer.model_id] = trainer
             return trainer
 
-        return ClientFuture(resolve, label=f"create_lora_training_client({base_model})")
+        future = ClientFuture(
+            resolve, label=f"create_lora_training_client({base_model})"
+        )
+        future._session_id = session_id  # type: ignore[attr-defined]  # for a resume's cleanup
+        return future
 
     def create_sampling_client(
         self,
@@ -293,7 +307,12 @@ class PostTrainingClient:
         token: Optional[str],
     ) -> APIFuture[TrainingClient]:
         refuse_options("create_training_client_from_state", weights_access_token=token)
-        source = fetch_model_info(self._gw, parse_path(path)[0])
+        try:
+            source = fetch_model_info(self._gw, parse_state_path(path))
+        except NotFoundError as e:
+            raise NotFoundError(
+                f"{e} (resuming from {path})", status_code=404, body=e.body
+            ) from None
         trained_on = source.model_data.model_name or source.model_name or ""
         if base_model is not None and base_model != trained_on:
             raise ValueError(
@@ -303,28 +322,50 @@ class PostTrainingClient:
             trained_on, rank=source.lora_rank or DEFAULT_LORA_RANK
         )
 
+        job: Dict[str, Any] = {}  # the load, once sent: a later wait polls it again
+
         def resolve(timeout: Optional[float]) -> TrainingClient:
+            deadline = None if timeout is None else time.monotonic() + timeout
             trainer = created.result(timeout)
-            trainer._load_state(path, optimizer=optimizer).result()
+            left = None if deadline is None else max(deadline - time.monotonic(), 0.0)
+            try:
+                trainer._load_state(path, optimizer=optimizer, job=job, timeout=left)
+            except _TRANSIENT:
+                raise  # not final: waiting again tries the load again
+            except Exception:
+                # A resume that can't load keeps nothing: close the session it
+                # opened, so it doesn't hold a GPU until the idle timeout.
+                self._release(trainer.session_id)
+                raise
             return trainer
 
-        return ClientFuture(resolve, label=f"create_training_client_from_state({path})")
+        future = ClientFuture(
+            resolve, label=f"create_training_client_from_state({path})"
+        )
+
+        def abandon() -> None:
+            """The caller can't get this resume any more (an async wait that
+            failed or was cancelled): close the session it opened, by its id,
+            whatever became of the model."""
+            try:
+                _WAITERS.submit(self._release, created._session_id)
+            except RuntimeError:  # the interpreter is shutting down: close it now
+                self._release(created._session_id)
+
+        future._abandon = abandon  # type: ignore[attr-defined]
+        return future
 
     async def create_training_client_from_state_async(
         self, path: str, **kw: Any
     ) -> TrainingClient:
-        future = await run_in(
-            _WAITERS, self.create_training_client_from_state, path, **kw
-        )
-        return await future
+        return await _resume_async(self.create_training_client_from_state, path, kw)
 
     async def create_training_client_from_state_with_optimizer_async(
         self, path: str, **kw: Any
     ) -> TrainingClient:
-        future = await run_in(
-            _WAITERS, self.create_training_client_from_state_with_optimizer, path, **kw
+        return await _resume_async(
+            self.create_training_client_from_state_with_optimizer, path, kw
         )
-        return await future
 
     def create_rest_client(self) -> RestClient:
         """Tinker's `RestClient`: here, signed download URLs for saved adapters."""
@@ -500,3 +541,32 @@ try:
     threading._register_atexit(_close_open_clients)  # type: ignore[attr-defined]
 except (AttributeError, RuntimeError):  # pragma: no cover - before Python 3.9
     atexit.register(_close_open_clients)
+
+
+async def _resume_async(start: Any, path: str, kw: Dict[str, Any]) -> Any:
+    """An async resume. It owns what it starts until the caller has the
+    trainer: cancelled while the session is still being opened, it closes that
+    session once the opening finishes."""
+    started = _WAITERS.submit(start, path, **kw)
+    try:
+        future = await asyncio.wrap_future(started)
+    except BaseException:
+
+        def abandon_when_opened(f: "concurrent.futures.Future[Any]") -> None:
+            if not f.cancelled() and f.exception() is None:
+                f.result()._abandon()
+
+        started.add_done_callback(abandon_when_opened)
+        raise
+    return await _awaited_or_abandoned(future)
+
+
+async def _awaited_or_abandoned(future: Any) -> Any:
+    """A resume's trainer, awaited. An async caller keeps no future to wait on
+    again, so if it doesn't get the trainer (an error, a cancellation), the
+    session the resume opened is closed rather than left holding a GPU."""
+    try:
+        return await future
+    except BaseException:
+        future._abandon()
+        raise
