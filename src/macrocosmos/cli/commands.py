@@ -21,6 +21,7 @@ from .output import (
     size,
     state_style,
     table,
+    to_json,
     when,
 )
 
@@ -71,7 +72,7 @@ def auth_login(args: Namespace, out: Output) -> None:
     # Checked before anything is saved: a refused key is an authentication error (exit 3).
     client = context.make_client(base_url, api_key=key)
     try:
-        client._gw.request("GET", "/client/config", retries=1)
+        client._gw.request("GET", "/client/config", retries=1, pause_on_billing=False)
     finally:
         client.close()
     try:
@@ -83,7 +84,7 @@ def auth_login(args: Namespace, out: Output) -> None:
     if os.environ.get(API_KEY_ENV, "").strip():
         out.note(f"Note: {API_KEY_ENV} is set, and is used before the saved key.")
     out.emit(
-        {"base_url": base_url, "credentials_file": str(path), "replaced": replace},
+        {"base_url": base_url, "credentials_file": str(path)},
         lambda: f"Logged in to {base_url}. Key saved to {path}; the Python SDK uses it too.",
     )
 
@@ -131,7 +132,9 @@ def auth_status(args: Namespace, out: Output) -> None:
 
         client = context.make_client(base_url, api_key=key)
         try:
-            client._gw.request("GET", "/client/config", retries=1)
+            client._gw.request(
+                "GET", "/client/config", retries=1, pause_on_billing=False
+            )
             status["valid"] = True
         except (AuthenticationError, PermissionDeniedError):
             status["valid"], refused = False, True
@@ -156,7 +159,12 @@ def auth_status(args: Namespace, out: Output) -> None:
         ),
     )
     if refused:
-        raise CliError(f"the {source}'s key was refused: run `mc auth login`", code=3)
+        fix = (
+            f"replace or unset {API_KEY_ENV}"
+            if source == "environment"
+            else "run `mc auth login` with a valid key"
+        )
+        raise CliError(f"the {source}'s key was refused: {fix}", code=3)
     if not key:
         raise CliError(
             "not logged in: run `mc auth login` or set " + API_KEY_ENV, code=3
@@ -250,7 +258,7 @@ def _read_key(out: Output) -> str:
         key = sys.stdin.readline()
     key = key.strip()
     if not key:
-        raise CliError("no API key given")
+        raise CliError("no API key given", code=3)
     return key
 
 
@@ -312,7 +320,7 @@ def session_list(args: Namespace, out: Output) -> None:
         {"sessions": sessions},
         lambda: table(
             ["SESSION", "STATE", "BASE MODEL", "TRAINING RUN", "OPENED"]
-            + _owner_headers(args),
+            + _owner_headers(sessions),
             [
                 [
                     s["session_id"],
@@ -321,7 +329,7 @@ def session_list(args: Namespace, out: Output) -> None:
                     s["training_run_id"],
                     ago(s["opened_at"]),
                 ]
-                + _owner_cells(args, s)
+                + _owner_cells(sessions, s)
                 for s in sessions
             ],
             "No sessions.",
@@ -349,7 +357,7 @@ def run_list(args: Namespace, out: Output) -> None:
         {"runs": runs},
         lambda: table(
             ["TRAINING RUN", "STATE", "BASE MODEL", "RANK", "OPENED"]
-            + _owner_headers(args),
+            + _owner_headers(runs),
             [
                 [
                     r["training_run_id"],
@@ -358,7 +366,7 @@ def run_list(args: Namespace, out: Output) -> None:
                     r["lora_rank"],
                     ago(r["opened_at"]),
                 ]
-                + _owner_cells(args, r)
+                + _owner_cells(runs, r)
                 for r in runs
             ],
             "No training runs.",
@@ -369,9 +377,20 @@ def run_list(args: Namespace, out: Output) -> None:
 
 
 def run_info(args: Namespace, out: Output) -> None:
+    from macrocosmos.post_training.rest_client import session_id_of
+
     run_id = _run_id(args.run_id)
     client = context.make_client(args.base_url)
     try:
+        session_id = session_id_of(run_id)
+        if session_id:  # as run list decides: a sampler's session trains nothing
+            session = _session_row(
+                client._gw.request("GET", f"/sessions/{quote(session_id, safe='')}")
+            )
+            if session["training_run_id"] is None:
+                raise CliError(
+                    f"{args.run_id} is a sampling session, not a training run"
+                )
         run = client.create_rest_client().get_training_run(run_id).result()
     finally:
         client.close()
@@ -410,28 +429,10 @@ def _sessions(args: Namespace, state: str) -> List[Dict[str, Any]]:
     finally:
         client.close()
     sessions = [_session_row(r) for r in rows]
-    owners = {s["owner_user_id"] for s in sessions}
-    if len(owners) > 1 and not getattr(args, "all_owners", False):
-        # A staff key sees everyone's sessions: list only the caller's.
-        sessions = [s for s in sessions if s["owner_user_id"] == _my_user_id(args)]
     if state != "all":
         sessions = [s for s in sessions if s["state"] == state]
     sessions.sort(key=lambda s: s["opened_at"] or _EPOCH, reverse=True)
     return sessions
-
-
-def _my_user_id(args: Namespace) -> str:
-    from macrocosmos.post_training import credentials
-    from macrocosmos.post_training._http import API_KEY_ENV, resolve_base_url
-
-    base_url = resolve_base_url(args.base_url).rstrip("/")
-    key = os.environ.get(API_KEY_ENV, "").strip() or credentials.stored_key(base_url)
-    if base_url not in context.LC_FOR_GATEWAY or not key:
-        raise CliError(
-            "this key sees several people's sessions (a staff key); pass "
-            "--all-owners to list them all"
-        )
-    return str(_whoami(base_url, key).get("propel_user_id"))
 
 
 def _session_row(raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -453,14 +454,18 @@ def _session_row(raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _owner_headers(args: Namespace) -> List[str]:
-    return ["ORG", "OWNER"] if getattr(args, "all_owners", False) else []
+def _mixed(rows: List[Dict[str, Any]]) -> bool:
+    """Whether the rows belong to more than one person: only a staff key sees
+    others' sessions, and then each row says whose it is."""
+    return len({r.get("owner_user_id") for r in rows}) > 1
 
 
-def _owner_cells(args: Namespace, row: Dict[str, Any]) -> List[Any]:
-    if not getattr(args, "all_owners", False):
-        return []
-    return [row.get("org_id"), row.get("owner_user_id")]
+def _owner_headers(rows: List[Dict[str, Any]]) -> List[str]:
+    return ["ORG", "OWNER"] if _mixed(rows) else []
+
+
+def _owner_cells(rows: List[Dict[str, Any]], row: Dict[str, Any]) -> List[Any]:
+    return [row.get("org_id"), row.get("owner_user_id")] if _mixed(rows) else []
 
 
 def _run_row(session: Dict[str, Any]) -> Dict[str, Any]:
@@ -504,13 +509,13 @@ def _run_id(value: str) -> str:
 
 
 def checkpoint_list(args: Namespace, out: Output) -> None:
+    runs: List[Dict[str, Any]] = []
     if args.run:
         run_ids = [_run_id(args.run)]
     else:  # every training run's, newest runs first
-        run_ids = [
-            s["training_run_id"] for s in _sessions(args, "all") if s["training_run_id"]
-        ]
-        run_ids = run_ids[: args.runs]
+        runs = [s for s in _sessions(args, "all") if s["training_run_id"]][: args.runs]
+        run_ids = [r["training_run_id"] for r in runs]
+    whose = {r["training_run_id"]: r for r in runs}
     client = context.make_client(args.base_url)
     try:
         rest = client.create_rest_client()
@@ -529,13 +534,29 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
         out.note(
             f"Showing the newest {len(checkpoints)} of {total}; --limit N shows more."
         )
+    # Whose each one is, when they aren't all one person's (a staff key).
+    from macrocosmos.post_training.rest_client import parse_path
+
+    owners = [whose.get(parse_path(c.tinker_path)[0], {}) for c in checkpoints]
+    mixed = _mixed(runs)
+    rows = [
+        {
+            **to_json(c),
+            "org_id": o.get("org_id"),
+            "owner_user_id": o.get("owner_user_id"),
+        }
+        if mixed
+        else c
+        for c, o in zip(checkpoints, owners)
+    ]
     out.emit(
-        {"checkpoints": checkpoints, "total": total},
+        {"checkpoints": rows, "total": total},
         lambda: table(
-            ["PATH", "SAVED", "SIZE", "EXPIRES"],
+            ["PATH", "SAVED", "SIZE", "EXPIRES"] + _owner_headers(runs),
             [
                 [c.tinker_path, ago(c.time), size(c.size_bytes), ago(c.expires_at)]
-                for c in checkpoints
+                + _owner_cells(runs, o)
+                for c, o in zip(checkpoints, owners)
             ],
             "No checkpoints.",
             styles=[CYAN, ("dim",), None, ("dim",)],
@@ -550,23 +571,17 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
 def checkpoint_info(args: Namespace, out: Output) -> None:
     from macrocosmos.post_training.rest_client import parse_path
 
-    from macrocosmos.post_training.errors import NotFoundError
-    from macrocosmos.post_training.rest_client import _checkpoint
-
-    run_id, checkpoint_id = parse_path(args.path)
+    run_id, _ = parse_path(args.path)
     client = context.make_client(args.base_url)
-    try:  # this one record, not the run's whole list
-        found = _checkpoint(
-            client._gw.request(
-                "GET",
-                f"/models/{quote(run_id, safe='')}/checkpoints/"
-                f"{quote(checkpoint_id, safe='/')}",
-            )
+    try:
+        # The run's list: a plain read. The single-record route is the one
+        # saves are polled on, and it keeps an open session alive.
+        listed = (
+            client.create_rest_client().list_checkpoints(run_id).result().checkpoints
         )
-    except NotFoundError:
-        found = None
     finally:
         client.close()
+    found = next((c for c in listed if c.tinker_path == args.path.rstrip("/")), None)
     if found is None:
         raise CliError(
             f"no checkpoint {args.path}: `mc checkpoint list --run {run_id}` lists them"

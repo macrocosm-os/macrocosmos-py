@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from . import commands
 from .output import CliError, Output
@@ -75,6 +75,17 @@ class _Help(argparse.RawDescriptionHelpFormatter):
         return text
 
 
+def _needs_a_command(p: argparse.ArgumentParser) -> Callable[..., None]:
+    """A group run without its command (`mc run`): its help on stderr, and bad
+    usage (exit 2), so a script can tell it from a result."""
+
+    def handler(args: argparse.Namespace, out: Any) -> None:
+        p.print_help(sys.stderr)
+        raise CliError("choose a command", code=2)
+
+    return handler
+
+
 def build_parser() -> argparse.ArgumentParser:
     # --json and --base-url work before or after the command (`mc --json
     # run list` and `mc run list --json`): every parser has them, with
@@ -120,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
         p = groups.add_parser(
             name, parents=[common], help=help, description=help, formatter_class=_Help
         )
-        p.set_defaults(handler=lambda args, out: p.print_help())
+        p.set_defaults(handler=_needs_a_command(p))
         return p.add_subparsers(title="commands", metavar="COMMAND")
 
     command(groups, "version", commands.version, "print the version")
@@ -167,11 +178,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--state", choices=states, default="all")
     p.add_argument("--limit", type=_positive, default=20)
-    p.add_argument(
-        "--all-owners",
-        action="store_true",
-        help="with a staff key: everyone's, not only yours",
-    )
     p = command(session, "info", commands.session_info, "show one session")
     p.add_argument("session_id")
 
@@ -179,11 +185,6 @@ def build_parser() -> argparse.ArgumentParser:
     p = command(run, "list", commands.run_list, "list your training runs, newest first")
     p.add_argument("--state", choices=states, default="all")
     p.add_argument("--limit", type=_positive, default=20)
-    p.add_argument(
-        "--all-owners",
-        action="store_true",
-        help="with a staff key: everyone's, not only yours",
-    )
     p = command(run, "info", commands.run_info, "show one training run")
     p.add_argument("run_id", help="a training run id, or its session id")
 
@@ -203,11 +204,6 @@ def build_parser() -> argparse.ArgumentParser:
         default=10,
         metavar="N",
         help="without --run: how many runs (default 10)",
-    )
-    p.add_argument(
-        "--all-owners",
-        action="store_true",
-        help="with a staff key: everyone's, not only yours",
     )
     p = command(checkpoint, "info", commands.checkpoint_info, "show one saved adapter")
     p.add_argument("path", metavar="MC_PATH")

@@ -456,7 +456,7 @@ def test_login_json_prompt_on_stderr_and_a_json_answer_either_way(
         stdin="y\n",
         monkeypatch=monkeypatch,
     )
-    assert code == 0 and as_json(out)["replaced"] is True
+    assert code == 0 and "credentials_file" in as_json(out)
 
 
 def test_login_doesnt_replace_a_key_saved_meanwhile(capsys, gw, monkeypatch):
@@ -480,11 +480,12 @@ def test_status_json_says_which_key_was_refused(capsys, gw, monkeypatch):
     assert "wrong-key" not in out + err
 
 
-def test_checkpoint_info_reads_one_record(capsys, gw, logged_in, trained):
+def test_checkpoint_info_doesnt_touch_the_session(capsys, gw, logged_in, trained):
     _, paths, _ = trained
     code, out, _ = cli(capsys, "checkpoint", "info", paths[0], "--json")
     assert code == 0 and as_json(out)["tinker_path"] == paths[0]
-    assert gw.calls("GET", r"/v1/models/[^/]+/checkpoints") == []  # no full list
+    # Read from the run's list: the single-record route keeps a session alive.
+    assert gw.calls("GET", r"/v1/models/[^/]+/checkpoints/.+") == []
 
 
 def test_download_lists_only_its_own_files(capsys, gw, logged_in, trained, tmp_path):
@@ -505,13 +506,58 @@ def test_download_lists_only_its_own_files(capsys, gw, logged_in, trained, tmp_p
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".part")]
 
 
-def test_a_staff_key_lists_its_own_sessions_unless_asked(
-    capsys, gw, logged_in, trained, lc
+def test_a_staff_key_sees_whose_each_session_and_checkpoint_is(
+    capsys, gw, logged_in, trained
 ):
     for n, s in enumerate(gw.sessions.values()):
-        s["owner_user_id"] = "user-1" if n == 0 else "someone-else"
-    code, out, _ = cli(capsys, "session", "list", "--json")
-    owners = {s["owner_user_id"] for s in as_json(out)["sessions"]}
-    assert code == 0 and owners == {"user-1"}  # ME's propel_user_id
-    code, out, _ = cli(capsys, "session", "list", "--all-owners")
-    assert code == 0 and "OWNER" in out and "someone-else" in out
+        s["owner_user_id"], s["org_id"] = ("alice", "org-a") if n else ("bob", "org-b")
+    code, out, _ = cli(capsys, "run", "list")
+    assert code == 0 and "OWNER" in out and "alice" in out and "bob" in out
+    code, out, _ = cli(capsys, "checkpoint", "list", "--json")
+    rows = as_json(out)["checkpoints"]
+    assert rows and all(r["owner_user_id"] in ("alice", "bob") for r in rows)
+
+
+def test_one_owners_lists_have_no_owner_columns(capsys, gw, logged_in, trained):
+    code, out, _ = cli(capsys, "run", "list")
+    assert code == 0 and "OWNER" not in out
+
+
+def test_run_info_refuses_a_sampling_session(capsys, gw, logged_in):
+    with client(gw) as service:
+        service.create_sampling_client(base_model=MODEL)
+        [sid] = gw.sessions
+        code, _, err = cli(capsys, "run", "info", sid)
+    assert code == 1 and "sampling session" in err
+
+
+def test_a_group_without_its_command_is_bad_usage(capsys, gw):
+    code, out, err = cli(capsys, "run", "--json")
+    assert code == 2 and out == "" and "list" in err
+
+
+def test_an_empty_piped_key_is_an_auth_error(capsys, gw, monkeypatch):
+    code, _, err = cli(capsys, "auth", "login", stdin="\n", monkeypatch=monkeypatch)
+    assert code == 3 and "no API key" in err
+
+
+def test_status_says_to_fix_a_refused_environment_key(capsys, gw, monkeypatch):
+    monkeypatch.setenv("MACROCOSMOS_POST_TRAINING_API_KEY", "wrong-key")
+    code, _, err = cli(capsys, "auth", "status")
+    assert code == 3 and "unset MACROCOSMOS_POST_TRAINING_API_KEY" in err
+
+
+def test_login_doesnt_wait_out_a_credit_pause(capsys, gw):
+    import time
+
+    gw.config_status = 402  # the config read, out of credit
+    start = time.monotonic()
+    code, _, _ = cli(capsys, "auth", "login", "test-key")
+    assert code != 0 and time.monotonic() - start < 2
+
+
+def test_service_text_with_control_characters_is_shown_escaped(capsys, lc, logged_in):
+    _, state = lc
+    state["body"] = {**ME, "orgs": [{**ME["orgs"][0], "name": "Ac\x1b[2Jme"}]}
+    code, out, _ = cli(capsys, "auth", "whoami")
+    assert code == 0 and "\x1b[2J" not in out and "Ac\\x1b[2Jme" in out

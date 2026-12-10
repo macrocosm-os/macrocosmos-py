@@ -193,7 +193,7 @@ mc checkpoint download mc://<run>/adapters/rollout-3 -o ./adapter
 mc session list --state open   # sessions still holding GPUs
 ```
 
-- `auth login` saves the key in `~/.macrocosmos/sdk/credentials.json` (readable only by you), for the gateway it was checked against. The Python SDK uses it too, after `api_key=` and `MACROCOSMOS_POST_TRAINING_API_KEY`. In scripts and CI: `printf %s "$KEY" | mc auth login`.
+- `auth login` saves the key in `~/.macrocosmos/sdk/credentials.json` (readable only by you; on Windows, file modes don't restrict access, so keep it in your own profile, the default), for the gateway it was checked against. The Python SDK uses it too, after `api_key=` and `MACROCOSMOS_POST_TRAINING_API_KEY`. In scripts and CI: `printf %s "$KEY" | mc auth login`.
 - Every command takes `--json`: the result goes to stdout as JSON, and messages and errors to stderr.
 - Exit codes: 0 success, 1 error, 2 bad usage, 3 authentication (no key, or a key the gateway refuses), 130 interrupted.
 - `mc --help` and `mc <command> --help` list the rest. The same command is also installed as `macrocosmos`, for machines where another `mc` (the MinIO client, Midnight Commander) comes first on the PATH.
