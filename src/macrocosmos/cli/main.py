@@ -148,6 +148,7 @@ def build_parser() -> argparse.ArgumentParser:
     command(
         auth, "status", commands.auth_status, "which key is used, and whether it works"
     )
+    command(auth, "whoami", commands.auth_whoami, "who the key belongs to, and its org")
 
     states = ("open", "closed", "all")
     session = group("session", "your sessions (one per training run or sampler)")
