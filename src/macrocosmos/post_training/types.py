@@ -414,12 +414,21 @@ def _dtype_of(name: str) -> TensorDtype:
 
 
 def token_ids(tokens: Any) -> Any:
-    """A tokenizer's output as its ids. `transformers` 5's `apply_chat_template(tokenize=True)`
-    returns a `BatchEncoding` (`input_ids`, `attention_mask`), where 4 returned the list."""
+    """A tokenizer's output as one prompt's ids. `transformers` 5's
+    `apply_chat_template(tokenize=True)` returns a `BatchEncoding` (`input_ids`,
+    `attention_mask`), where 4 returned the list; with `return_tensors` its ids
+    are an array of one row per chat. A batch of one is unwrapped; a batch of
+    several is refused, so prompts are never run together into one."""
     if hasattr(tokens, "keys") and "input_ids" in tokens:
         tokens = tokens["input_ids"]
-        if len(tokens) == 1 and isinstance(tokens[0], (list, tuple)):  # a batch of one
-            tokens = tokens[0]
+    if hasattr(tokens, "tolist") and not hasattr(tokens, "to_ints"):
+        tokens = tokens.tolist()  # numpy array, torch tensor, TensorData
+    if isinstance(tokens, list) and tokens and isinstance(tokens[0], (list, tuple)):
+        if len(tokens) != 1:
+            raise ValueError(
+                f"got a batch of {len(tokens)} prompts; pass one prompt at a time"
+            )
+        tokens = tokens[0]
     return tokens
 
 
@@ -428,8 +437,6 @@ def to_ints(model_input: Any) -> List[int]:
     model_input = token_ids(model_input)
     if hasattr(model_input, "to_ints"):
         return [int(t) for t in model_input.to_ints()]
-    if hasattr(model_input, "tolist"):  # numpy array, torch tensor
-        return [int(t) for t in to_list(model_input)]
     return [int(t) for t in model_input]
 
 

@@ -252,3 +252,34 @@ def test_a_tokenizers_batch_encoding_is_read_as_its_ids():
     for encoding in (flat, batched):
         assert types.ModelInput.from_ints(encoding).to_ints() == [5, 6, 7]
         assert types.to_ints(encoding) == [5, 6, 7]
+
+
+def test_a_numpy_batch_encoding_is_one_prompt_or_refused():
+    # apply_chat_template(..., return_tensors="np"): ids are an array, one row per chat.
+    from collections import UserDict
+
+    import numpy as np
+
+    one = UserDict(input_ids=np.array([[5, 6, 7]]), attention_mask=np.ones((1, 3)))
+    assert types.ModelInput.from_ints(one).to_ints() == [5, 6, 7]
+    assert types.to_ints(one) == [5, 6, 7]
+    two = UserDict(input_ids=np.array([[5, 6, 7], [8, 9, 10]]))
+    for read in (types.ModelInput.from_ints, types.to_ints):
+        with pytest.raises(ValueError, match="batch of 2 prompts"):
+            read(two)
+    with pytest.raises(ValueError, match="batch of 2 prompts"):
+        types.to_ints(np.array([[5, 6], [7, 8]]))  # never run together as one
+
+
+def test_a_batch_of_two_chats_is_refused_before_sampling(gw, service):
+    from collections import UserDict
+
+    import numpy as np
+
+    sampler = service.create_sampling_client(base_model=MODEL)
+
+    two = UserDict(input_ids=np.array([[5, 6, 7], [8, 9, 10]]))
+    sent = len(gw.calls("POST", r"/v1/sampling"))
+    with pytest.raises(ValueError, match="batch of 2 prompts"):
+        sampler.sample(two, num_samples=1)
+    assert len(gw.calls("POST", r"/v1/sampling")) == sent
