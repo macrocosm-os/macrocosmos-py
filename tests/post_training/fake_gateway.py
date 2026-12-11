@@ -612,7 +612,9 @@ class FakeGateway:
         job["polls"] += 1
         if job["polls"] >= self.polls_until_done and self.results_gone_next:
             self.results_gone_next -= 1
-            return _err(410, "this batch's results were already returned and have been released")
+            return _err(
+                410, "this batch's results were already returned and have been released"
+            )
         return _ok(
             {
                 "results": job["results"]
