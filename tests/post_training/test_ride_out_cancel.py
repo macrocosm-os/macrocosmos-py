@@ -216,3 +216,75 @@ def test_cancelling_one_create_waiter_leaves_a_usable_trainer(gw):
         trainer = future.result(timeout=10)
         _steps(trainer, 1)  # its session is open: a real training op works
         assert gw.trainer[trainer.model_id]["step"] == 1
+
+
+@pytest.mark.parametrize("refusals", [3, 1])  # the replay still refused / taken
+def test_a_cancelled_load_leaves_the_earlier_step_its_batch_and_sends_nothing(
+    gw, monkeypatch, refusals
+):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        _steps(trainer, 1)
+        path = trainer.save_state("at1").result().path
+        trainer.forward_backward([datum(8)], "importance_sampling")
+        gw.restart_trainer()  # the next step replays its gradients
+        seen = _busy_resends(gw, monkeypatch, refusals)
+        busy = threading.Event()  # the load, not the settler, resolves the step
+        trainer._settler.submit(busy.wait, 10)
+        step = trainer.optim_step(types.AdamParams())
+
+        async def go():
+            task = asyncio.ensure_future(trainer.load_state_async(path))
+            while seen["posts"] < 1:  # the load is waiting on the step's replay
+                await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(go())
+        busy.set()
+        step.result(timeout=10)
+        _until(lambda: seen["posts"] == refusals + 1)
+        time.sleep(0.2)  # the load's thread has finished the step by now
+        last = json.loads(gw.calls("POST", r".*/optim_step")[-1].content)
+        assert last["pending"] == 1  # the step kept its batch, as on main
+        assert gw.trainer[trainer.model_id]["step"] == 2
+        assert not gw.calls("POST", r".*/load_state")  # the cancelled load: nothing
+        assert trainer._step == 2
+
+
+def test_a_cancelled_config_read_isnt_remembered_as_a_failed_one(gw):
+    gw.client_config["client_session_id"] = True
+    with client(gw) as service:
+        scope = _http.CancelScope()
+        scope.event.set()  # cancelled before the config read goes out
+        with _http.cancel_scope(scope), pytest.raises(_http.Cancelled):
+            service._gw.supports("client_session_id")
+        assert service._gw.supports("client_session_id")  # the next caller asks
+
+
+def test_the_outage_window_is_checked_after_a_credit_pause(gw, monkeypatch):
+    monkeypatch.setattr(_http, "RIDE_OUT_S", 0.04)
+    monkeypatch.setattr(_http, "BILLING_RETRY_S", 0.02)
+    monkeypatch.setattr(_http, "_backoff", lambda _attempt: 0.001)
+    op = gw._op
+    posts = []
+
+    def busy_then_late_402(body, model_id, name):
+        if name != "optim_step":
+            return op(body, model_id, name)
+        posts.append(name)
+        if len(posts) == 1:
+            return httpx.Response(503, json={"detail": "busy"})
+        if len(posts) == 2:
+            time.sleep(0.06)  # sent inside the window, answered after it
+            return httpx.Response(402, json={"detail": gw.credit_detail})
+        return op(body, model_id, name)
+
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        monkeypatch.setattr(gw, "_op", busy_then_late_402)
+        with pytest.raises(post_training.APIStatusError):
+            trainer.optim_step(types.AdamParams()).result()
+        assert len(posts) == 2  # no POST after the window ran out
+        assert gw.trainer[trainer.model_id]["step"] == 0

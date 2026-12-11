@@ -78,6 +78,13 @@ class APIFuture(Generic[T]):
         return future
 
     def result(self, timeout: Optional[float] = None) -> T:
+        # A wait on a job is never part of a submission's cancellation: a load
+        # waiting on the step before it mustn't cut that step's replay short,
+        # nor be committed by it (`_http.CancelScope`).
+        with _http.cancel_scope(None):
+            return self._result(timeout)
+
+    def _result(self, timeout: Optional[float]) -> T:
         deadline = None if timeout is None else time.monotonic() + timeout
         # Another thread may be waiting on this same call; wait our turn, within our timeout.
         if not self._lock.acquire(timeout=-1 if timeout is None else max(timeout, 0)):

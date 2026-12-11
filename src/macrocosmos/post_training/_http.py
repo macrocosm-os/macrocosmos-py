@@ -622,6 +622,14 @@ class Gateway:
                         if ride_until is not None:
                             ride_until += delay  # nor part of the outage window
                         yield delay  # a pause isn't one of the retries
+                        if ride_until is not None and time.monotonic() >= ride_until:
+                            # The outage window had run out before this 402 came
+                            # back: the pause is left out, but no more is sent.
+                            if isinstance(last, BaseException):
+                                raise APIConnectionError(
+                                    f"{method} {path}: {last}"
+                                ) from last
+                            return _final(last if last is not None else resp)
                         continue
                 elif (
                     resp.is_success and method == "POST" and not path.endswith("/close")
@@ -675,6 +683,8 @@ class Gateway:
             return False
         try:
             self._client_config()
+        except Cancelled:
+            raise  # the caller gave up, not the gateway: the next caller asks again
         except Exception:  # noqa: BLE001
             self._config_failed_at = time.monotonic()
             return False
