@@ -533,7 +533,7 @@ def test_run_info_refuses_a_sampling_session(capsys, gw, logged_in):
 
 def test_a_group_without_its_command_is_bad_usage(capsys, gw):
     code, out, err = cli(capsys, "run", "--json")
-    assert code == 2 and out == "" and "list" in err
+    assert code == 2 and out == "" and "list" in err and "Error" not in err
 
 
 def test_an_empty_piped_key_is_an_auth_error(capsys, gw, monkeypatch):

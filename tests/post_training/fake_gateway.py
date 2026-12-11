@@ -431,7 +431,11 @@ class FakeGateway:
             return _ok({"handle": handle}, 202)
         self.loads.append({"model_id": model_id, **body})
         t.update(step=step, pending=0)
-        self._queue(handle, {"step": step, "lora": {"rank": rank}})
+        self._queue(
+            handle,
+            {"step": step, "lora": {"rank": rank}},
+            held="load_state" in self.hold,
+        )
         return _ok({"handle": handle}, 202)
 
     def _job(self, _body, handle):

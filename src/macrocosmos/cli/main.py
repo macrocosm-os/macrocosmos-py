@@ -42,7 +42,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(file=sys.stderr)
         return EXIT_INTERRUPTED
     except CliError as e:
-        out.error(e)
+        if str(e):  # an empty one has said everything already (a group's help)
+            out.error(e)
         return e.code
     except Exception as e:  # noqa: BLE001 - every failure ends as one line and an exit code
         out.error(e)
@@ -81,7 +82,7 @@ def _needs_a_command(p: argparse.ArgumentParser) -> Callable[..., None]:
 
     def handler(args: argparse.Namespace, out: Any) -> None:
         p.print_help(sys.stderr)
-        raise CliError("choose a command", code=2)
+        raise CliError("", code=2)  # the help says it all: just the exit code
 
     return handler
 
