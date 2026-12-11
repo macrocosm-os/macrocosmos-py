@@ -2,11 +2,14 @@
 once, and awaiting it holds no thread."""
 
 import asyncio
+import gc
 import threading
 import time
+import weakref
 
 import pytest
 
+from macrocosmos import post_training
 from macrocosmos.post_training import sampling_client
 
 from .helpers import MODEL
@@ -672,3 +675,20 @@ def test_a_named_resend_stopped_at_the_limit_keeps_its_batch_id(
     ]
     assert resent == again != first  # ...under the same id: one batch, paid once
     assert len([h for h in gw.jobs if resent in h]) == 1
+
+
+@pytest.mark.parametrize("wait", ["result", "await"])
+def test_a_handled_sample_failure_can_be_collected(gw, sampler, wait):
+    gw.fail_next_samples = [("bad prompt", False)] * 10
+    refs = []
+    for _ in range(10):
+        future = sampler.sample([1], num_samples=1)
+        refs.append(weakref.ref(future))
+        with pytest.raises(post_training.PostTrainingError):
+            if wait == "result":
+                future.result()
+            else:
+                run(future.result_async())
+        del future
+    gc.collect()
+    assert [r for r in refs if r() is not None] == []

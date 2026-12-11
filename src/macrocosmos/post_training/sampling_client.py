@@ -530,13 +530,12 @@ class _SampleFuture(APIFuture[SampleResponse]):
         # Kept across runs: the handle being waited for, retries, a final error.
         self._attempt: Dict[str, Any] = {"handle": None, "retries": 0}
         self._run_lock = threading.Lock()
-        # The current run, in a list the finalizer shares (it can't hold self).
-        self._runs = [_loop.submit(client._run(body, self._attempt))]
-        weakref.finalize(self, _stop_run, self._runs)
-
-    @property
-    def _task(self) -> "concurrent.futures.Future[SampleResponse]":
-        return self._runs[0]
+        self._task = _loop.submit(client._run(body, self._attempt))
+        # The finalizer gets the current run weakly, in a list `_current` updates:
+        # a strong one would keep a failed run's exception, whose traceback holds
+        # this future, alive for good.
+        self._run_ref = [weakref.ref(self._task)]
+        weakref.finalize(self, _stop_run, self._run_ref)
 
     def _current(self) -> "concurrent.futures.Future[SampleResponse]":
         with self._run_lock:
@@ -548,9 +547,10 @@ class _SampleFuture(APIFuture[SampleResponse]):
                     and self._attempt["handle"] is not None
                     and self._attempt.get("error") is None
                 ):
-                    self._runs[0] = task = _loop.submit(
+                    self._task = task = _loop.submit(
                         self._client._run(self._body, self._attempt)
                     )
+                    self._run_ref[0] = weakref.ref(task)
             return task
 
     def _wait(self, timeout: Optional[float]) -> SampleResponse:
@@ -605,8 +605,10 @@ class _SampleFuture(APIFuture[SampleResponse]):
         )
 
 
-def _stop_run(runs: "list[concurrent.futures.Future[Any]]") -> None:
-    runs[0].cancel()  # a no-op once it's done
+def _stop_run(run_ref: "list[weakref.ref[concurrent.futures.Future[Any]]]") -> None:
+    run = run_ref[0]()
+    if run is not None:
+        run.cancel()  # a no-op once it's done
 
 
 def _read_outcome(waiting: "asyncio.Future[Any]") -> None:
