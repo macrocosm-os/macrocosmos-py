@@ -340,10 +340,10 @@ class Gateway:
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once.
 
-        `maybe_taken()`, if given, runs whenever a send may have been carried out
-        without its reply arriving (the connection dropped after sending, a 5xx
-        other than 503), so the caller can tell a failure that left nothing
-        behind from one that may have.
+        `maybe_taken()`, if given, runs whenever a send may have been carried out:
+        a 2xx (whose reply may still be unreadable), the connection dropped after
+        sending, a 5xx other than 503. So the caller can tell a failure that left
+        nothing behind from one that may have.
         """
         content, headers, extra = self._prepare(body, timeout)
         steps = self._exchange(
@@ -478,7 +478,9 @@ class Gateway:
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
                 status = resp.status_code
-                if maybe_taken is not None and status >= 500 and status != 503:
+                if maybe_taken is not None and (
+                    resp.is_success or (status >= 500 and status != 503)
+                ):
                     maybe_taken()
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))

@@ -222,3 +222,44 @@ def test_an_id_conflict_never_closes_the_session_holding_it(takes_ids, monkeypat
             with pytest.raises(post_training.ConflictError):
                 service.create_lora_training_client(base_model=MODEL, rank=8)
         assert gw.sessions[taken]["state"] == "open"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda: httpx.Response(200, text="<html>a proxy's page</html>"),
+        lambda: httpx.Response(201, json={"state": "open"}),  # no session_id
+    ],
+)
+def test_an_open_whose_2xx_cant_be_read_closes_what_it_opened(
+    takes_ids, monkeypatch, reply
+):
+    gw = takes_ids
+    real = gw._open
+
+    def opened_but_unreadable(body):
+        real(body)
+        return reply()
+
+    monkeypatch.setattr(gw, "_open", opened_but_unreadable)
+    with client(gw) as service:
+        with pytest.raises(post_training.PostTrainingError):
+            service.create_lora_training_client(base_model=MODEL)
+    [sid] = gw.sessions
+    assert gw.sessions[sid]["state"] == "closed"
+
+
+def test_ctrl_c_during_an_accepted_open_still_closes_it(takes_ids, monkeypatch):
+    gw = takes_ids
+    real = gw._open
+
+    def opened_then_interrupted(body):
+        real(body)
+        raise KeyboardInterrupt  # Ctrl-C while the reply is on its way
+
+    monkeypatch.setattr(gw, "_open", opened_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        with client(gw) as service:
+            service.create_lora_training_client(base_model=MODEL)
+    [sid] = gw.sessions
+    assert gw.sessions[sid]["state"] == "closed"  # closed on the way out

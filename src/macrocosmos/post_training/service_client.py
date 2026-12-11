@@ -471,8 +471,9 @@ class PostTrainingClient:
         # the connection drops after sending, the session may exist anyway, and
         # the gateway's idle timeout closes it.
         named = self._gw.supports("client_session_id")
+        named_id: Optional[str] = None
         if named:
-            body["session_id"] = f"pts-{secrets.token_hex(12)}"
+            named_id = body["session_id"] = f"pts-{secrets.token_hex(12)}"
         # The id a send may have opened a session under without its reply
         # arriving; only then is there anything to clean up after a failure.
         candidate: Optional[str] = None
@@ -501,6 +502,13 @@ class PostTrainingClient:
                         pause_on_billing=False,
                         maybe_taken=maybe_taken,
                     )
+                    if not _is_session(session):
+                        # A 2xx that isn't a session (unreadable, cut short): it may
+                        # have opened one all the same.
+                        session = None
+                        raise PostTrainingError(
+                            "the gateway's reply to opening a session has no session_id"
+                        )
                 except UnprocessableEntityError as e:
                     # Only the gateway's own "unknown field" refusal means an older
                     # build; the text of other 422s can name anything (a project).
@@ -532,6 +540,14 @@ class PostTrainingClient:
                 # failure (a resend is checked again, and can be refused).
                 if candidate is not None:
                     self._release_stray(candidate)
+                raise
+            except BaseException:
+                # Ctrl-C mid-send: the gateway may have opened it. Not closed now,
+                # while the caller is stopping; close() and exit close it (a 404
+                # if it never opened).
+                if named_id is not None:
+                    with self._lock:
+                        self._strays.add(named_id)
                 raise
             if candidate is not None and session["session_id"] != candidate:
                 # Opened by the older-replica fallback: an earlier send with the
@@ -667,6 +683,10 @@ def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str
     if project_name is not None:
         return {"project_name": project_name}
     return {}
+
+
+def _is_session(reply: Any) -> bool:
+    return isinstance(reply, dict) and isinstance(reply.get("session_id"), str)
 
 
 def _refused_field(e: Any, field: str) -> bool:
