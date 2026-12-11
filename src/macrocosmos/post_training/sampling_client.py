@@ -32,6 +32,8 @@ from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 
 #: After this long without results, say once why it may be slow.
 SLOW_SAMPLE_NOTICE_S = 30.0
+#: Then again this often while a sample still waits, so a stuck one isn't silent.
+SLOW_SAMPLE_REPEAT_S = 300.0
 #: How many samples one sampler has in flight at once, as on Tinker; more wait.
 SAMPLE_MAX_IN_FLIGHT = 2000
 #: How many times a sample that failed with a retryable error is sent again.
@@ -78,7 +80,8 @@ class SamplingClient:
         """Which save this sampler samples (`adapters/rollout-{version}`), or None for
         the session's newest; `SampleResponse.policy_version` says which answered."""
         self._tokenizer_id = tokenizer_id or base_model
-        self._told_slow = False
+        # When the next "sampling has waited" notice may be logged (monotonic).
+        self._next_slow_notice = 0.0
         self._limit: Optional[asyncio.Semaphore] = None
         # When a sample of this sampler last finished: the sample timeout counts
         # from here, so a queue that's moving never times out (Tinker's rule).
@@ -498,9 +501,11 @@ class SamplingClient:
 
     def _tell_slow(self, waited: float) -> None:
         # The gateway only says "not finished", so this can't tell a busy sampler
-        # from one that's starting; say both, once per sampler.
-        if not self._told_slow:
-            self._told_slow = True
+        # from one that's starting; say both. Once per sampler, then every
+        # SLOW_SAMPLE_REPEAT_S while a sample still waits.
+        now = time.monotonic()
+        if now >= self._next_slow_notice:
+            self._next_slow_notice = now + SLOW_SAMPLE_REPEAT_S
             limit = self._gw.sample_timeout_s
             logger.warning(
                 "sampling in session %s has waited %.0fs: it may be queued behind "

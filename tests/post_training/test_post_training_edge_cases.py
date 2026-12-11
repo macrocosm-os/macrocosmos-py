@@ -8,7 +8,8 @@ import time
 import pytest
 
 from macrocosmos import post_training
-from macrocosmos.post_training import service_client as service_module, types
+from macrocosmos.post_training import _http, types
+from macrocosmos.post_training import service_client as service_module
 from macrocosmos.post_training.futures import APIFuture
 
 from .helpers import MODEL
@@ -217,7 +218,8 @@ def test_dict_datums_with_numpy_like_values_are_converted():
     assert wire == {"tokens": [1, 2], "inputs": {"target_tokens": [2, 3]}}
 
 
-def test_a_future_recovers_after_transient_gateway_errors(gw):
+def test_a_future_recovers_after_transient_gateway_errors(gw, monkeypatch):
+    monkeypatch.setattr(_http, "RIDE_OUT_S", 0.0)  # a poll that fails is final
     with client(gw) as service:
         trainer = service.create_lora_training_client(base_model=MODEL).result()
         future = trainer.forward_backward([datum()], "importance_sampling")

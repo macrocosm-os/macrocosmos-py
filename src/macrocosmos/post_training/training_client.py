@@ -753,6 +753,7 @@ class TrainingClient:
             "POST",
             f"/models/{self.model_id}/{op}",
             {"seq_id": seq, **body},
+            ride_out=True,  # deduped by seq_id: a resend can't apply twice
         )
         return _handle_of(reply, op)
 
@@ -825,6 +826,7 @@ class TrainingClient:
         is followed mid-wait. One deadline, and the poll backoff, for the whole
         wait."""
         delay = 0.2
+        outage = futures.Outage()
         while True:
             with self._inflight_lock:  # a job and its slot, as a replay left them
                 if call.error is not None:  # failed by a replay; its jobs may be lost
@@ -832,13 +834,18 @@ class TrainingClient:
                 handles, slots = list(call.handles), list(call.slots)
                 replaying = call.replaying  # its jobs are lost: wait for the new ones
             results: List[Dict[str, Any]] = []
-            for handle, slot in zip(handles, slots):
-                if replaying or not self._read(handle, slot):
-                    break
-                _raise_if_failed(handle, slot)
-                results.append(slot.result or {})
+            try:
+                for handle, slot in zip(handles, slots):
+                    if replaying or not self._read(handle, slot):
+                        break
+                    _raise_if_failed(handle, slot)
+                    results.append(slot.result or {})
+                else:
+                    return results, handles
+            except futures._HICCUPS as e:
+                outage.failed(e)  # a busy gateway: keep polling, for a while
             else:
-                return results, handles
+                outage.over()
             if time.monotonic() + delay > deadline:
                 raise APITimeoutError(
                     f"forward_backward ({handle}): not finished in time; wait again"

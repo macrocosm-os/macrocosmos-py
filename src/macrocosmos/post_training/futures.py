@@ -211,19 +211,47 @@ def poll(
     on_wait: Optional[Callable[[], None]] = None,
 ) -> Any:
     """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`.
-    `on_wait()`, if given, runs after each reply that isn't ready."""
+    `on_wait()`, if given, runs after each reply that isn't ready. A fetch that
+    fails on a busy or unreachable gateway counts as not ready, for up to
+    `_http.RIDE_OUT_S` of failures in a row (see `Outage`)."""
     deadline = None if timeout is None else time.monotonic() + timeout
     delay = 0.2
+    outage = Outage()
     while True:
-        reply = fetch()
-        if ready(reply):
-            return reply
+        try:
+            reply = fetch()
+        except _HICCUPS as e:
+            outage.failed(e)
+        else:
+            outage.over()
+            if ready(reply):
+                return reply
         if on_wait is not None:
             on_wait()
         if deadline is not None and time.monotonic() + delay > deadline:
             raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
         time.sleep(delay)
         delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+
+class Outage:
+    """Failed polls in a row, as Tinker's futures ride them out: a busy or
+    unreachable gateway (5xx, 429, dropped connections) is waited through until
+    it has failed every poll for `_http.RIDE_OUT_S`; then the last error is
+    raised. A poll that gets a reply ends the outage."""
+
+    def __init__(self) -> None:
+        self._since: Optional[float] = None
+
+    def failed(self, error: BaseException) -> None:
+        now = time.monotonic()
+        if self._since is None:
+            self._since = now
+        if now - self._since >= _http.RIDE_OUT_S:
+            raise error
+
+    def over(self) -> None:
+        self._since = None
 
 
 def fetch_job(gateway: Any, handle: str) -> Dict[str, Any]:

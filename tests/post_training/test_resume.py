@@ -9,7 +9,7 @@ import json
 import pytest
 
 from macrocosmos import post_training
-from macrocosmos.post_training import types
+from macrocosmos.post_training import _http, types
 
 from .helpers import MODEL, client, datum
 
@@ -317,10 +317,13 @@ def test_cleanup_closes_the_session_even_if_the_model_never_answers(
     assert _until(lambda: open_sessions(gw) == before)
 
 
-def test_a_load_whose_replies_were_all_lost_is_the_same_load_later(gw, service):
+def test_a_load_whose_replies_were_all_lost_is_the_same_load_later(
+    gw, service, monkeypatch
+):
     source = service.create_lora_training_client(base_model=MODEL).result()
     train(source, 1)
-    gw.lose_reply_next.extend([("POST", r"/v1/models/[^/]+/load_state")] * 5)
+    monkeypatch.setattr(_http, "RIDE_OUT_S", 0.0)  # the first lost reply is final
+    gw.lose_reply_next.append(("POST", r"/v1/models/[^/]+/load_state"))
     future = service.create_training_client_from_state(f"mc://{source.model_id}/latest")
     with pytest.raises(post_training.APIConnectionError):
         future.result()

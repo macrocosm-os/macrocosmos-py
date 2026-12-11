@@ -176,6 +176,13 @@ _MAX_RETRY_AFTER_S = 30.0
 # come back spread out, not as one wave that is refused again.
 _JITTER = 0.5
 _RETRIES = 4
+# How long training calls keep going through a busy or unreachable gateway (429,
+# 503, 502, 504, dropped connections), as Tinker's `execute_with_retries`: a
+# gateway that is down for a few minutes (a credit-check outage, a deploy)
+# pauses every run instead of ending it. A send (deduped by `seq_id`) is
+# retried for this long; a poll for its result keeps polling through failed
+# polls for this long (within the caller's own timeout).
+RIDE_OUT_S = 300.0
 # Never sent: the connection was refused or not made in time, or no connection of
 # our own pool came free in time (`PoolTimeout`). Sending it again is safe for any
 # call, as for _NOT_ACCEPTED.
@@ -317,6 +324,7 @@ class Gateway:
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
         maybe_taken: Optional[Callable[[], None]] = None,
+        ride_out: bool = False,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -340,6 +348,10 @@ class Gateway:
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once.
 
+        `ride_out=True` (training sends, which the gateway dedupes) replaces the
+        retry counts with a time limit: the request is retried as above for up
+        to RIDE_OUT_S seconds, as Tinker does.
+
         `maybe_taken()`, if given, runs whenever a send may have been carried out:
         a 2xx (whose reply may still be unreadable), the connection dropped after
         sending, a 5xx other than 503. So the caller can tell a failure that left
@@ -354,6 +366,7 @@ class Gateway:
             busy_retries,
             pause_on_billing,
             maybe_taken,
+            RIDE_OUT_S if ride_out else None,
         )
         try:
             step = next(steps)
@@ -388,6 +401,7 @@ class Gateway:
         retries: int = _RETRIES,
         busy_retries: Optional[int] = None,
         pause_on_billing: bool = True,
+        ride_out: bool = False,
         wait: Optional[Callable[[float], Awaitable[None]]] = None,
         ready: Optional[Callable[[], None]] = None,
     ) -> Any:
@@ -403,7 +417,13 @@ class Gateway:
         if self._asends is None:  # made on the SDK's loop, as the client
             self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
         steps = self._exchange(
-            method, path, idempotent, retries, busy_retries, pause_on_billing
+            method,
+            path,
+            idempotent,
+            retries,
+            busy_retries,
+            pause_on_billing,
+            ride_out_s=RIDE_OUT_S if ride_out else None,
         )
         try:
             step = next(steps)
@@ -445,6 +465,7 @@ class Gateway:
         busy_retries: Optional[int],
         pause_on_billing: bool,
         maybe_taken: Optional[Callable[[], None]] = None,
+        ride_out_s: Optional[float] = None,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
@@ -454,10 +475,25 @@ class Gateway:
         # Without `busy_retries` both draw on `retries`.
         left = {"busy": busy_retries or 0, "other": retries}
         spent = 0
+        started = time.monotonic()
 
         def again(busy: bool) -> bool:
             """Whether to retry; if so, counts it."""
             nonlocal spent
+            if ride_out_s is not None:
+                waited = time.monotonic() - started
+                if waited >= ride_out_s:
+                    return False
+                if spent == _RETRIES:  # where the count would have given up: say so
+                    logger.warning(
+                        "%s %s: the gateway is busy or unreachable; still retrying, "
+                        "for up to %.0f s in all",
+                        method,
+                        path,
+                        ride_out_s,
+                    )
+                spent += 1
+                return True
             kind = "busy" if busy and busy_retries is not None else "other"
             if left[kind] <= 0:
                 return False
