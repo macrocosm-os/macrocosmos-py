@@ -367,7 +367,7 @@ class Gateway:
                             headers=headers,
                             **extra,
                         )
-                    except httpx.TransportError as e:
+                    except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
                         continue
                     step = steps.send(resp)
@@ -416,7 +416,7 @@ class Gateway:
                             resp = await self._ahttp.request(
                                 method, url_path(path), content=content, headers=headers
                             )
-                    except httpx.TransportError as e:
+                    except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
                         continue
                     step = steps.send(resp)
@@ -471,6 +471,14 @@ class Gateway:
             except _NOT_SENT as e:
                 if not again(busy=True):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
+            except httpx.DecodingError as e:
+                # The reply came but its body couldn't be read (a corrupt
+                # encoding): the request may well have been carried out.
+                if maybe_taken is not None:
+                    maybe_taken()
+                raise PostTrainingError(
+                    f"{method} {path}: the reply couldn't be read ({e})"
+                ) from e
             except httpx.TransportError as e:
                 if maybe_taken is not None:
                     maybe_taken()

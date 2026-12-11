@@ -263,3 +263,65 @@ def test_ctrl_c_during_an_accepted_open_still_closes_it(takes_ids, monkeypatch):
             service.create_lora_training_client(base_model=MODEL)
     [sid] = gw.sessions
     assert gw.sessions[sid]["state"] == "closed"  # closed on the way out
+
+
+def test_a_reply_naming_another_session_closes_only_the_one_asked_for(
+    takes_ids, monkeypatch
+):
+    gw = takes_ids
+    with client(gw) as other:
+        other.create_lora_training_client(base_model=MODEL).result()
+        [theirs] = gw.sessions
+        real = gw._open
+
+        def wrong_session(body):
+            real(body)
+            return httpx.Response(201, json=gw.sessions[theirs])
+
+        monkeypatch.setattr(gw, "_open", wrong_session)
+        with client(gw) as service:
+            with pytest.raises(post_training.PostTrainingError, match="isn't"):
+                service.create_lora_training_client(base_model=MODEL)
+        asked = next(s for s in gw.sessions if s != theirs)
+        assert gw.sessions[asked]["state"] == "closed"
+        assert gw.sessions[theirs]["state"] == "open"  # never touched
+
+
+def test_a_malformed_fallback_reply_still_closes_the_named_session(
+    takes_ids, monkeypatch
+):
+    gw = takes_ids
+    gw.lose_reply_next.append(("POST", r"/v1/sessions"))
+    real = gw._open
+
+    def newer_then_older_and_malformed(body):
+        if gw.old_build:
+            return httpx.Response(201, json={"state": "open"})  # no session_id
+        reply = real(body)
+        gw.old_build = True  # the resend lands on an older replica
+        return reply
+
+    monkeypatch.setattr(gw, "_open", newer_then_older_and_malformed)
+    with client(gw) as service:  # exiting (close()) must not hang
+        with pytest.raises(post_training.PostTrainingError, match="isn't"):
+            service.create_lora_training_client(base_model=MODEL)
+    [named] = gw.sessions
+    assert gw.sessions[named]["state"] == "closed"
+
+
+def test_an_open_whose_reply_body_cant_be_decoded_closes_it(takes_ids, monkeypatch):
+    gw = takes_ids
+    real = gw._open
+
+    def corrupt_gzip(body):
+        real(body)
+        return httpx.Response(
+            201, content=b"not gzip", headers={"content-encoding": "gzip"}
+        )
+
+    monkeypatch.setattr(gw, "_open", corrupt_gzip)
+    with client(gw) as service:
+        with pytest.raises(post_training.PostTrainingError, match="couldn't be read"):
+            service.create_lora_training_client(base_model=MODEL)
+    [sid] = gw.sessions
+    assert gw.sessions[sid]["state"] == "closed"

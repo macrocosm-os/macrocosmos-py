@@ -492,9 +492,10 @@ class PostTrainingClient:
         try:
             # Out of credit fails at once, as on Tinker: only work in a running
             # session pauses until credit is added.
+            reply: Any = None
             try:
                 try:
-                    session = self._gw.request(
+                    reply = self._gw.request(
                         "POST",
                         "/sessions",
                         body,
@@ -502,13 +503,6 @@ class PostTrainingClient:
                         pause_on_billing=False,
                         maybe_taken=maybe_taken,
                     )
-                    if not _is_session(session):
-                        # A 2xx that isn't a session (unreadable, cut short): it may
-                        # have opened one all the same.
-                        session = None
-                        raise PostTrainingError(
-                            "the gateway's reply to opening a session has no session_id"
-                        )
                 except UnprocessableEntityError as e:
                     # Only the gateway's own "unknown field" refusal means an older
                     # build; the text of other 422s can name anything (a project).
@@ -524,12 +518,21 @@ class PostTrainingClient:
                     # it, as before (not retried blindly), and stop sending it.
                     self._gw.turn_off("client_session_id", str(e)[:200])
                     del body["session_id"]
-                    session = self._gw.request(
+                    reply = self._gw.request(
                         "POST",
                         "/sessions",
                         body,
                         idempotent=False,
                         pause_on_billing=False,
+                    )
+                # A 2xx that isn't the session asked for (unreadable, cut short,
+                # another id) may have opened it all the same: only the id this
+                # client sent is closed, never one the reply names.
+                if not _is_session(reply) or reply["session_id"] != body.get(
+                    "session_id", reply["session_id"]
+                ):
+                    raise PostTrainingError(
+                        "the gateway's reply to opening a session isn't that session"
                     )
             except ConflictError:
                 # The id is another open's, or names a session now closed: never
@@ -549,6 +552,7 @@ class PostTrainingClient:
                     with self._lock:
                         self._strays.add(named_id)
                 raise
+            session = reply
             if candidate is not None and session["session_id"] != candidate:
                 # Opened by the older-replica fallback: an earlier send with the
                 # id may still have opened a session on a newer replica.
