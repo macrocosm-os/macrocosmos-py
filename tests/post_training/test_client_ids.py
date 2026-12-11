@@ -295,7 +295,7 @@ def test_a_malformed_fallback_reply_still_closes_the_named_session(
     real = gw._open
 
     def newer_then_older_and_malformed(body):
-        if gw.old_build:
+        if "session_id" not in body:  # the anonymous open after the older 422
             return httpx.Response(201, json={"state": "open"})  # no session_id
         reply = real(body)
         gw.old_build = True  # the resend lands on an older replica
@@ -307,6 +307,7 @@ def test_a_malformed_fallback_reply_still_closes_the_named_session(
             service.create_lora_training_client(base_model=MODEL)
     [named] = gw.sessions
     assert gw.sessions[named]["state"] == "closed"
+    assert "session_id" not in _bodies(gw, r"/v1/sessions")[-1]  # the fallback ran
 
 
 def test_an_open_whose_reply_body_cant_be_decoded_closes_it(takes_ids, monkeypatch):
@@ -325,3 +326,16 @@ def test_an_open_whose_reply_body_cant_be_decoded_closes_it(takes_ids, monkeypat
             service.create_lora_training_client(base_model=MODEL)
     [sid] = gw.sessions
     assert gw.sessions[sid]["state"] == "closed"
+
+
+def test_a_blank_session_id_from_an_older_gateway_is_refused(gw, monkeypatch):
+    real = gw._open
+
+    def blank_id(body):
+        reply = real(body)
+        return httpx.Response(201, json={**json.loads(reply.content), "session_id": ""})
+
+    monkeypatch.setattr(gw, "_open", blank_id)
+    with client(gw) as service:
+        with pytest.raises(post_training.PostTrainingError, match="isn't"):
+            service.create_lora_training_client(base_model=MODEL)

@@ -690,7 +690,8 @@ def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str
 
 
 def _is_session(reply: Any) -> bool:
-    return isinstance(reply, dict) and isinstance(reply.get("session_id"), str)
+    session_id = reply.get("session_id") if isinstance(reply, dict) else None
+    return isinstance(session_id, str) and bool(session_id.strip())
 
 
 def _refused_field(e: Any, field: str) -> bool:
