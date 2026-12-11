@@ -137,6 +137,36 @@ def test_cancelling_an_awaited_sample_stops_it(gw, sampler):
     assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1  # it stopped polling
 
 
+def test_cancelling_a_sample_task_before_it_awaits_stops_it(gw, sampler):
+    gw.polls_until_done = 10**9
+
+    async def go():
+        task = asyncio.ensure_future(sampler.sample([1], num_samples=1))
+        while posts(gw) < 1:
+            time.sleep(0.01)  # blocks the loop: the task hasn't started awaiting
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        polled = len(gw.calls("GET", r"/v1/sampling/.+"))
+        await asyncio.sleep(0.5)
+        return polled
+
+    polled = run(go())
+    assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1  # it stopped polling
+
+
+def test_a_dropped_sample_stops_polling(gw, sampler):
+    gw.polls_until_done = 10**9
+    future = sampler.sample([1], num_samples=1)
+    while not gw.calls("GET", r"/v1/sampling/.+"):
+        time.sleep(0.01)
+    del future  # its result can't be read any more
+    time.sleep(0.1)
+    polled = len(gw.calls("GET", r"/v1/sampling/.+"))
+    time.sleep(0.5)
+    assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1
+
+
 def sampled_prompts(gw):
     import json
 

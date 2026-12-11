@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 import uuid
+import weakref
 from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
 
 from . import _loop
@@ -512,19 +513,30 @@ class _SampleFuture(APIFuture[SampleResponse]):
 
     `.result(timeout)` waits for it; a timeout leaves it running. `await`
     waits without holding a thread, and cancelling the await cancels the
-    sample: nothing more is sent. A run that stopped on a timeout or a network
-    error while waiting for results is started again by the next wait."""
+    sample: nothing more is sent. So does dropping the future unfinished (its
+    result can't be read then), which also covers a task cancelled before it
+    started awaiting it. A run that stopped on a timeout or a network error
+    while waiting for results is started again by the next wait."""
 
     def __init__(
         self, client: SamplingClient, body: Dict[str, Any], *, label: str
     ) -> None:
-        super().__init__(self._wait, label=label)
+        # Through a weak reference: a bound method would make a reference cycle,
+        # keeping a dropped future (and its polling) alive until a GC pass.
+        me = weakref.ref(self)
+        super().__init__(lambda timeout: me()._wait(timeout), label=label)
         self._client = client
         self._body = body
         # Kept across runs: the handle being waited for, retries, a final error.
         self._attempt: Dict[str, Any] = {"handle": None, "retries": 0}
         self._run_lock = threading.Lock()
-        self._task = _loop.submit(client._run(body, self._attempt))
+        # The current run, in a list the finalizer shares (it can't hold self).
+        self._runs = [_loop.submit(client._run(body, self._attempt))]
+        weakref.finalize(self, _stop_run, self._runs)
+
+    @property
+    def _task(self) -> "concurrent.futures.Future[SampleResponse]":
+        return self._runs[0]
 
     def _current(self) -> "concurrent.futures.Future[SampleResponse]":
         with self._run_lock:
@@ -536,7 +548,7 @@ class _SampleFuture(APIFuture[SampleResponse]):
                     and self._attempt["handle"] is not None
                     and self._attempt.get("error") is None
                 ):
-                    self._task = task = _loop.submit(
+                    self._runs[0] = task = _loop.submit(
                         self._client._run(self._body, self._attempt)
                     )
             return task
@@ -591,6 +603,10 @@ class _SampleFuture(APIFuture[SampleResponse]):
         return APITimeoutError(
             f"{self._label}: not finished{waited}; wait again to keep waiting"
         )
+
+
+def _stop_run(runs: "list[concurrent.futures.Future[Any]]") -> None:
+    runs[0].cancel()  # a no-op once it's done
 
 
 def _read_outcome(waiting: "asyncio.Future[Any]") -> None:
