@@ -471,8 +471,9 @@ class PostTrainingClient:
         # the connection drops after sending, the session may exist anyway, and
         # the gateway's idle timeout closes it.
         named = self._gw.supports("client_session_id")
+        named_id: Optional[str] = None
         if named:
-            body["session_id"] = f"pts-{secrets.token_hex(12)}"
+            named_id = body["session_id"] = f"pts-{secrets.token_hex(12)}"
         # The id a send may have opened a session under without its reply
         # arriving; only then is there anything to clean up after a failure.
         candidate: Optional[str] = None
@@ -491,9 +492,10 @@ class PostTrainingClient:
         try:
             # Out of credit fails at once, as on Tinker: only work in a running
             # session pauses until credit is added.
+            reply: Any = None
             try:
                 try:
-                    session = self._gw.request(
+                    reply = self._gw.request(
                         "POST",
                         "/sessions",
                         body,
@@ -516,12 +518,21 @@ class PostTrainingClient:
                     # it, as before (not retried blindly), and stop sending it.
                     self._gw.turn_off("client_session_id", str(e)[:200])
                     del body["session_id"]
-                    session = self._gw.request(
+                    reply = self._gw.request(
                         "POST",
                         "/sessions",
                         body,
                         idempotent=False,
                         pause_on_billing=False,
+                    )
+                # A 2xx that isn't the session asked for (unreadable, cut short,
+                # another id) may have opened it all the same: only the id this
+                # client sent is closed, never one the reply names.
+                if not _is_session(reply) or reply["session_id"] != body.get(
+                    "session_id", reply["session_id"]
+                ):
+                    raise PostTrainingError(
+                        "the gateway's reply to opening a session isn't that session"
                     )
             except ConflictError:
                 # The id is another open's, or names a session now closed: never
@@ -533,6 +544,15 @@ class PostTrainingClient:
                 if candidate is not None:
                     self._release_stray(candidate)
                 raise
+            except BaseException:
+                # Ctrl-C mid-send: the gateway may have opened it. Not closed now,
+                # while the caller is stopping; close() and exit close it (a 404
+                # if it never opened).
+                if named_id is not None:
+                    with self._lock:
+                        self._strays.add(named_id)
+                raise
+            session = reply
             if candidate is not None and session["session_id"] != candidate:
                 # Opened by the older-replica fallback: an earlier send with the
                 # id may still have opened a session on a newer replica.
@@ -667,6 +687,11 @@ def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str
     if project_name is not None:
         return {"project_name": project_name}
     return {}
+
+
+def _is_session(reply: Any) -> bool:
+    session_id = reply.get("session_id") if isinstance(reply, dict) else None
+    return isinstance(session_id, str) and bool(session_id.strip())
 
 
 def _refused_field(e: Any, field: str) -> bool:

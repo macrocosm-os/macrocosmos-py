@@ -222,3 +222,120 @@ def test_an_id_conflict_never_closes_the_session_holding_it(takes_ids, monkeypat
             with pytest.raises(post_training.ConflictError):
                 service.create_lora_training_client(base_model=MODEL, rank=8)
         assert gw.sessions[taken]["state"] == "open"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda: httpx.Response(200, text="<html>a proxy's page</html>"),
+        lambda: httpx.Response(201, json={"state": "open"}),  # no session_id
+    ],
+)
+def test_an_open_whose_2xx_cant_be_read_closes_what_it_opened(
+    takes_ids, monkeypatch, reply
+):
+    gw = takes_ids
+    real = gw._open
+
+    def opened_but_unreadable(body):
+        real(body)
+        return reply()
+
+    monkeypatch.setattr(gw, "_open", opened_but_unreadable)
+    with client(gw) as service:
+        with pytest.raises(post_training.PostTrainingError):
+            service.create_lora_training_client(base_model=MODEL)
+    [sid] = gw.sessions
+    assert gw.sessions[sid]["state"] == "closed"
+
+
+def test_ctrl_c_during_an_accepted_open_still_closes_it(takes_ids, monkeypatch):
+    gw = takes_ids
+    real = gw._open
+
+    def opened_then_interrupted(body):
+        real(body)
+        raise KeyboardInterrupt  # Ctrl-C while the reply is on its way
+
+    monkeypatch.setattr(gw, "_open", opened_then_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        with client(gw) as service:
+            service.create_lora_training_client(base_model=MODEL)
+    [sid] = gw.sessions
+    assert gw.sessions[sid]["state"] == "closed"  # closed on the way out
+
+
+def test_a_reply_naming_another_session_closes_only_the_one_asked_for(
+    takes_ids, monkeypatch
+):
+    gw = takes_ids
+    with client(gw) as other:
+        other.create_lora_training_client(base_model=MODEL).result()
+        [theirs] = gw.sessions
+        real = gw._open
+
+        def wrong_session(body):
+            real(body)
+            return httpx.Response(201, json=gw.sessions[theirs])
+
+        monkeypatch.setattr(gw, "_open", wrong_session)
+        with client(gw) as service:
+            with pytest.raises(post_training.PostTrainingError, match="isn't"):
+                service.create_lora_training_client(base_model=MODEL)
+        asked = next(s for s in gw.sessions if s != theirs)
+        assert gw.sessions[asked]["state"] == "closed"
+        assert gw.sessions[theirs]["state"] == "open"  # never touched
+
+
+def test_a_malformed_fallback_reply_still_closes_the_named_session(
+    takes_ids, monkeypatch
+):
+    gw = takes_ids
+    gw.lose_reply_next.append(("POST", r"/v1/sessions"))
+    real = gw._open
+
+    def newer_then_older_and_malformed(body):
+        if "session_id" not in body:  # the anonymous open after the older 422
+            return httpx.Response(201, json={"state": "open"})  # no session_id
+        reply = real(body)
+        gw.old_build = True  # the resend lands on an older replica
+        return reply
+
+    monkeypatch.setattr(gw, "_open", newer_then_older_and_malformed)
+    with client(gw) as service:  # exiting (close()) must not hang
+        with pytest.raises(post_training.PostTrainingError, match="isn't"):
+            service.create_lora_training_client(base_model=MODEL)
+    [named] = gw.sessions
+    assert gw.sessions[named]["state"] == "closed"
+    assert "session_id" not in _bodies(gw, r"/v1/sessions")[-1]  # the fallback ran
+
+
+def test_an_open_whose_reply_body_cant_be_decoded_closes_it(takes_ids, monkeypatch):
+    gw = takes_ids
+    real = gw._open
+
+    def corrupt_gzip(body):
+        real(body)
+        return httpx.Response(
+            201, content=b"not gzip", headers={"content-encoding": "gzip"}
+        )
+
+    monkeypatch.setattr(gw, "_open", corrupt_gzip)
+    with client(gw) as service:
+        with pytest.raises(post_training.PostTrainingError, match="couldn't be read"):
+            service.create_lora_training_client(base_model=MODEL)
+    [sid] = gw.sessions
+    assert gw.sessions[sid]["state"] == "closed"
+
+
+def test_a_blank_session_id_from_an_older_gateway_is_refused(gw, monkeypatch):
+    real = gw._open
+
+    def blank_id(body):
+        reply = real(body)
+        return httpx.Response(201, json={**json.loads(reply.content), "session_id": ""})
+
+    monkeypatch.setattr(gw, "_open", blank_id)
+    with client(gw) as service:
+        with pytest.raises(post_training.PostTrainingError, match="isn't"):
+            service.create_lora_training_client(base_model=MODEL)
