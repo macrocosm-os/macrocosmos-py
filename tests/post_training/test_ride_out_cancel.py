@@ -1,10 +1,13 @@
-"""Cancelling an awaited call stops it only while the gateway has taken nothing
-of it; once a write may have been taken the call finishes, so the SDK's state
-stays the trainer's. A cancelled wait isn't the job's outcome, cleanup still
-goes out, and the caller's deadline holds before every request and across
-waits."""
+"""Cancelling an awaited submission stops it only while the gateway has taken
+nothing of it; once a write may have been taken it finishes, so the SDK's state
+stays the trainer's. Cancelling a waiter never touches the job's own work (a
+replay, the create's session), and cleanup still goes out. A run rides out a
+gateway outage with each write applied once."""
 
 import asyncio
+import contextlib
+import json
+import threading
 import time
 
 import httpx
@@ -117,44 +120,99 @@ def test_a_cancelled_create_still_closes_a_session_whose_model_failed(gw, monkey
         _until(lambda: gw.sessions[sid]["state"] == "closed", 2.0)  # not at exit
 
 
-def test_no_new_request_starts_past_the_callers_deadline(gw, service, monkeypatch):
-    source = service.create_lora_training_client(MODEL).result()
-    path = source.save_state("s").result().path
-    job = gw._job
-
-    def slow_job(body, handle):  # the new session's create job answers late
-        time.sleep(0.12)
-        return job(body, handle)
-
-    future = service.create_training_client_from_state(path)
-    monkeypatch.setattr(gw, "_job", slow_job)
-    with pytest.raises(post_training.APITimeoutError):
-        future.result(timeout=0.01)
-    assert not gw.calls("POST", r".*/load_state")  # not started past the deadline
-    monkeypatch.setattr(gw, "_job", job)
-    assert future.result(timeout=10).get_info().model_data.model_name == MODEL
-    assert len(gw.calls("POST", r".*/load_state")) == 1
+# --- the merge checks: an outage, and waiters during a gradient replay ---------
 
 
-def test_the_gateways_retry_after_holds_for_the_next_wait(gw, monkeypatch):
+def test_a_run_rides_out_a_gateway_outage_and_applies_each_write_once(gw, monkeypatch):
+    monkeypatch.setattr(_http, "_backoff", lambda _attempt: 0.01)
     with client(gw) as service:
         trainer = service.create_lora_training_client(MODEL).result()
-        future = trainer.save_state("s")
-        job = gw._job
-        refused = []
+        for _ in range(3):
+            gw.fail_next(*[503] * 8)  # sends and polls turned away for a while
+            _steps(trainer, 1)
+        assert gw.trainer[trainer.model_id]["step"] == 3
+        sent = gw.calls("POST", r".*/(forward_backward|optim_step)")
+        seqs = {json.loads(r.content)["seq_id"] for r in sent}
+        assert len(seqs) == 6  # resends reused their seq_id: one write each
 
-        def busy_once(body, handle):
-            if not refused:
-                refused.append(handle)
+
+def _busy_resends(gw, monkeypatch, times):
+    """Turn away the trainer's first `times` resends of forward_backward after a
+    restart (503, Retry-After 0.1 s); install it after the original was sent.
+    Returns the count of forward_backward POSTs since."""
+    op = gw._op
+    seen = {"posts": 0}
+
+    def maybe_busy(body, model_id, name):
+        if name == "forward_backward":
+            seen["posts"] += 1
+            if seen["posts"] <= times:  # installed after the original was sent
                 return httpx.Response(
-                    429, headers={"retry-after": "3"}, json={"detail": "busy"}
+                    503, headers={"retry-after": "0.1"}, json={"detail": "busy"}
                 )
-            return job(body, handle)
+        return op(body, model_id, name)
 
-        monkeypatch.setattr(gw, "_job", busy_once)
-        with pytest.raises(post_training.APITimeoutError):
-            future.result(timeout=0.01)
-        polls = len(gw.calls("GET", r"/v1/training/.+"))
-        with pytest.raises(post_training.APITimeoutError):
-            future.result(timeout=0.05)  # still inside the gateway's 3 s
-        assert len(gw.calls("GET", r"/v1/training/.+")) == polls  # nothing sent
+    monkeypatch.setattr(gw, "_op", maybe_busy)
+    return seen
+
+
+def _stepped_with_its_batch(gw, trainer):
+    last = json.loads(gw.calls("POST", r".*/optim_step")[-1].content)
+    return last["pending"] == 1 and gw.trainer[trainer.model_id]["step"] == 1
+
+
+def test_a_short_wait_during_a_gradient_replay_keeps_the_batch(gw, monkeypatch):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        trainer.forward_backward([datum(8)], "importance_sampling")
+        gw.restart_trainer()  # the step's gradients are lost: it replays them
+        seen = _busy_resends(gw, monkeypatch, 1)
+        busy = threading.Event()  # keep the background settler off this step,
+        trainer._settler.submit(busy.wait, 10)  # so the short wait does the replay
+        future = trainer.optim_step(types.AdamParams())
+        with contextlib.suppress(post_training.APITimeoutError):
+            future.result(timeout=0.015)
+        busy.set()
+        future.result(timeout=10)
+        assert seen["posts"] == 2  # the resend was turned away once, then taken
+        assert _stepped_with_its_batch(gw, trainer)  # as on main: pending=1
+
+
+def test_cancelling_a_waiter_during_a_gradient_replay_keeps_the_batch(gw, monkeypatch):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        trainer.forward_backward([datum(8)], "importance_sampling")
+        gw.restart_trainer()
+        seen = _busy_resends(gw, monkeypatch, 3)
+        future = trainer.optim_step(types.AdamParams())
+
+        async def go():
+            task = asyncio.ensure_future(future.result_async())
+            while seen["posts"] < 1:  # the replay is resending the batch
+                await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(go())
+        future.result(timeout=10)
+        assert seen["posts"] == 4  # turned away three times, then taken
+        assert _stepped_with_its_batch(gw, trainer)
+
+
+def test_cancelling_one_create_waiter_leaves_a_usable_trainer(gw):
+    gw.polls_until_done = 5  # the create takes a few polls
+    with client(gw) as service:
+        future = service.create_lora_training_client(MODEL)
+
+        async def go():
+            task = asyncio.ensure_future(future.result_async())
+            await asyncio.sleep(0.1)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(go())
+        trainer = future.result(timeout=10)
+        _steps(trainer, 1)  # its session is open: a real training op works
+        assert gw.trainer[trainer.model_id]["step"] == 1

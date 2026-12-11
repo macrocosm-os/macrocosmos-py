@@ -612,8 +612,8 @@ class PostTrainingClient:
     def _close_session(self, session_id: str) -> None:
         # Short and retried once: this runs on Ctrl-C and at exit, where waiting
         # minutes would be worse than leaving it to the gateway's idle timeout.
-        # Shielded: a caller's timeout or cancelled await mustn't stop a cleanup.
-        with _http.shielded():
+        # Never cancelled: a cancelled await mustn't stop a cleanup.
+        with _http.cancel_scope(None):
             self._gw.request(
                 "POST", f"/sessions/{session_id}/close", retries=1, timeout=10.0
             )

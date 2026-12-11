@@ -13,7 +13,7 @@ import pytest
 from macrocosmos import post_training
 from macrocosmos.post_training import _http, futures, sampling_client, types
 
-from .helpers import MODEL, client, datum
+from .helpers import MODEL, client
 
 
 def _posts(gw, op):
@@ -40,42 +40,6 @@ def test_a_cancelled_optim_step_sends_nothing_more(gw, monkeypatch):
         time.sleep(0.4)
         assert _posts(gw, "optim_step") <= sent + 1  # one may have been on its way
         assert gw.trainer[trainer.model_id]["step"] == 0  # the model never moved
-
-
-@pytest.mark.parametrize(
-    "start",
-    [
-        lambda t: t.save_state("s"),
-        lambda t: t.forward_backward([datum(8)], "importance_sampling"),
-    ],
-)
-def test_a_wait_ends_at_its_timeout_not_after_a_retry(gw, monkeypatch, start):
-    monkeypatch.setattr(_http, "_backoff", lambda _attempt: 0.18)
-    with client(gw) as service:
-        trainer = service.create_lora_training_client(MODEL).result()
-        future = start(trainer)  # sent and taken
-        gw.fail_next(503, 503)  # its first polls are turned away
-        began = time.monotonic()
-        with pytest.raises(post_training.APITimeoutError):
-            future.result(timeout=0.01)
-        assert time.monotonic() - began < 0.15  # not after the 0.18 s retry
-        assert future.result()  # the same job, read later
-
-
-def test_a_resume_sends_no_retry_past_its_timeout_and_reuses_its_seq_id(
-    gw, service, monkeypatch
-):
-    monkeypatch.setattr(_http, "_backoff", lambda _attempt: 0.18)
-    source = service.create_lora_training_client(MODEL).result()
-    path = source.save_state("s").result().path
-    gw.lose_reply_next.append(("POST", r"/v1/models/[^/]+/load_state"))
-    future = service.create_training_client_from_state(path)
-    with pytest.raises(post_training.APITimeoutError):
-        future.result(timeout=0.01)
-    assert _posts(gw, "load_state") == 1  # not resent past the timeout
-    assert future.result().get_info().model_data.model_name == MODEL
-    seqs = {r.read() and r.content for r in gw.calls("POST", r".*/load_state")}
-    assert len(seqs) == 1  # the later wait sent the same load again
 
 
 def test_the_outage_window_is_checked_again_before_a_resend(gw, monkeypatch):

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import functools
 import threading
 import time
 import warnings
@@ -78,10 +79,6 @@ class APIFuture(Generic[T]):
 
     def result(self, timeout: Optional[float] = None) -> T:
         deadline = None if timeout is None else time.monotonic() + timeout
-        with _http.bounded(deadline):
-            return self._result(timeout, deadline)
-
-    def _result(self, timeout: Optional[float], deadline: Optional[float]) -> T:
         # Another thread may be waiting on this same call; wait our turn, within our timeout.
         if not self._lock.acquire(timeout=-1 if timeout is None else max(timeout, 0)):
             raise APITimeoutError(f"{self._label}: not finished after {timeout:g}s")
@@ -110,8 +107,12 @@ class APIFuture(Generic[T]):
     async def result_async(self, timeout: Optional[float] = None) -> T:
         if self.done():
             return self.result()
-        # Cancelling the await stops the wait's polling too (see `run_in`).
-        return await run_in(_WAITERS, self.result, timeout)
+        # A waiter, not a submission: cancelling this await leaves the job's
+        # own work (a replay, a later part) to finish for any other waiter.
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            _WAITERS, functools.partial(self.result, timeout)
+        )
 
     def __await__(self) -> Generator[Any, None, T]:
         return self.result_async().__await__()
@@ -216,28 +217,28 @@ def poll(
     """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`.
     `on_wait()`, if given, runs after each reply that isn't ready. A fetch that
     fails on a busy or unreachable gateway counts as not ready: the same job is
-    read again until `timeout`, as Tinker's futures do (see `Outage`). Every
-    request inside stays within `timeout`."""
+    read again until `timeout`, as Tinker's futures do (see `Outage`), honouring
+    a `Retry-After` the gateway sent between polls. A single poll's own
+    retries aren't bounded by `timeout`."""
     deadline = None if timeout is None else time.monotonic() + timeout
     delay = 0.2
-    outage = Outage()
-    with _http.bounded(deadline):
-        while True:
-            wait = delay
-            try:
-                reply = fetch()
-            except _HICCUPS as e:
-                wait = max(delay, outage.failed(e))
-            else:
-                outage.over()
-                if ready(reply):
-                    return reply
-            if on_wait is not None:
-                on_wait()
-            if deadline is not None and time.monotonic() + wait > deadline:
-                raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
-            _http._bounded_wait(wait, "polling", what)
-            delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+    outage = Outage(deadline)
+    while True:
+        wait = delay
+        try:
+            reply = fetch()
+        except _HICCUPS as e:
+            wait = max(delay, outage.failed(e))
+        else:
+            outage.over()
+            if ready(reply):
+                return reply
+        if on_wait is not None:
+            on_wait()
+        if deadline is not None and time.monotonic() + wait > deadline:
+            raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
+        time.sleep(wait)
+        delay = min(delay * 1.5, MAX_POLL_DELAY_S)
 
 
 class Outage:
@@ -247,7 +248,8 @@ class Outage:
     last error is raised after HICCUP_PATIENCE_S of failures in a row. A poll
     that gets a reply ends the outage."""
 
-    def __init__(self) -> None:
+    def __init__(self, deadline: Optional[float]) -> None:
+        self._deadline = deadline
         self._since: Optional[float] = None
 
     def failed(self, error: BaseException) -> float:
@@ -256,7 +258,7 @@ class Outage:
         now = time.monotonic()
         if self._since is None:
             self._since = now
-        if _http._bounds.deadline is None and now - self._since >= HICCUP_PATIENCE_S:
+        if self._deadline is None and now - self._since >= HICCUP_PATIENCE_S:
             raise error
         return getattr(error, "retry_after", None) or 0.0
 
@@ -299,15 +301,15 @@ def wait_for_job(
 def run_in(
     executor: ThreadPoolExecutor, fn: Callable[..., T], *args: Any, **kwargs: Any
 ) -> "asyncio.Future[T]":
-    """Run a blocking call in `executor` from async code. Cancelling the await
-    stops the call while the gateway has taken nothing of it: its requests send
-    nothing more (`_http.Cancelled` in the thread, which nobody reads). Once a
-    write of it may have been taken, it finishes, so the SDK's state stays the
-    trainer's (`_http.CancelScope`)."""
+    """Run a blocking submission (an `*_async` call) in `executor` from async
+    code. Cancelling the await stops it while the gateway has taken nothing of
+    it: its requests send nothing more (`_http.Cancelled` in the thread, which
+    nobody reads). Once a write of it may have been taken, it finishes, so the
+    SDK's state stays the trainer's (`_http.CancelScope`)."""
     scope = _http.CancelScope()
 
     def call() -> T:
-        with _http.bounded(scope=scope):
+        with _http.cancel_scope(scope):
             return fn(*args, **kwargs)
 
     future = asyncio.get_running_loop().run_in_executor(executor, call)

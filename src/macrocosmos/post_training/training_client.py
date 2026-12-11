@@ -13,7 +13,6 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
-from . import _http
 from ._http import Gateway, encode
 from .errors import (
     APIStatusError,
@@ -827,7 +826,7 @@ class TrainingClient:
         is followed mid-wait. One deadline, and the poll backoff, for the whole
         wait."""
         delay = 0.2
-        outage = futures.Outage()
+        outage = futures.Outage(deadline)
         while True:
             with self._inflight_lock:  # a job and its slot, as a replay left them
                 if call.error is not None:  # failed by a replay; its jobs may be lost
@@ -852,7 +851,7 @@ class TrainingClient:
                 raise APITimeoutError(
                     f"forward_backward ({handle}): not finished in time; wait again"
                 )
-            _http._bounded_wait(delay, "polling", handle)  # a cancelled await stops it
+            time.sleep(delay)
             delay = min(delay * 1.5, futures.MAX_POLL_DELAY_S)
 
     def _abandon(

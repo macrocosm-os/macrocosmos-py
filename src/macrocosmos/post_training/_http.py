@@ -23,7 +23,6 @@ from .credentials import stored_key
 from .errors import (
     APIConnectionError,
     APIStatusError,
-    APITimeoutError,
     PostTrainingError,
     error_for_status,
 )
@@ -196,11 +195,13 @@ _MIN_RETRY_WAIT_S = 0.5
 
 
 class CancelScope:
-    """An awaited call's cancellation, as its worker thread sees it. `event` is
-    set when the await is cancelled. `committed` is set once a write of the
-    call may have been taken by the gateway: from then on the call ignores the
-    cancellation and finishes, so the SDK's state (the step, a loaded state, a
-    future's result) never parts from the trainer's."""
+    """An `*_async` submission's cancellation, as its worker thread sees it
+    (`futures.run_in`). `event` is set when the await is cancelled.
+    `committed` is set once a write of the submission may have been taken by
+    the gateway: from then on it ignores the cancellation and finishes (every
+    part of a split batch, a load's wait for its step), so the SDK's state
+    never parts from the trainer's. Only submissions have one: a waiter on a
+    future never cancels the job's own work (a replay, a later part)."""
 
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -211,106 +212,46 @@ class CancelScope:
         return self.event.is_set() and not self.committed
 
 
-class _Bounds(threading.local):
-    """What the caller of a blocking call allows, for this thread: a deadline
-    (`.result(timeout=...)`) and a cancel scope (an awaited call). Every
-    request made inside respects both."""
-
-    deadline: Optional[float] = None
-    # Whether a request has been sent since the deadline was set: the first
-    # one goes even past it, as `.result(timeout=0)` reads the job once.
-    sent: bool = False
-    scope: Optional[CancelScope] = None
+class _Scope(threading.local):
+    current: Optional[CancelScope] = None
 
 
-_bounds = _Bounds()
+_scope = _Scope()
 
 
 class Cancelled(PostTrainingError):
-    """The caller gave up on the call (its `await` was cancelled) before the
-    gateway took anything of it: nothing more is sent. Never a call's outcome:
-    waiting again carries on."""
+    """The caller gave up on a submission (its `await` was cancelled) before
+    the gateway took anything of it: nothing more is sent. As when its retries
+    run out, nothing of it is on the trainer. Never a job's outcome."""
 
 
 @contextlib.contextmanager
-def bounded(
-    deadline: Optional[float] = None, scope: Optional[CancelScope] = None
-) -> Iterator[None]:
-    """Requests made in this thread inside the block go out, and wait for
-    retries, only until `deadline` (monotonic), and stop once `scope` is
-    cancelled (until it's committed). An outer deadline that is sooner still
-    applies."""
-    # Only what this block changes is put back: a request sent inside a nested
-    # block (a later deadline) still counts as sent for the outer one.
-    sooner = deadline is not None and (
-        _bounds.deadline is None or deadline < _bounds.deadline
-    )
-    outer_deadline, outer_sent, outer_scope = (
-        _bounds.deadline,
-        _bounds.sent,
-        _bounds.scope,
-    )
-    if sooner:
-        _bounds.deadline, _bounds.sent = deadline, False
-    if scope is not None:
-        _bounds.scope = scope
+def cancel_scope(scope: Optional[CancelScope]) -> Iterator[None]:
+    """Requests made in this thread inside the block stop once `scope` is
+    cancelled (until it's committed). None: nothing cancels them (cleanup)."""
+    outer, _scope.current = _scope.current, scope
     try:
         yield
     finally:
-        if sooner:
-            _bounds.deadline, _bounds.sent = outer_deadline, outer_sent or _bounds.sent
-        if scope is not None:
-            _bounds.scope = outer_scope
+        _scope.current = outer
 
 
-@contextlib.contextmanager
-def shielded() -> Iterator[None]:
-    """Neither the caller's deadline nor its cancellation applies inside: for
-    cleanup (closing a session) that must go out whatever the caller did."""
-    outer = (_bounds.deadline, _bounds.sent, _bounds.scope)
-    _bounds.deadline, _bounds.sent, _bounds.scope = None, False, None
-    try:
-        yield
-    finally:
-        _bounds.deadline, _bounds.sent, _bounds.scope = outer
-
-
-def _before_send(method: str, path: str) -> Optional[float]:
-    """Check the caller's limits before a send; return the seconds left until
-    its deadline (the send's own timeout at most), or None for no deadline."""
-    scope = _bounds.scope
+def _check_cancelled(method: str, path: str) -> None:
+    scope = _scope.current
     if scope is not None and scope.stops:
         raise Cancelled(f"{method} {path}: cancelled; not sent")
-    deadline = _bounds.deadline
-    if deadline is None:
-        return None
-    left = deadline - time.monotonic()
-    if _bounds.sent and left <= 0:
-        raise APITimeoutError(
-            f"{method} {path}: not sent, past this wait's timeout; wait again to "
-            "keep going"
-        )
-    _bounds.sent = True
-    return left if left > 0 else None
 
 
 def _committed() -> None:
-    """A write that may have been taken: the call it belongs to finishes now."""
-    if _bounds.scope is not None:
-        _bounds.scope.committed = True
+    """A write that may have been taken: its submission finishes now."""
+    if _scope.current is not None:
+        _scope.current.committed = True
 
 
-def _bounded_wait(seconds: float, method: str, path: str) -> None:
-    """Wait `seconds` before a retry, unless that ends past the caller's
-    deadline (then APITimeoutError: wait again to keep going) or the call is
-    cancelled meanwhile."""
-    deadline = _bounds.deadline
-    if deadline is not None and time.monotonic() + seconds > deadline:
-        raise APITimeoutError(
-            f"{method} {path}: the gateway asked to retry, which would end past "
-            "this wait's timeout; wait again to keep going"
-        )
-    scope = _bounds.scope
+def _retry_wait(seconds: float, method: str, path: str) -> None:
+    """Wait `seconds` before a retry; a submission cancelled meanwhile (and
+    not yet committed) stops."""
+    scope = _scope.current
     if scope is None or scope.committed:
         time.sleep(seconds)
     elif scope.event.wait(seconds) and not scope.committed:
@@ -385,9 +326,6 @@ class Gateway:
         # replica on an older build): off for the rest of this client.
         self._turned_off: set = set()
         self._billing = _BillingPause()
-        # (method, path): when the gateway said it may be asked again (its
-        # Retry-After or our backoff), for a wait that ended before then.
-        self._not_before: Dict[Any, float] = {}
         _check_prefix(API_PREFIX)
         base_url = resolve_base_url(base_url)
         # The key: given, else the environment, else saved by `mc auth
@@ -513,39 +451,25 @@ class Gateway:
             taken,
             RIDE_OUT_S if ride_out else None,
         )
-        key = (method, path)
-        # A wait the gateway asked for that a timed-out wait didn't finish: the
-        # next request here waits it out too.
-        not_before = self._not_before.get(key)
-        if not_before is not None:
-            if time.monotonic() < not_before:
-                _bounded_wait(not_before - time.monotonic(), method, path)
-            self._not_before.pop(key, None)
         try:
             step = next(steps)
             while True:
                 if step is None:
-                    left = _before_send(method, path)
-                    send = dict(extra)
-                    if left is not None:  # never past the caller's deadline
-                        default = self._http.timeout.read or left
-                        send["timeout"] = min(send.get("timeout") or default, left)
+                    _check_cancelled(method, path)
                     try:
                         resp = self._http.request(
                             method,
                             url_path(path),
                             content=content,
                             headers=headers,
-                            **send,
+                            **extra,
                         )
                     except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
                         continue
                     step = steps.send(resp)
                 else:
-                    self._not_before[key] = time.monotonic() + step
-                    _bounded_wait(step, method, path)
-                    self._not_before.pop(key, None)
+                    _retry_wait(step, method, path)
                     step = steps.send(None)
         except StopIteration as done:
             _replies.at = time.monotonic()
