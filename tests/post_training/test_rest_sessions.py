@@ -58,3 +58,94 @@ def test_get_training_run_has_its_newest_save(service):
 def test_an_unknown_training_run_is_a_not_found_error(service):
     with pytest.raises(tinker.NotFoundError):
         service.create_rest_client().get_training_run("rls-nope-m0").result()
+
+
+def _three_sessions(gw, service):
+    """Two training runs (the second in a project) and a sampler's session."""
+    first = service.create_lora_training_client(MODEL).result()
+    second = service.create_lora_training_client(MODEL).result()
+    service.create_sampling_client(base_model=MODEL)  # a session, not a run
+    gw.sessions[second.session_id]["project_id"] = "prj-research"
+    return first, second
+
+
+def test_list_training_runs_lists_runs_newest_first(gw, service):
+    first, second = _three_sessions(gw, service)
+    page = service.create_rest_client().list_training_runs().result()
+    assert [r.training_run_id for r in page.training_runs] == [
+        second.model_id,
+        first.model_id,
+    ]
+    assert page.cursor.total_count == 2
+    run = page.training_runs[0]
+    assert (run.session_id, run.state, run.base_model) == (
+        second.session_id,
+        "open",
+        MODEL,
+    )
+
+
+def test_list_training_runs_pages_and_filters_by_project(gw, service):
+    first, second = _three_sessions(gw, service)
+    rest = service.create_rest_client()
+    page = rest.list_training_runs(limit=1, offset=1).result()
+    assert [r.training_run_id for r in page.training_runs] == [first.model_id]
+    assert (page.cursor.offset, page.cursor.limit, page.cursor.total_count) == (1, 1, 2)
+    mine = rest.list_training_runs(project_id="prj-research").result()
+    assert [r.training_run_id for r in mine.training_runs] == [second.model_id]
+    assert mine.cursor.total_count == 1
+
+
+def test_list_training_runs_async(gw, service):
+    import asyncio
+
+    _three_sessions(gw, service)
+    page = asyncio.run(service.create_rest_client().list_training_runs_async(limit=5))
+    assert page.cursor.total_count == 2
+    # Positionally, as Tinker takes them: limit, offset, access_scope, project_id.
+    rest = service.create_rest_client()
+    mine = asyncio.run(rest.list_training_runs_async(20, 0, "owned", "prj-research"))
+    assert mine.cursor.total_count == 1
+
+
+def test_assign_session_project_moves_a_session_and_its_run(gw, service):
+    trainer = service.create_lora_training_client(MODEL).result()
+    rest = service.create_rest_client()
+    assert (
+        rest.assign_session_project(trainer.session_id, "prj-research").result() is None
+    )
+    assert gw.sessions[trainer.session_id]["project_id"] == "prj-research"
+    moved = rest.list_training_runs(project_id="prj-research").result()
+    assert [r.training_run_id for r in moved.training_runs] == [trainer.model_id]
+
+
+def test_assign_session_project_async(gw, service):
+    import asyncio
+
+    trainer = service.create_lora_training_client(MODEL).result()
+    rest = service.create_rest_client()
+    asyncio.run(rest.assign_session_project_async(trainer.session_id, "prj-a"))
+    assert gw.sessions[trainer.session_id]["project_id"] == "prj-a"
+
+
+def test_assign_session_project_errors(gw, service):
+    trainer = service.create_lora_training_client(MODEL).result()
+    rest = service.create_rest_client()
+    with pytest.raises(tinker.NotFoundError):
+        rest.assign_session_project("pts-unknown", "prj-a")
+    gw.moves_sessions = False  # a gateway from before the route
+    with pytest.raises(tinker.NotSupportedError, match="can't move sessions"):
+        rest.assign_session_project(trainer.session_id, "prj-a")
+
+
+def test_moving_a_session_doesnt_end_an_out_of_credit_pause(gw, service, monkeypatch):
+    # The gateway moves sessions at zero balance, so a move proves nothing about
+    # credit: only a write it credit-checks (a POST) may end the pause.
+    trainer = service.create_lora_training_client(MODEL).result()
+    gateway = service._gw
+    resumed = []
+    monkeypatch.setattr(gateway._billing, "resumed", lambda: resumed.append(1))
+    service.create_rest_client().assign_session_project(trainer.session_id, "prj-a")
+    assert resumed == []
+    trainer.save_weights_for_sampler().result()  # a credit-checked write
+    assert resumed

@@ -52,6 +52,9 @@ class FakeGateway:
         ] = []  # listed by GET /v1/base_models, not openable
         self.max_context_length = 5120  # the samplers' --max-model-len
         self.base_models_route = True  # False: a gateway from before the route (404)
+        self.moves_sessions = (
+            True  # False: a gateway without PATCH /v1/sessions/{id} (405)
+        )
         self.polls_until_done = polls_until_done
         self.api_key = api_key
         self.sessions: Dict[str, Dict[str, Any]] = {}
@@ -106,6 +109,8 @@ class FakeGateway:
         # True: the replica that answers is an older build than the config said
         # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
         self.old_build = False
+        # The org's projects, name -> id; None: a gateway from before projects (#214).
+        self.projects: Optional[Dict[str, str]] = None
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -178,6 +183,7 @@ class FakeGateway:
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
+            (r"/v1/sessions/([^/]+)", "PATCH", self._move_session),
             (r"/v1/sessions/([^/]+)/close", "POST", self._close),
             (r"/v1/sessions/([^/]+)/models", "POST", self._create_model),
             (r"/v1/models/([^/]+)", "GET", self._model_info),
@@ -229,6 +235,30 @@ class FakeGateway:
                 }
             ]
             return httpx.Response(422, json={"detail": detail})
+        project = None
+        if "project_id" in body or "project_name" in body:
+            if self.projects is None:  # a gateway from before projects (#214)
+                field = "project_id" if "project_id" in body else "project_name"
+                return _err(
+                    422,
+                    [
+                        {
+                            "type": "extra_forbidden",
+                            "loc": ["body", field],
+                            "msg": "Extra inputs are not permitted",
+                        }
+                    ],
+                )
+            if "project_id" in body and "project_name" in body:
+                return _err(422, "send project_id or project_name, not both")
+            project = (
+                body["project_id"]
+                if body.get("project_id") in self.projects.values()
+                else self.projects.get(body.get("project_name"))
+            )
+            if project is None:  # as the gateway words it: the name, in the message
+                wanted = body.get("project_name") or body.get("project_id")
+                return _err(422, f"project {wanted!r} not found in your organization")
         if body["base_model"] not in self.models:
             return _err(422, f"base model {body['base_model']} is not registered")
         sid = body.get("session_id") or f"rls-{next(self._ids):024x}"
@@ -239,7 +269,11 @@ class FakeGateway:
         }
         if sid in self.sessions:  # the client's id again: the same open, or a 409
             s = self.sessions[sid]
-            if (s["base_model"], s["requirements"]) != (body["base_model"], req):
+            if (s["base_model"], s["requirements"], s["project_id"]) != (
+                body["base_model"],
+                req,
+                project,
+            ):
                 return _err(409, f"session id {sid} is taken")
             return _ok(s, 201)
         self.sessions[sid] = {
@@ -250,6 +284,7 @@ class FakeGateway:
             "opened_at": f"2026-12-02T10:{len(self.sessions):02d}:00Z",
             "closed_at": None,
             "org_id": "org-test",
+            "project_id": project,
             "model": None,
         }
         return _ok(self.sessions[sid], 201)
@@ -269,6 +304,15 @@ class FakeGateway:
         s = self._session(sid)
         if s is None:
             return _err(404, "session not found")
+        return _ok(_public(s))
+
+    def _move_session(self, body, sid):
+        if not self.moves_sessions:
+            return _err(405, "Method Not Allowed")
+        s = self._session(sid)
+        if s is None:
+            return _err(404, "session not found")
+        s["project_id"] = body["project_id"]
         return _ok(_public(s))
 
     def _session(self, sid) -> Optional[Dict[str, Any]]:

@@ -208,14 +208,18 @@ def poll(
     *,
     timeout: Optional[float],
     what: str,
+    on_wait: Optional[Callable[[], None]] = None,
 ) -> Any:
-    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`."""
+    """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`.
+    `on_wait()`, if given, runs after each reply that isn't ready."""
     deadline = None if timeout is None else time.monotonic() + timeout
     delay = 0.2
     while True:
         reply = fetch()
         if ready(reply):
             return reply
+        if on_wait is not None:
+            on_wait()
         if deadline is not None and time.monotonic() + delay > deadline:
             raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
         time.sleep(delay)
@@ -228,7 +232,12 @@ def fetch_job(gateway: Any, handle: str) -> Dict[str, Any]:
 
 
 def wait_for_job(
-    gateway: Any, handle: str, timeout: Optional[float], *, what: str = ""
+    gateway: Any,
+    handle: str,
+    timeout: Optional[float],
+    *,
+    what: str = "",
+    on_wait: Optional[Callable[[], None]] = None,
 ) -> Any:
     """Wait for a training job (`GET .../training/{handle}`) and return its result.
 
@@ -239,6 +248,7 @@ def wait_for_job(
         lambda j: j.get("state") in ("done", "failed"),
         timeout=timeout,
         what=what or handle,
+        on_wait=on_wait,
     )
     if job["state"] == "failed":
         raise RequestFailedError(

@@ -40,6 +40,8 @@ API_PREFIX_ENV = "MACROCOSMOS_POST_TRAINING_API_PREFIX"
 MAX_REQUEST_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES"
 MAX_INFLIGHT_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES"
 SAMPLE_TIMEOUT_ENV = "MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S"
+PROJECT_ID_ENV = "MACROCOSMOS_POST_TRAINING_PROJECT_ID"
+PROJECT_NAME_ENV = "MACROCOSMOS_POST_TRAINING_PROJECT_NAME"
 
 #: A sample gives up when no sample from its sampler has finished for this long
 #: (and it has waited this long itself), unless `sample_timeout=` or
@@ -314,6 +316,7 @@ class Gateway:
         busy_retries: Optional[int] = None,
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
+        maybe_taken: Optional[Callable[[], None]] = None,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -336,10 +339,21 @@ class Gateway:
         A 402 that credit can clear pauses and sends the request again, as on
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once.
+
+        `maybe_taken()`, if given, runs whenever a send may have been carried out:
+        a 2xx (whose reply may still be unreadable), the connection dropped after
+        sending, a 5xx other than 503. So the caller can tell a failure that left
+        nothing behind from one that may have.
         """
         content, headers, extra = self._prepare(body, timeout)
         steps = self._exchange(
-            method, path, idempotent, retries, busy_retries, pause_on_billing
+            method,
+            path,
+            idempotent,
+            retries,
+            busy_retries,
+            pause_on_billing,
+            maybe_taken,
         )
         try:
             step = next(steps)
@@ -353,7 +367,7 @@ class Gateway:
                             headers=headers,
                             **extra,
                         )
-                    except httpx.TransportError as e:
+                    except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
                         continue
                     step = steps.send(resp)
@@ -402,7 +416,7 @@ class Gateway:
                             resp = await self._ahttp.request(
                                 method, url_path(path), content=content, headers=headers
                             )
-                    except httpx.TransportError as e:
+                    except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
                         continue
                     step = steps.send(resp)
@@ -430,6 +444,7 @@ class Gateway:
         retries: int,
         busy_retries: Optional[int],
         pause_on_billing: bool,
+        maybe_taken: Optional[Callable[[], None]] = None,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
@@ -456,21 +471,37 @@ class Gateway:
             except _NOT_SENT as e:
                 if not again(busy=True):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
+            except httpx.DecodingError as e:
+                # The reply came but its body couldn't be read (a corrupt
+                # encoding): the request may well have been carried out.
+                if maybe_taken is not None:
+                    maybe_taken()
+                raise PostTrainingError(
+                    f"{method} {path}: the reply couldn't be read ({e})"
+                ) from e
             except httpx.TransportError as e:
+                if maybe_taken is not None:
+                    maybe_taken()
                 if not (idempotent and again(busy=False)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
                 status = resp.status_code
+                if maybe_taken is not None and (
+                    resp.is_success or (status >= 500 and status != 503)
+                ):
+                    maybe_taken()
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))
                     if delay is not None:
                         yield delay  # a pause isn't one of the retries
                         continue
                 elif (
-                    resp.is_success and method != "GET" and not path.endswith("/close")
+                    resp.is_success and method == "POST" and not path.endswith("/close")
                 ):
-                    # The gateway checks credit on every write but close: this one
+                    # The gateway checks credit on every POST but close: this one
                     # passed, so any pause is over, whoever was waiting it out.
+                    # Not a PATCH (moving a session to a project): it adds no work
+                    # and isn't credit-checked, so it says nothing about credit.
                     self._billing.resumed()
                 if status in _NOT_ACCEPTED:
                     retry = again(busy=True)

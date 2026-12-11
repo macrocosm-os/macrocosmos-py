@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import atexit
 import concurrent.futures
+import logging
+import os
 import secrets
 import threading
 import time
@@ -12,6 +14,7 @@ import httpx
 
 from ._http import Gateway
 from .errors import (
+    ConflictError,
     NotFoundError,
     NotSupportedError,
     PostTrainingError,
@@ -31,6 +34,26 @@ from .rest_client import (
 from .sampling_client import SamplingClient
 from .types import GetServerCapabilitiesResponse
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
+
+logger = logging.getLogger(__name__)
+
+# Tinker's ServiceClient options (and its HTTP client's), accepted and not used.
+_TINKER_CLIENT_OPTIONS = frozenset(
+    {
+        "user_metadata",
+        "display_name",
+        "default_headers_overrides",
+        "default_headers",
+        "default_query",
+        "max_retries",
+        "http_client",
+    }
+)
+
+# A LoRA create still waiting this long says so, then again every
+# CREATE_NOTICE_EVERY_S: it is usually waiting for a trainer GPU.
+CREATE_NOTICE_AFTER_S = 30.0
+CREATE_NOTICE_EVERY_S = 300.0
 
 #: The LoRA rank when none is given, as on Tinker.
 DEFAULT_LORA_RANK = 32
@@ -66,6 +89,10 @@ class PostTrainingClient:
     default, as Tinker's progress timeout; 0: no limit), or
     `MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S`. `.result(timeout=...)` bounds a
     single wait without giving up on the sample.
+
+    Sessions open in your organization's project `project_id=` (as on Tinker) or
+    `project_name=`, not both; else `MACROCOSMOS_POST_TRAINING_PROJECT_ID` or
+    `..._PROJECT_NAME`; else its Default project.
     """
 
     def __init__(
@@ -79,8 +106,16 @@ class PostTrainingClient:
         max_request_bytes: Optional[int] = None,
         max_inflight_bytes: Optional[int] = None,
         sample_timeout: Optional[float] = None,
-        **_tinker_options: Any,  # user_metadata, project_id, display_name: accepted, unused
+        project_id: Optional[str] = None,
+        project_name: Optional[str] = None,
+        **tinker_options: Any,
     ) -> None:
+        unknown = sorted(set(tinker_options) - _TINKER_CLIENT_OPTIONS)
+        if unknown:  # a typo (projct_id=) must not quietly use the defaults
+            raise TypeError(
+                f"PostTrainingClient() got an unexpected keyword argument {unknown[0]!r}"
+            )
+        self._project = _project(project_id, project_name)
         self._gw = Gateway(
             api_key,
             base_url,
@@ -93,6 +128,9 @@ class PostTrainingClient:
         )
         self._sessions: List[str] = []
         self._closed: Set[str] = set()
+        # Ids of opens that failed after a send may have opened them, still to
+        # close: close() and exit try again until the close lands or is a 404.
+        self._strays: Set[str] = set()
         # This client's training clients by model id, so a saved path can be sampled.
         self._trainers: Dict[str, TrainingClient] = {}
         self._lock = threading.Lock()
@@ -116,7 +154,6 @@ class PostTrainingClient:
         optimizer: Any = None,
         *,
         max_output_tokens: Optional[int] = None,
-        **_: Any,
     ) -> APIFuture[TrainingClient]:
         """Open a session and create a LoRA adapter on `base_model`.
 
@@ -166,6 +203,21 @@ class PostTrainingClient:
         # The create job's result, kept: the gateway removes a finished job shortly
         # after it is read, so waiting again (to retry the model's info) can't.
         read: Dict[str, Any] = {}
+        started = time.monotonic()
+        next_notice = [started + CREATE_NOTICE_AFTER_S]
+
+        def tell_waiting() -> None:
+            now = time.monotonic()
+            if now < next_notice[0]:
+                return
+            next_notice[0] = now + CREATE_NOTICE_EVERY_S
+            logger.warning(
+                "session %s: creating the LoRA on %s has waited %.0fs, usually for "
+                "a trainer GPU to be free or to start. Still waiting.",
+                session_id,
+                base_model,
+                now - started,
+            )
 
         def resolve(timeout: Optional[float]) -> TrainingClient:
             try:
@@ -175,6 +227,7 @@ class PostTrainingClient:
                         created["handle"],
                         DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
                         what=f"creating the LoRA on {base_model}",
+                        on_wait=tell_waiting,
                     )
                 result = read["result"]
             except _TRANSIENT:
@@ -391,11 +444,17 @@ class PostTrainingClient:
             while self._opening:
                 self._opened.wait()
             still_open = [s for s in self._sessions if s not in self._closed]
+            strays = list(self._strays)
         errors = []
         for session_id in still_open:
             try:
                 self._close_session(session_id)
             except Exception as e:  # noqa: BLE001 - try every session, then report
+                errors.append(f"{session_id}: {e}")
+        for session_id in strays:
+            try:
+                self._close_stray(session_id)
+            except Exception as e:  # noqa: BLE001
                 errors.append(f"{session_id}: {e}")
         if errors:  # stays registered, so exit tries again
             raise RequestFailedError("could not close sessions: " + "; ".join(errors))
@@ -445,7 +504,7 @@ class PostTrainingClient:
             requirements["max_lora_rank"] = lora_rank
         if max_output_tokens is not None:
             requirements["max_output_tokens"] = max_output_tokens
-        body = {"base_model": base_model, "requirements": requirements}
+        body = {"base_model": base_model, "requirements": requirements, **self._project}
         # When the gateway takes the client's `session_id`, the open names its
         # session, so it is retried like any idempotent call: one sent again
         # after a lost reply gets the session the first one opened. Otherwise it
@@ -453,8 +512,17 @@ class PostTrainingClient:
         # the connection drops after sending, the session may exist anyway, and
         # the gateway's idle timeout closes it.
         named = self._gw.supports("client_session_id")
+        named_id: Optional[str] = None
         if named:
-            body["session_id"] = f"pts-{secrets.token_hex(12)}"
+            named_id = body["session_id"] = f"pts-{secrets.token_hex(12)}"
+        # The id a send may have opened a session under without its reply
+        # arriving; only then is there anything to clean up after a failure.
+        candidate: Optional[str] = None
+
+        def maybe_taken() -> None:
+            nonlocal candidate
+            candidate = body.get("session_id")
+
         with self._opened:
             if self._closing:
                 raise PostTrainingError("this client is closed")
@@ -465,26 +533,77 @@ class PostTrainingClient:
         try:
             # Out of credit fails at once, as on Tinker: only work in a running
             # session pauses until credit is added.
+            reply: Any = None
             try:
-                session = self._gw.request(
-                    "POST", "/sessions", body, idempotent=named, pause_on_billing=False
-                )
-            except UnprocessableEntityError as e:
-                if not (named and "session_id" in str(e)):
-                    raise
-                # A replica on an older build refuses the field: open without it,
-                # as before (not retried blindly), and stop sending it.
-                self._gw.turn_off("client_session_id", str(e)[:200])
-                del body["session_id"]
-                session = self._gw.request(
-                    "POST", "/sessions", body, idempotent=False, pause_on_billing=False
-                )
+                try:
+                    reply = self._gw.request(
+                        "POST",
+                        "/sessions",
+                        body,
+                        idempotent=named,
+                        pause_on_billing=False,
+                        maybe_taken=maybe_taken,
+                    )
+                except UnprocessableEntityError as e:
+                    # Only the gateway's own "unknown field" refusal means an older
+                    # build; the text of other 422s can name anything (a project).
+                    if any(_refused_field(e, f) for f in self._project):
+                        raise NotSupportedError(
+                            "this gateway can't open sessions in a project yet; leave "
+                            "project_id/project_name (and their environment variables) "
+                            "unset to use the Default project"
+                        ) from e
+                    if not (named and _refused_field(e, "session_id")):
+                        raise
+                    # A replica on an older build refuses the field: open without
+                    # it, as before (not retried blindly), and stop sending it.
+                    self._gw.turn_off("client_session_id", str(e)[:200])
+                    del body["session_id"]
+                    reply = self._gw.request(
+                        "POST",
+                        "/sessions",
+                        body,
+                        idempotent=False,
+                        pause_on_billing=False,
+                    )
+                # A 2xx that isn't the session asked for (unreadable, cut short,
+                # another id) may have opened it all the same: only the id this
+                # client sent is closed, never one the reply names.
+                if not _is_session(reply) or reply["session_id"] != body.get(
+                    "session_id", reply["session_id"]
+                ):
+                    raise PostTrainingError(
+                        "the gateway's reply to opening a session isn't that session"
+                    )
+            except ConflictError:
+                # The id is another open's, or names a session now closed: never
+                # this client's to close.
+                raise
+            except Exception:
+                # A send whose reply was lost may have opened it before this
+                # failure (a resend is checked again, and can be refused).
+                if candidate is not None:
+                    self._release_stray(candidate)
+                raise
+            except BaseException:
+                # Ctrl-C mid-send: the gateway may have opened it. Not closed now,
+                # while the caller is stopping; close() and exit close it (a 404
+                # if it never opened).
+                if named_id is not None:
+                    with self._lock:
+                        self._strays.add(named_id)
+                raise
+            session = reply
+            if candidate is not None and session["session_id"] != candidate:
+                # Opened by the older-replica fallback: an earlier send with the
+                # id may still have opened a session on a newer replica.
+                self._release_stray(candidate)
         finally:
             with self._opened:
                 self._opening -= 1
                 if session is not None:
                     self._sessions.append(session["session_id"])
-                elif not self._sessions and not self._opening:
+                elif not self._sessions and not self._opening and not self._strays:
                     _OPEN_CLIENTS.discard(self)  # nothing of this client to close
                 self._opened.notify_all()
         return session["session_id"]
@@ -497,6 +616,25 @@ class PostTrainingClient:
         )
         with self._lock:
             self._closed.add(session_id)
+
+    def _close_stray(self, session_id: str) -> None:
+        """Close a session a failed open may have made. A 404 means it never opened."""
+        try:
+            self._close_session(session_id)
+        except NotFoundError:
+            pass
+        with self._lock:
+            self._strays.discard(session_id)
+
+    def _release_stray(self, session_id: str) -> None:
+        """`_close_stray` on an error path: if it fails, the id is kept for
+        close() and exit to try again; never raises over the original error."""
+        with self._lock:
+            self._strays.add(session_id)
+        try:
+            self._close_stray(session_id)
+        except Exception:  # noqa: BLE001 - close() and exit try again
+            pass
 
     def _release(self, session_id: str) -> None:
         """Close a session now, on an error path: never raises over the original error."""
@@ -570,3 +708,41 @@ async def _awaited_or_abandoned(future: Any) -> Any:
     except BaseException:
         future._abandon()
         raise
+
+
+def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str, str]:
+    """The session-open fields that choose a project: the arguments, else the
+    environment, else none (the organization's Default). One of id or name."""
+    from ._http import PROJECT_ID_ENV, PROJECT_NAME_ENV
+
+    if project_id is None and project_name is None:
+        project_id = os.environ.get(PROJECT_ID_ENV, "").strip() or None
+        project_name = os.environ.get(PROJECT_NAME_ENV, "").strip() or None
+        where = f"{PROJECT_ID_ENV} and {PROJECT_NAME_ENV} are"
+    else:
+        where = "project_id= and project_name= are"
+    if project_id is not None and project_name is not None:
+        raise ValueError(f"{where} both set: choose a project by id or by name")
+    if project_id is not None:
+        return {"project_id": project_id}
+    if project_name is not None:
+        return {"project_name": project_name}
+    return {}
+
+
+def _is_session(reply: Any) -> bool:
+    session_id = reply.get("session_id") if isinstance(reply, dict) else None
+    return isinstance(session_id, str) and bool(session_id.strip())
+
+
+def _refused_field(e: Any, field: str) -> bool:
+    """Whether a 422 is the gateway refusing `field` as unknown (an older build):
+    FastAPI's structured `extra_forbidden` for exactly that field."""
+    body = getattr(e, "body", None)
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return isinstance(detail, list) and any(
+        isinstance(d, dict)
+        and d.get("type") == "extra_forbidden"
+        and list(d.get("loc") or [])[-1:] == [field]
+        for d in detail
+    )

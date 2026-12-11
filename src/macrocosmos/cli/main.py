@@ -1,12 +1,5 @@
-"""`mc`: the command line for Macrocosmos post-training (also installed as `macrocosmos`).
-
-    mc auth login                      save an API key (the Python SDK uses it too)
-    mc run list                        your training runs
-    mc checkpoint list --run RUN_ID    a run's saved adapters
-    mc checkpoint download MC_PATH     get an adapter's files
-
-Every command takes --json: its result as JSON on stdout, messages on stderr.
-Exit codes: 0 success, 1 error, 2 bad usage, 3 authentication, 130 interrupted.
+"""`mc`: the command line for Macrocosmos post-training. Usage, `--json` and exit
+codes are in the README.
 """
 
 from __future__ import annotations
@@ -104,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="mc",
-        description=__doc__,
+        description="Macrocosmos post-training CLI.",
         formatter_class=_Help,
         parents=[common],
     )
