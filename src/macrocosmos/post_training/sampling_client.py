@@ -412,6 +412,10 @@ class SamplingClient:
         handle = attempt["handle"]
         delay = 0.2
         while True:
+            # A 410 (`ResultGoneError`): the gateway returned these results once and
+            # has since released them, so the answer never reached us. It is raised,
+            # not sampled again: a new batch is charged again and samples other
+            # tokens, so whether to buy one is the caller's choice.
             reply = await self._get_result(handle, started)
             attempt["replied_at"] = time.monotonic()  # the gateway answered
             if reply.get("results") is not None:

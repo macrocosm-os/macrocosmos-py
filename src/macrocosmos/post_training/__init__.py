@@ -41,6 +41,7 @@ from .errors import (
     RateLimitError,
     RequestFailedError,
     PostTrainingError,
+    ResultGoneError,
     UnprocessableEntityError,
 )
 from .futures import APIFuture
@@ -122,5 +123,6 @@ __all__ = [
     "PermissionDeniedError",
     "RateLimitError",
     "RequestFailedError",
+    "ResultGoneError",
     "UnprocessableEntityError",
 ]

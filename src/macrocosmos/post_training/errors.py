@@ -57,6 +57,15 @@ class ConflictError(APIStatusError):
     status_code = 409
 
 
+class ResultGoneError(APIStatusError):
+    """A result the gateway already returned once and has since released: that
+    answer was lost on the way and can't be read back. A sample isn't sent
+    again on its own (a new one is charged and differs); send it again to
+    buy a new one."""
+
+    status_code = 410
+
+
 class PayloadTooLargeError(APIStatusError):
     """A request body was over the gateway's size limit."""
 
@@ -141,6 +150,7 @@ _BY_STATUS = {
     403: PermissionDeniedError,
     404: NotFoundError,
     409: ConflictError,
+    410: ResultGoneError,
     413: PayloadTooLargeError,
     422: UnprocessableEntityError,
     429: RateLimitError,
