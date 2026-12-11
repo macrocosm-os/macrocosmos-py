@@ -124,6 +124,7 @@ def test_cancelling_an_awaited_sample_stops_it(gw, sampler):
 
     async def go():
         task = asyncio.ensure_future(sampler.sample([1], num_samples=1))
+        await asyncio.sleep(0)  # the task's first step: it is awaiting the sample
         while posts(gw) < 1:
             await asyncio.sleep(0.01)
         task.cancel()
