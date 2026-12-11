@@ -109,7 +109,7 @@ class SamplingClient:
         target_prompt_logprobs: Any = None,
         prompt_alt_tokens_k: int = 0,
         prompt_logprobs_last_n: Optional[int] = None,
-        **tinker_options: Any,
+        record_stability_info: bool = False,  # accepted, as older Tinker clients pass it
     ) -> Dict[str, Any]:
         """The /v1/sampling request for `sample`'s arguments, built once: every
         send of this sample sends it, whatever the caller does to `prompt` since."""
@@ -120,11 +120,8 @@ class SamplingClient:
             "target_prompt_logprobs": target_prompt_logprobs is not None,
             "prompt_alt_tokens_k": prompt_alt_tokens_k,
             "prompt_logprobs_last_n": prompt_logprobs_last_n is not None,
-            **tinker_options,
         }
-        unsupported = [
-            k for k, v in asked.items() if v and k != "record_stability_info"
-        ]
+        unsupported = [k for k, v in asked.items() if v]
         if unsupported:
             raise NotSupportedError(
                 f"sample() doesn't support {', '.join(sorted(unsupported))} yet"
