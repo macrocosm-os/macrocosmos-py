@@ -249,8 +249,9 @@ class FakeGateway:
                 if body.get("project_id") in self.projects.values()
                 else self.projects.get(body.get("project_name"))
             )
-            if project is None:
-                return _err(422, "project not found in your organization")
+            if project is None:  # as the gateway words it: the name, in the message
+                wanted = body.get("project_name") or body.get("project_id")
+                return _err(422, f"project {wanted!r} not found in your organization")
         if body["base_model"] not in self.models:
             return _err(422, f"base model {body['base_model']} is not registered")
         sid = body.get("session_id") or f"rls-{next(self._ids):024x}"

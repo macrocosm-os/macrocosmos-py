@@ -99,3 +99,36 @@ def test_a_lost_reply_is_resent_in_the_same_project(projects):
     first, again = opens(projects)
     assert first == again and first["project_name"] == "brians-fancy-project"
     assert opened_in(projects) == ["prj-2b6997ab26214b9489ee8788"]  # one session
+
+
+@pytest.mark.parametrize("name", ["feature-extraction", "session_id-tests"])
+def test_a_missing_project_is_never_read_as_an_older_gateway(projects, name):
+    # The gateway names the project in its 422; only its structured
+    # extra_forbidden refusal means a build without the field.
+    projects.client_config["client_session_id"] = True
+    with client(projects, project_name=name) as service:
+        with pytest.raises(post_training.UnprocessableEntityError, match=name):
+            service.create_lora_training_client(MODEL)
+        assert service._gw.supports("client_session_id")  # still on
+    [body] = opens(projects)
+    assert body["project_name"] == name and "session_id" in body
+
+
+def test_a_resend_refused_after_a_lost_reply_closes_what_the_first_opened(
+    projects, monkeypatch
+):
+    projects.client_config["client_session_id"] = True
+    projects.lose_reply_next.append(("POST", r"/v1/sessions"))
+    real = projects._open
+
+    def lookup_fails_on_the_resend(body):
+        reply = real(body)
+        projects.projects.clear()  # the project is gone (renamed, hidden) by the resend
+        return reply
+
+    monkeypatch.setattr(projects, "_open", lookup_fails_on_the_resend)
+    with client(projects, project_name="brians-fancy-project") as service:
+        with pytest.raises(post_training.UnprocessableEntityError):
+            service.create_lora_training_client(MODEL)
+    [sid] = projects.sessions
+    assert projects.sessions[sid]["state"] == "closed"  # not left holding GPUs

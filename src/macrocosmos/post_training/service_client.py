@@ -474,25 +474,43 @@ class PostTrainingClient:
             # Out of credit fails at once, as on Tinker: only work in a running
             # session pauses until credit is added.
             try:
-                session = self._gw.request(
-                    "POST", "/sessions", body, idempotent=named, pause_on_billing=False
-                )
-            except UnprocessableEntityError as e:
-                if self._project and "extra" in str(e).lower() and "project" in str(e):
-                    raise NotSupportedError(
-                        "this gateway can't open sessions in a project yet; leave "
-                        "project_id/project_name (and their environment variables) "
-                        "unset to use the Default project"
-                    ) from e
-                if not (named and "session_id" in str(e)):
-                    raise
-                # A replica on an older build refuses the field: open without it,
-                # as before (not retried blindly), and stop sending it.
-                self._gw.turn_off("client_session_id", str(e)[:200])
-                del body["session_id"]
-                session = self._gw.request(
-                    "POST", "/sessions", body, idempotent=False, pause_on_billing=False
-                )
+                try:
+                    session = self._gw.request(
+                        "POST",
+                        "/sessions",
+                        body,
+                        idempotent=named,
+                        pause_on_billing=False,
+                    )
+                except UnprocessableEntityError as e:
+                    # Only the gateway's own "unknown field" refusal means an older
+                    # build; the text of other 422s can name anything (a project).
+                    if any(_refused_field(e, f) for f in self._project):
+                        raise NotSupportedError(
+                            "this gateway can't open sessions in a project yet; leave "
+                            "project_id/project_name (and their environment variables) "
+                            "unset to use the Default project"
+                        ) from e
+                    if not (named and _refused_field(e, "session_id")):
+                        raise
+                    # A replica on an older build refuses the field: open without
+                    # it, as before (not retried blindly), and stop sending it.
+                    self._gw.turn_off("client_session_id", str(e)[:200])
+                    del body["session_id"]
+                    session = self._gw.request(
+                        "POST",
+                        "/sessions",
+                        body,
+                        idempotent=False,
+                        pause_on_billing=False,
+                    )
+            except Exception:
+                if "session_id" in body:
+                    # A send whose reply was lost may have opened it before this
+                    # failure (a resend is checked again, and can be refused):
+                    # close it by its id. A session that never opened is a 404.
+                    self._release(body["session_id"])
+                raise
         finally:
             with self._opened:
                 self._opening -= 1
@@ -604,3 +622,16 @@ def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str
     if project_name is not None:
         return {"project_name": project_name}
     return {}
+
+
+def _refused_field(e: Any, field: str) -> bool:
+    """Whether a 422 is the gateway refusing `field` as unknown (an older build):
+    FastAPI's structured `extra_forbidden` for exactly that field."""
+    body = getattr(e, "body", None)
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return isinstance(detail, list) and any(
+        isinstance(d, dict)
+        and d.get("type") == "extra_forbidden"
+        and list(d.get("loc") or [])[-1:] == [field]
+        for d in detail
+    )
