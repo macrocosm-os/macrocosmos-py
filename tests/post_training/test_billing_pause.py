@@ -10,6 +10,7 @@ import pytest
 
 from macrocosmos import post_training as tinker
 from macrocosmos.post_training import _http
+from macrocosmos.post_training.sampling_client import SAMPLE_BUSY_RETRIES
 
 from .helpers import MODEL, client, datum
 
@@ -456,7 +457,7 @@ def test_retries_count_across_pauses_in_sample_async_as_in_sample(
     gw, trainer, no_backoff
 ):
     sampler = trainer.save_weights_and_get_sampling_client().result()
-    pattern = (429, 402) * 6
+    pattern = (429, 402) * (SAMPLE_BUSY_RETRIES + 2)
     gw.fail_next(*pattern)
     with pytest.raises(tinker.RateLimitError):
         within(lambda: sampler.sample([1], num_samples=1).result())
@@ -466,4 +467,5 @@ def test_retries_count_across_pauses_in_sample_async_as_in_sample(
     gw.fail_next(*pattern)
     with pytest.raises(tinker.RateLimitError):
         within(lambda: asyncio.run(sampler.sample_async([1], num_samples=1)))
-    assert sampling_posts(gw) - sync_posts == sync_posts == 9
+    # Every 429 but the last is retried; each 402 between them is a pause.
+    assert sampling_posts(gw) - sync_posts == sync_posts == 2 * SAMPLE_BUSY_RETRIES + 1
