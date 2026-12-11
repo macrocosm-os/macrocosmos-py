@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import threading
 import time
@@ -17,6 +18,7 @@ import httpx
 from macrocosmos import __package_name__, __version__
 
 from . import _loop
+from .credentials import stored_key
 from .errors import APIConnectionError, PostTrainingError, error_for_status
 
 
@@ -38,6 +40,8 @@ API_PREFIX_ENV = "MACROCOSMOS_POST_TRAINING_API_PREFIX"
 MAX_REQUEST_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES"
 MAX_INFLIGHT_BYTES_ENV = "MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES"
 SAMPLE_TIMEOUT_ENV = "MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S"
+PROJECT_ID_ENV = "MACROCOSMOS_POST_TRAINING_PROJECT_ID"
+PROJECT_NAME_ENV = "MACROCOSMOS_POST_TRAINING_PROJECT_NAME"
 
 #: A sample gives up when no sample from its sampler has finished for this long
 #: (and it has waited this long itself), unless `sample_timeout=` or
@@ -62,6 +66,30 @@ API_PREFIX = (os.environ.get(API_PREFIX_ENV) or "/v1").rstrip("/")
 # queued in it, that blocked the loop long enough for queued requests to wait out
 # the 30 s pool timeout (`PoolTimeout`) while connections sat free.
 MAX_CONNECTIONS = 100
+
+
+def check_api_key(api_key: str) -> None:
+    """Refuse a key no HTTP header can carry, without saying the key: an HTTP
+    library's own error would print it whole."""
+    if not api_key.isprintable() or not api_key.isascii():
+        raise PostTrainingError(
+            "The API key has characters a header can't carry (a line break, "
+            "say, from pasting it); check it"
+        )
+
+
+def _check_prefix(prefix: str) -> None:
+    """The prefix is a path on the gateway, never a URL: a saved key is chosen by
+    the gateway's URL, so a request must not go to another host. Empty ("/")
+    is the gateway's root."""
+    if prefix and (
+        not prefix.startswith("/")
+        or prefix.startswith("//")
+        or any(c in prefix for c in ":?#\\@")
+    ):
+        raise ValueError(
+            f"{API_PREFIX_ENV} must be a path, such as /v1, not {prefix!r}"
+        )
 
 
 def url_path(path: str) -> str:
@@ -140,7 +168,13 @@ def _checked(name: str, value: Any) -> int:
 _NOT_ACCEPTED = frozenset({429, 503})
 # The request may or may not have been carried out: sent again only when that's safe.
 _MAYBE_DONE = frozenset({502, 504})
+# The most of a `Retry-After` honoured, before the jitter below (so a wait is
+# at most 45 s).
 _MAX_RETRY_AFTER_S = 30.0
+# Every retry wait (`Retry-After` or the backoff) is stretched by a random
+# 0-50%: requests turned away together (a busy gateway refusing a burst) then
+# come back spread out, not as one wave that is refused again.
+_JITTER = 0.5
 _RETRIES = 4
 # Never sent: the connection was refused or not made in time, or no connection of
 # our own pool came free in time (`PoolTimeout`). Sending it again is safe for any
@@ -162,6 +196,14 @@ BILLING_QUIET_S = 300.0
 # "suspended" both say "add credit to continue". A billing hold pending review
 # ("contact support") or an unknown account state raises at once.
 _CREDIT_CLEARS = re.compile(r"add credit", re.IGNORECASE)
+
+
+def resolve_base_url(base_url: Optional[str] = None) -> str:
+    """The gateway URL: `base_url`, else MACROCOSMOS_POST_TRAINING_BASE_URL, else
+    the Macrocosmos gateway."""
+    return (
+        (base_url or os.environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
+    ).rstrip("/")
 
 
 def encode(body: Any) -> bytes:
@@ -202,20 +244,23 @@ class Gateway:
         # replica on an older build): off for the rest of this client.
         self._turned_off: set = set()
         self._billing = _BillingPause()
-        api_key = (api_key or os.environ.get(API_KEY_ENV) or "").strip()
+        _check_prefix(API_PREFIX)
+        base_url = resolve_base_url(base_url)
+        # The key: given, else the environment, else saved by `mc auth
+        # login` for this gateway (never one saved for another gateway).
+        if (api_key or "").strip():
+            self.key_source = "argument"
+        elif os.environ.get(API_KEY_ENV, "").strip():
+            api_key, self.key_source = os.environ[API_KEY_ENV], "environment"
+        else:
+            api_key, self.key_source = stored_key(base_url), "file"
+        api_key = (api_key or "").strip()
         if not api_key:
             raise error_for_status(
-                401, f"No API key: pass api_key= or set {API_KEY_ENV}"
+                401,
+                f"No API key: run `mc auth login`, set {API_KEY_ENV}, or pass api_key=",
             )
-        if not api_key.isprintable() or not api_key.isascii():
-            # Said without the key: an HTTP library's error would print it whole.
-            raise PostTrainingError(
-                "The API key has characters a header can't carry (a line break, "
-                "say, from pasting it); check it"
-            )
-        base_url = (
-            (base_url or os.environ.get(BASE_URL_ENV) or "").strip() or DEFAULT_BASE_URL
-        ).rstrip("/")
+        check_api_key(api_key)
         headers = {
             "X-API-Key": api_key,
             "x-client-id": __package_name__,
@@ -268,28 +313,48 @@ class Gateway:
         *,
         idempotent: bool = True,
         retries: int = _RETRIES,
+        busy_retries: Optional[int] = None,
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
+        maybe_taken: Optional[Callable[[], None]] = None,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
         Every call is retried on 429 and 503 (the gateway didn't take it),
-        waiting as long as `Retry-After` says. Reads and idempotent writes
-        (closing a session, creating its model, training ops deduplicated by
-        `seq_id`) are also retried on transport errors, 502 and 504. A
+        waiting at least as long as `Retry-After` says. Reads and idempotent
+        writes (closing a session, creating its model, training ops deduplicated
+        by `seq_id`) are also retried on transport errors, 502 and 504. A
         non-idempotent write (opening a session, submitting samples) is retried
         only when it never reached the gateway or was turned away, so a retry
         can't open a second session or pay for samples twice.
 
-        `retries` and `timeout` (seconds) narrow this for calls that must not
-        linger, such as closing sessions at exit.
+        `retries` and `timeout` (seconds) change this per call: fewer for calls
+        that must not linger, such as closing sessions at exit; more for
+        sampling result checks (SAMPLE_BUSY_RETRIES). `busy_retries`, if given,
+        counts the retries of a request the gateway didn't take (429, 503, never
+        sent) apart from `retries`, which then covers only the rest: a sampling
+        send waits out a busy gateway without resending, as often, a batch the
+        gateway may already have.
 
         A 402 that credit can clear pauses and sends the request again, as on
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once.
+
+        `maybe_taken()`, if given, runs whenever a send may have been carried out:
+        a 2xx (whose reply may still be unreadable), the connection dropped after
+        sending, a 5xx other than 503. So the caller can tell a failure that left
+        nothing behind from one that may have.
         """
         content, headers, extra = self._prepare(body, timeout)
-        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        steps = self._exchange(
+            method,
+            path,
+            idempotent,
+            retries,
+            busy_retries,
+            pause_on_billing,
+            maybe_taken,
+        )
         try:
             step = next(steps)
             while True:
@@ -302,7 +367,7 @@ class Gateway:
                             headers=headers,
                             **extra,
                         )
-                    except httpx.TransportError as e:
+                    except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
                         continue
                     step = steps.send(resp)
@@ -321,6 +386,7 @@ class Gateway:
         *,
         idempotent: bool = True,
         retries: int = _RETRIES,
+        busy_retries: Optional[int] = None,
         pause_on_billing: bool = True,
         wait: Optional[Callable[[float], Awaitable[None]]] = None,
         ready: Optional[Callable[[], None]] = None,
@@ -336,7 +402,9 @@ class Gateway:
             self._ahttp = httpx.AsyncClient(**self._async_args)
         if self._asends is None:  # made on the SDK's loop, as the client
             self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
-        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        steps = self._exchange(
+            method, path, idempotent, retries, busy_retries, pause_on_billing
+        )
         try:
             step = next(steps)
             while True:
@@ -348,7 +416,7 @@ class Gateway:
                             resp = await self._ahttp.request(
                                 method, url_path(path), content=content, headers=headers
                             )
-                    except httpx.TransportError as e:
+                    except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
                         continue
                     step = steps.send(resp)
@@ -374,49 +442,78 @@ class Gateway:
         path: str,
         idempotent: bool,
         retries: int,
+        busy_retries: Optional[int],
         pause_on_billing: bool,
+        maybe_taken: Optional[Callable[[], None]] = None,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
         or the transport error thrown in), or a number of seconds to wait, and
         returns the decoded reply."""
-        attempt = -1
-        while attempt < retries:
-            attempt += 1
-            last = attempt == retries
+        # Retries left: of a request the gateway didn't take, and of the rest.
+        # Without `busy_retries` both draw on `retries`.
+        left = {"busy": busy_retries or 0, "other": retries}
+        spent = 0
+
+        def again(busy: bool) -> bool:
+            """Whether to retry; if so, counts it."""
+            nonlocal spent
+            kind = "busy" if busy and busy_retries is not None else "other"
+            if left[kind] <= 0:
+                return False
+            left[kind] -= 1
+            spent += 1
+            return True
+
+        while True:
             try:
                 resp = yield None
             except _NOT_SENT as e:
-                if last:
+                if not again(busy=True):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
+            except httpx.DecodingError as e:
+                # The reply came but its body couldn't be read (a corrupt
+                # encoding): the request may well have been carried out.
+                if maybe_taken is not None:
+                    maybe_taken()
+                raise PostTrainingError(
+                    f"{method} {path}: the reply couldn't be read ({e})"
+                ) from e
             except httpx.TransportError as e:
-                if last or not idempotent:
+                if maybe_taken is not None:
+                    maybe_taken()
+                if not (idempotent and again(busy=False)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
                 status = resp.status_code
+                if maybe_taken is not None and (
+                    resp.is_success or (status >= 500 and status != 503)
+                ):
+                    maybe_taken()
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))
                     if delay is not None:
-                        yield delay
-                        attempt -= 1  # a pause isn't one of the retries
+                        yield delay  # a pause isn't one of the retries
                         continue
                 elif (
-                    resp.is_success and method != "GET" and not path.endswith("/close")
+                    resp.is_success and method == "POST" and not path.endswith("/close")
                 ):
-                    # The gateway checks credit on every write but close: this one
+                    # The gateway checks credit on every POST but close: this one
                     # passed, so any pause is over, whoever was waiting it out.
+                    # Not a PATCH (moving a session to a project): it adds no work
+                    # and isn't credit-checked, so it says nothing about credit.
                     self._billing.resumed()
-                retry = status in _NOT_ACCEPTED or (
-                    idempotent and status in _MAYBE_DONE
-                )
-                if last or not retry:
+                if status in _NOT_ACCEPTED:
+                    retry = again(busy=True)
+                else:
+                    retry = idempotent and status in _MAYBE_DONE and again(busy=False)
+                if not retry:
                     return _decode(resp)
                 wait = _retry_after(resp)
                 if wait is not None:
                     yield wait
                     continue
-            yield _backoff(attempt)
-        raise AssertionError("unreachable")
+            yield _backoff(spent - 1)
 
     @property
     def max_request_bytes(self) -> int:
@@ -536,7 +633,7 @@ class Gateway:
                 if wait is not None:
                     time.sleep(wait)
                     continue
-            time.sleep(min(0.5 * 2**attempt, 8.0))
+            time.sleep(_backoff(attempt))
         raise AssertionError("unreachable")
 
     def close(self) -> None:
@@ -680,20 +777,26 @@ def _seconds(value: Any, default: float) -> float:
     return float(value) if math.isfinite(value) and value >= 0 else default
 
 
+def _jittered(seconds: float) -> float:
+    """`seconds` plus a random 0 to _JITTER of it: never less than asked."""
+    return seconds * (1 + random.uniform(0, _JITTER))
+
+
 def _backoff(attempt: int) -> float:
-    """Seconds before retrying after the `attempt`-th try: 0.5 s, doubling, up to 8 s."""
-    return min(0.5 * 2**attempt, 8.0)
+    """Seconds before retrying after the `attempt`-th try: 0.5 s, doubling, up to
+    8 s, jittered."""
+    return _jittered(min(0.5 * 2**attempt, 8.0))
 
 
 def _retry_after(resp: httpx.Response) -> Optional[float]:
-    """The seconds a `Retry-After` header asks for, capped, or None."""
+    """The seconds a `Retry-After` header asks for, capped and jittered, or None."""
     try:
         seconds = float(resp.headers.get("retry-after", ""))
     except ValueError:
         return None
     if not math.isfinite(seconds):  # "nan", "inf"
         return None
-    return min(max(seconds, 0.0), _MAX_RETRY_AFTER_S)
+    return _jittered(min(max(seconds, 0.0), _MAX_RETRY_AFTER_S))
 
 
 def _check_request_limit(value: Optional[int]) -> None:

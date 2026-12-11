@@ -47,6 +47,14 @@ class FakeGateway:
         # forward_backward bodies the trainer turns down (a test sets this).
         self.reject = lambda body: False
         self.models = list(models)
+        self.retired_models: List[
+            str
+        ] = []  # listed by GET /v1/base_models, not openable
+        self.max_context_length = 5120  # the samplers' --max-model-len
+        self.base_models_route = True  # False: a gateway from before the route (404)
+        self.moves_sessions = (
+            True  # False: a gateway without PATCH /v1/sessions/{id} (405)
+        )
         self.polls_until_done = polls_until_done
         self.api_key = api_key
         self.sessions: Dict[str, Dict[str, Any]] = {}
@@ -98,6 +106,8 @@ class FakeGateway:
         # True: the replica that answers is an older build than the config said
         # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
         self.old_build = False
+        # The org's projects, name -> id; None: a gateway from before projects (#214).
+        self.projects: Optional[Dict[str, str]] = None
         self.transport = httpx.MockTransport(self._handle)
 
     # --- test controls -------------------------------------------------------
@@ -166,9 +176,11 @@ class FakeGateway:
     def _routes(self):
         return [
             (r"/v1/client/config", "GET", self._client_config),
+            (r"/v1/base_models", "GET", self._base_models),
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
+            (r"/v1/sessions/([^/]+)", "PATCH", self._move_session),
             (r"/v1/sessions/([^/]+)/close", "POST", self._close),
             (r"/v1/sessions/([^/]+)/models", "POST", self._create_model),
             (r"/v1/models/([^/]+)", "GET", self._model_info),
@@ -184,11 +196,21 @@ class FakeGateway:
                 "GET",
                 self._download_urls,
             ),
+            (r"/v1/models/([^/]+)/checkpoints/(.+)", "GET", self._one_checkpoint),
             (r"/v1/sampling", "POST", self._infer),
             (r"/v1/sampling/([^/]+)", "GET", self._job_results),
         ]
 
     # --- sessions --------------------------------------------------------------
+
+    def _base_models(self, _body):
+        if not self.base_models_route:
+            return _err(404, "Not Found")
+        rows = [{"model_id": m, "available": True} for m in self.models]
+        rows += [{"model_id": m, "available": False} for m in self.retired_models]
+        for row in rows:
+            row["max_context_length"] = self.max_context_length
+        return _ok(sorted(rows, key=lambda r: r["model_id"]))
 
     def _client_config(self, _body):
         time.sleep(self.config_delay_s)
@@ -210,6 +232,30 @@ class FakeGateway:
                 }
             ]
             return httpx.Response(422, json={"detail": detail})
+        project = None
+        if "project_id" in body or "project_name" in body:
+            if self.projects is None:  # a gateway from before projects (#214)
+                field = "project_id" if "project_id" in body else "project_name"
+                return _err(
+                    422,
+                    [
+                        {
+                            "type": "extra_forbidden",
+                            "loc": ["body", field],
+                            "msg": "Extra inputs are not permitted",
+                        }
+                    ],
+                )
+            if "project_id" in body and "project_name" in body:
+                return _err(422, "send project_id or project_name, not both")
+            project = (
+                body["project_id"]
+                if body.get("project_id") in self.projects.values()
+                else self.projects.get(body.get("project_name"))
+            )
+            if project is None:  # as the gateway words it: the name, in the message
+                wanted = body.get("project_name") or body.get("project_id")
+                return _err(422, f"project {wanted!r} not found in your organization")
         if body["base_model"] not in self.models:
             return _err(422, f"base model {body['base_model']} is not registered")
         sid = body.get("session_id") or f"rls-{next(self._ids):024x}"
@@ -220,7 +266,11 @@ class FakeGateway:
         }
         if sid in self.sessions:  # the client's id again: the same open, or a 409
             s = self.sessions[sid]
-            if (s["base_model"], s["requirements"]) != (body["base_model"], req):
+            if (s["base_model"], s["requirements"], s["project_id"]) != (
+                body["base_model"],
+                req,
+                project,
+            ):
                 return _err(409, f"session id {sid} is taken")
             return _ok(s, 201)
         self.sessions[sid] = {
@@ -231,6 +281,7 @@ class FakeGateway:
             "opened_at": f"2026-12-02T10:{len(self.sessions):02d}:00Z",
             "closed_at": None,
             "org_id": "org-test",
+            "project_id": project,
             "model": None,
         }
         return _ok(self.sessions[sid], 201)
@@ -250,6 +301,15 @@ class FakeGateway:
         s = self._session(sid)
         if s is None:
             return _err(404, "session not found")
+        return _ok(_public(s))
+
+    def _move_session(self, body, sid):
+        if not self.moves_sessions:
+            return _err(405, "Method Not Allowed")
+        s = self._session(sid)
+        if s is None:
+            return _err(404, "session not found")
+        s["project_id"] = body["project_id"]
         return _ok(_public(s))
 
     def _session(self, sid) -> Optional[Dict[str, Any]]:
@@ -415,7 +475,11 @@ class FakeGateway:
             return _ok({"handle": handle}, 202)
         self.loads.append({"model_id": model_id, **body})
         t.update(step=step, pending=0)
-        self._queue(handle, {"step": step, "lora": {"rank": rank}})
+        self._queue(
+            handle,
+            {"step": step, "lora": {"rank": rank}},
+            held="load_state" in self.hold,
+        )
         return _ok({"handle": handle}, 202)
 
     def _job(self, _body, handle):
@@ -564,6 +628,13 @@ class FakeGateway:
         session = self._session(model_id.rsplit("-m", 1)[0])
         return session if session is not None and session["model"] == model_id else None
 
+    def _one_checkpoint(self, _body, model_id, checkpoint_id):
+        listed = json.loads(self._checkpoints(None, model_id).content)
+        for item in listed.get("checkpoints", []):
+            if item["checkpoint_id"] == checkpoint_id:
+                return _ok(item)
+        return _err(404, "checkpoint not found")
+
     def _checkpoints(self, _body, model_id):
         if self._owned_model(model_id) is None:
             return _err(404, "model not found")
@@ -572,12 +643,13 @@ class FakeGateway:
             {
                 "checkpoint_id": path[len(prefix) :],
                 "checkpoint_type": "sampler",
-                "time": "2026-11-20T10:00:00Z",
+                # Saved a minute apart, in the order they were saved.
+                "time": f"2026-11-20T10:{n:02d}:00Z",
                 "tinker_path": path,
                 "size_bytes": sum(len(b) for b in files.values()),
-                "expires_at": "2026-11-27T10:00:00Z",
+                "expires_at": f"2026-11-27T10:{n:02d}:00Z",
             }
-            for path, files in self.adapters.items()
+            for n, (path, files) in enumerate(self.adapters.items())
             if path.startswith(prefix)
         ]
         return _ok({"checkpoints": items, "cursor": None})

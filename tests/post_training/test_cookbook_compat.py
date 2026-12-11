@@ -10,6 +10,7 @@ import pytest
 
 from macrocosmos import post_training as tinker
 from macrocosmos.post_training import types
+from macrocosmos.post_training.sampling_client import SAMPLE_BUSY_RETRIES
 
 from .helpers import MODEL, client, datum
 
@@ -440,7 +441,7 @@ def test_a_resent_sample_refused_with_429_ends_for_good(gw, trainer):
     sampler = trainer.save_weights_and_get_sampling_client().result()
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)]
     # The send and the poll answer; the resend is refused past its retries.
-    gw.fail_next(None, None, *([429] * 5))
+    gw.fail_next(None, None, *([429] * (SAMPLE_BUSY_RETRIES + 1)))
     future = sampler.sample([1, 2, 3], num_samples=1)
     with pytest.raises(tinker.RequestFailedError, match="sending it again failed"):
         future.result()

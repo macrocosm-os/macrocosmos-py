@@ -1,0 +1,224 @@
+"""`mc`: the command line for Macrocosmos post-training. Usage, `--json` and exit
+codes are in the README.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import Any, Callable, Optional, Sequence
+
+from . import commands
+from .output import CliError, Output
+
+EXIT_ERROR, EXIT_AUTH, EXIT_INTERRUPTED = 1, 3, 130
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Run the CLI with `argv` (default: the command line); return the exit code."""
+    parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        parser.print_help()
+        return 0
+    args = parser.parse_args(argv)  # bad usage: argparse prints it and exits 2
+    args.json = getattr(args, "json", False)
+    args.base_url = getattr(args, "base_url", None)
+    out = Output(as_json=args.json)
+    handler = getattr(args, "handler", None)
+    if handler is None:  # options but no command: `mc --json`
+        parser.print_help(sys.stderr)
+        return 2
+    try:
+        handler(args, out)
+    except KeyboardInterrupt:
+        print(file=sys.stderr)
+        return EXIT_INTERRUPTED
+    except CliError as e:
+        if str(e):  # an empty one has said everything already (a group's help)
+            out.error(e)
+        return e.code
+    except Exception as e:  # noqa: BLE001 - every failure ends as one line and an exit code
+        out.error(e)
+        return EXIT_AUTH if _is_auth(e) else EXIT_ERROR
+    return 0
+
+
+def run() -> None:
+    """The console script's entry point."""
+    sys.exit(main())
+
+
+def _is_auth(error: BaseException) -> bool:
+    from macrocosmos.post_training.errors import (
+        AuthenticationError,
+        PermissionDeniedError,
+    )
+
+    return isinstance(error, (AuthenticationError, PermissionDeniedError))
+
+
+class _Help(argparse.RawDescriptionHelpFormatter):
+    """argparse's help, without the bare `COMMAND` line it prints above the list
+    of commands."""
+
+    def _format_action(self, action: argparse.Action) -> str:
+        text = super()._format_action(action)
+        if isinstance(action, argparse._SubParsersAction):
+            text = text.split("\n", 1)[-1]
+        return text
+
+
+def _needs_a_command(p: argparse.ArgumentParser) -> Callable[..., None]:
+    """A group run without its command (`mc run`): its help on stderr, and bad
+    usage (exit 2), so a script can tell it from a result."""
+
+    def handler(args: argparse.Namespace, out: Any) -> None:
+        p.print_help(sys.stderr)
+        raise CliError("", code=2)  # the help says it all: just the exit code
+
+    return handler
+
+
+def build_parser() -> argparse.ArgumentParser:
+    # --json and --base-url work before or after the command (`mc --json
+    # run list` and `mc run list --json`): every parser has them, with
+    # SUPPRESS so a subcommand's default doesn't hide the root's value.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--json", action="store_true", default=argparse.SUPPRESS, help="print JSON"
+    )
+    common.add_argument(
+        "--base-url",
+        default=argparse.SUPPRESS,
+        metavar="URL",
+        help="the gateway (default: MACROCOSMOS_POST_TRAINING_BASE_URL, else Macrocosmos)",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="mc",
+        description="Macrocosmos post-training CLI.",
+        formatter_class=_Help,
+        parents=[common],
+    )
+    # No set_defaults for --json/--base-url here: `parents` shares one option
+    # object with every subcommand, so a default set here would be set there
+    # too, and a subcommand would reset a value given before it. main() fills
+    # them in after parsing.
+    groups = parser.add_subparsers(title="commands", metavar="COMMAND")
+
+    def command(
+        sub: "argparse._SubParsersAction[argparse.ArgumentParser]",
+        name: str,
+        run: Callable[..., None],
+        help: str,
+    ) -> argparse.ArgumentParser:
+        p = sub.add_parser(
+            name, parents=[common], help=help, description=help, formatter_class=_Help
+        )
+        p.set_defaults(handler=run)
+        return p
+
+    def group(
+        name: str, help: str
+    ) -> "argparse._SubParsersAction[argparse.ArgumentParser]":
+        p = groups.add_parser(
+            name, parents=[common], help=help, description=help, formatter_class=_Help
+        )
+        p.set_defaults(handler=_needs_a_command(p))
+        return p.add_subparsers(title="commands", metavar="COMMAND")
+
+    command(groups, "version", commands.version, "print the version")
+
+    auth = group("auth", "log in with an API key, log out, check")
+    login = command(
+        auth,
+        "login",
+        commands.auth_login,
+        "check an API key and save it for this gateway",
+    )
+    login.add_argument(
+        "api_key",
+        nargs="?",
+        metavar="API_KEY",
+        help="the key (visible in your shell history and to other local users "
+        "in the process list: prefer pasting it when asked, or piping it in)",
+    )
+    login.add_argument(
+        "--force", action="store_true", help="replace a saved key without asking"
+    )
+    command(
+        auth, "logout", commands.auth_logout, "remove the key saved for this gateway"
+    )
+    command(
+        auth, "status", commands.auth_status, "which key is used, and whether it works"
+    )
+    command(auth, "whoami", commands.auth_whoami, "who the key belongs to, and its org")
+
+    model = group("model", "the base models you can train")
+    p = command(
+        model, "list", commands.model_list, "list the base models sessions can open on"
+    )
+    p.add_argument(
+        "substring",
+        nargs="?",
+        help="only the models whose name contains it, ignoring case",
+    )
+
+    states = ("open", "closed", "all")
+    session = group("session", "your sessions (one per training run or sampler)")
+    p = command(
+        session, "list", commands.session_list, "list your sessions, newest first"
+    )
+    p.add_argument("--state", choices=states, default="all")
+    p.add_argument("--limit", type=_positive, default=20)
+    p = command(session, "info", commands.session_info, "show one session")
+    p.add_argument("session_id")
+
+    run = group("run", "your training runs")
+    p = command(run, "list", commands.run_list, "list your training runs, newest first")
+    p.add_argument("--state", choices=states, default="all")
+    p.add_argument("--limit", type=_positive, default=20)
+    p = command(run, "info", commands.run_info, "show one training run")
+    p.add_argument("run_id", help="a training run id, or its session id")
+
+    checkpoint = group("checkpoint", "saved adapters (mc:// paths)")
+    p = command(checkpoint, "list", commands.checkpoint_list, "list saved adapters")
+    p.add_argument(
+        "--run",
+        metavar="RUN_ID",
+        help="one training run's (default: your newest runs')",
+    )
+    p.add_argument(
+        "--limit", type=_positive, default=20, help="newest first (default 20)"
+    )
+    p.add_argument(
+        "--runs",
+        type=_positive,
+        default=10,
+        metavar="N",
+        help="without --run: how many runs (default 10)",
+    )
+    p = command(checkpoint, "info", commands.checkpoint_info, "show one saved adapter")
+    p.add_argument("path", metavar="MC_PATH")
+    p = command(
+        checkpoint,
+        "download",
+        commands.checkpoint_download,
+        "download a saved adapter's files",
+    )
+    p.add_argument("path", metavar="MC_PATH")
+    p.add_argument(
+        "-o", "--output", metavar="DIR", help="where to (default: ./<run>_<checkpoint>)"
+    )
+    p.add_argument(
+        "--force", action="store_true", help="write into a directory that has files"
+    )
+    return parser
+
+
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError("must be 1 or more")
+    return value

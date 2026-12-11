@@ -9,17 +9,21 @@ from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar
 from urllib.parse import quote
 
 from ._http import Gateway
-from .errors import NotSupportedError, unsupported, unsupported_async
+from .errors import APIStatusError, NotSupportedError, unsupported, unsupported_async
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
     Checkpoint,
     CheckpointsListResponse,
+    Cursor,
     ExternalWeightsUrlsResponse,
     GetInfoResponse,
+    GetServerCapabilitiesResponse,
     GetSessionResponse,
     ListSessionsResponse,
     ModelData,
+    SupportedModel,
     TrainingRun,
+    TrainingRunsResponse,
 )
 
 T = TypeVar("T")
@@ -29,10 +33,25 @@ MODEL_ID_SUFFIX = "-m0"  # a session's one model: f"{session_id}-m0"
 
 
 class RestClient:
-    """Made by `PostTrainingClient.create_rest_client()`."""
+    """Made by `PostTrainingClient.create_rest_client()`, or on its own as on
+    Tinker: `RestClient()` takes its key and gateway from `api_key=` /
+    `base_url=`, the environment, or the key `mc auth login` saved."""
 
-    def __init__(self, gateway: Gateway) -> None:
-        self._gw = gateway
+    def __init__(
+        self,
+        gateway: Optional[Gateway] = None,
+        *,
+        base_url: Optional[str] = None,
+        api_key: Optional[str] = None,
+    ) -> None:
+        self._own_gw = gateway is None
+        self._gw = gateway if gateway is not None else Gateway(api_key, base_url)
+
+    def close(self) -> None:
+        """Close a client made on its own; one from a service client is the
+        service client's to close."""
+        if self._own_gw:
+            self._gw.close()
 
     def list_checkpoints(
         self, training_run_id: str
@@ -66,6 +85,69 @@ class RestClient:
             ListSessionsResponse(sessions=[s["session_id"] for s in sessions]),
             label="list_sessions",
         )
+
+    def list_training_runs(
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        access_scope: str = "owned",
+        project_id: Optional[str] = None,
+    ) -> APIFuture[TrainingRunsResponse]:
+        """Your training runs, open and closed, newest first, a page at a time.
+        With `project_id`, only those in that project. Sessions in your
+        organization's Default project have no project id, so they match no
+        `project_id`; leave it out to list every run.
+
+        `access_scope` is accepted, as on Tinker, and changes nothing: the list is
+        every run the gateway shows this key (with a staff key, others' too).
+
+        Each run comes from its session: its id, base model, LoRA rank, owner
+        organization and state. Its saves (`last_checkpoint`,
+        `last_sampler_checkpoint`) and `last_request_time` are left out, as one
+        request per run would be; `get_training_run` has them."""
+        runs = [
+            s
+            for s in self._get("/sessions?state=all")
+            if (s.get("requirements") or {}).get("max_lora_rank") is not None
+            and (project_id is None or s.get("project_id") == project_id)
+        ]
+        page = [
+            TrainingRun(
+                training_run_id=model_id_of(s["session_id"]),
+                base_model=s.get("base_model", ""),
+                model_owner=s.get("org_id") or "",
+                lora_rank=(s.get("requirements") or {}).get("max_lora_rank"),
+                session_id=s["session_id"],
+                state=s.get("state"),
+            )
+            for s in runs[offset : offset + limit]
+        ]
+        return APIFuture.completed(
+            TrainingRunsResponse(
+                training_runs=page,
+                cursor=Cursor(offset=offset, limit=limit, total_count=len(runs)),
+            ),
+            label="list_training_runs",
+        )
+
+    def assign_session_project(
+        self, session_id: str, project_id: str
+    ) -> APIFuture[None]:
+        """Move a session, with its training run and samplers, into the project
+        `project_id` of your organization. Open or closed sessions both move."""
+        try:
+            self._gw.request(
+                "PATCH",
+                f"/sessions/{quote(session_id, safe='')}",
+                {"project_id": project_id},
+            )
+        except APIStatusError as e:
+            if e.status_code == 405:  # a gateway from before the route
+                raise NotSupportedError(
+                    "this gateway can't move sessions between projects yet"
+                ) from None
+            raise
+        return APIFuture.completed(None, label="assign_session_project")
 
     def get_session(
         self, session_id: str, access_scope: str = "owned"
@@ -141,6 +223,22 @@ class RestClient:
     ) -> ListSessionsResponse:
         return await self._off_loop(self.list_sessions, limit, offset, **kw)
 
+    async def list_training_runs_async(
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        access_scope: str = "owned",
+        project_id: Optional[str] = None,
+    ) -> TrainingRunsResponse:
+        return await self._off_loop(
+            self.list_training_runs, limit, offset, access_scope, project_id
+        )
+
+    async def assign_session_project_async(
+        self, session_id: str, project_id: str
+    ) -> None:
+        return await self._off_loop(self.assign_session_project, session_id, project_id)
+
     async def get_session_async(self, session_id: str, **kw: Any) -> GetSessionResponse:
         return await self._off_loop(self.get_session, session_id, **kw)
 
@@ -189,6 +287,20 @@ class RestClient:
     ) -> NoReturn:
         self.publish_checkpoint_from_tinker_path(*args, **kw)
 
+    def get_server_capabilities(self) -> APIFuture[GetServerCapabilitiesResponse]:
+        """The base models sessions can be opened on (`GET /v1/base_models`).
+        A retired one is listed as neither trainable nor sampleable.
+
+        Fetched when called, like the other REST calls here, so the future is
+        already done. From async code, `await
+        service_client.get_server_capabilities_async()` keeps the event loop free
+        and honours `asyncio` deadlines."""
+        # Fetched now, like the other REST calls here: the future is already
+        # done, with the result or the request's own error.
+        return APIFuture.completed(
+            fetch_capabilities(self._gw), label="get_server_capabilities"
+        )
+
     def get_telemetry(self) -> None:
         """None: this client sends no telemetry."""
         return None
@@ -220,15 +332,7 @@ class RestClient:
     )
 
     # Runs and sessions.
-    list_training_runs = unsupported(
-        "listing training runs; use list_sessions and get_training_run"
-    )
-    list_training_runs_async = unsupported_async(
-        "listing training runs; use list_sessions and get_training_run"
-    )
     search_sessions = unsupported("searching sessions; use list_sessions")
-    assign_session_project = unsupported("projects")
-    assign_session_project_async = unsupported_async("projects")
     export_session_trace = unsupported("exporting session traces")
     export_session_trace_async = unsupported_async("exporting session traces")
     get_sampler = unsupported("looking up samplers")
@@ -240,7 +344,6 @@ class RestClient:
     get_billing_usage_async = unsupported_async("billing usage from the SDK")
     get_audit_log = unsupported("the audit log")
     get_audit_log_async = unsupported_async("the audit log")
-    get_server_capabilities = unsupported("listing the base models")
 
     def _get(self, path: str) -> Any:
         return self._gw.request("GET", path)
@@ -254,6 +357,25 @@ def parse_path(path: str) -> Tuple[str, str]:
         )
     model_id, _, checkpoint_id = path[len(MC_SCHEME) :].partition("/")
     return model_id, checkpoint_id
+
+
+# A saved state's path, exactly as the gateway parses it (`parse_state_path` in
+# its checkpoints service): a model id and a state name are each one segment.
+_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
+_STATE_PATH = re.compile(rf"mc://(?P<model_id>{_SEGMENT})/(?:latest|states/{_SEGMENT})")
+
+
+def parse_state_path(path: str) -> str:
+    """The model id of a saved state's path: `mc://{model_id}/states/{name}`
+    (from `save_state`) or `mc://{model_id}/latest`. Anything else, an
+    adapter's path included, raises ValueError."""
+    m = _STATE_PATH.fullmatch(path)
+    if m is None:
+        raise ValueError(
+            f"not a saved state's path: {path!r} (expected mc://<model_id>/states/"
+            "<name> from save_state, or mc://<model_id>/latest)"
+        )
+    return m["model_id"]
 
 
 def _checkpoint(raw: Dict[str, Any]) -> Checkpoint:
@@ -280,6 +402,22 @@ def session_id_of(model_id: str) -> Optional[str]:
     if model_id.endswith(MODEL_ID_SUFFIX) and len(model_id) > len(MODEL_ID_SUFFIX):
         return model_id[: -len(MODEL_ID_SUFFIX)]
     return None
+
+
+def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
+    """Tinker's capabilities from the gateway's base models: every model is
+    trainable and sampleable unless retired; its context length is the samplers'."""
+    return GetServerCapabilitiesResponse(
+        supported_models=[
+            SupportedModel(
+                model_name=m["model_id"],
+                max_context_length=m.get("max_context_length"),
+                trainable=bool(m.get("available", True)),
+                sampleable=bool(m.get("available", True)),
+            )
+            for m in gateway.request("GET", "/base_models")
+        ]
+    )
 
 
 def fetch_model_info(gateway: Gateway, model_id: str) -> GetInfoResponse:

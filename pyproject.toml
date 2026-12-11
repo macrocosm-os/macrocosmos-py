@@ -1,6 +1,6 @@
 [project]
 name = "macrocosmos"
-version = "3.2.0b6"
+version = "3.2.0b7"
 description = "The official Python SDK for Macrocosmos"
 readme = "README.md"
 license = "Apache-2.0"
@@ -26,6 +26,10 @@ dependencies = [
     "transformers>=4.43",  # tokenizers only; no torch
     "jinja2>=3.1",  # transformers' apply_chat_template
 ]
+
+[project.scripts]
+mc = "macrocosmos.cli.main:run"
+macrocosmos = "macrocosmos.cli.main:run"  # the same command, where another `mc` comes first
 
 [project.optional-dependencies]
 # Kept, empty, so `pip install "macrocosmos[post-training]"` still works:

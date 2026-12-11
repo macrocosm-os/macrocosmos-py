@@ -2,11 +2,14 @@
 once, and awaiting it holds no thread."""
 
 import asyncio
+import gc
 import threading
 import time
+import weakref
 
 import pytest
 
+from macrocosmos import post_training
 from macrocosmos.post_training import sampling_client
 
 from .helpers import MODEL
@@ -124,6 +127,7 @@ def test_cancelling_an_awaited_sample_stops_it(gw, sampler):
 
     async def go():
         task = asyncio.ensure_future(sampler.sample([1], num_samples=1))
+        await asyncio.sleep(0)  # the task's first step: it is awaiting the sample
         while posts(gw) < 1:
             await asyncio.sleep(0.01)
         task.cancel()
@@ -135,6 +139,41 @@ def test_cancelling_an_awaited_sample_stops_it(gw, sampler):
 
     polled = run(go())
     assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1  # it stopped polling
+
+
+def test_cancelling_a_sample_task_before_it_awaits_stops_it(gw, sampler):
+    gw.polls_until_done = 10**9
+
+    async def go():
+        task = asyncio.ensure_future(sampler.sample([1], num_samples=1))
+        while posts(gw) < 1:
+            time.sleep(0.01)  # blocks the loop: the task hasn't started awaiting
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return True
+        return False
+
+    # The sample's own code never ran, so it stops once nothing holds its future:
+    # here when `go` (whose cancelled task's traceback holds it) is finished.
+    assert run(go())
+    time.sleep(0.1)
+    polled = len(gw.calls("GET", r"/v1/sampling/.+"))
+    time.sleep(0.5)
+    assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1  # it stopped polling
+
+
+def test_a_dropped_sample_stops_polling(gw, sampler):
+    gw.polls_until_done = 10**9
+    future = sampler.sample([1], num_samples=1)
+    while not gw.calls("GET", r"/v1/sampling/.+"):
+        time.sleep(0.01)
+    del future  # its result can't be read any more
+    time.sleep(0.1)
+    polled = len(gw.calls("GET", r"/v1/sampling/.+"))
+    time.sleep(0.5)
+    assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1
 
 
 def sampled_prompts(gw):
@@ -159,7 +198,8 @@ def test_recovering_from_a_failed_poll_doesnt_block_the_callers_loop(
     # Only the HTTP retry backoff: `no_backoff` would also skip the slow send below.
     monkeypatch.setattr(_http, "_backoff", lambda _attempt: 0.0)
 
-    gw.fail_next(None, *([502] * 5))  # the sample is taken; its poll fails for good
+    # The sample is taken; its poll fails for good.
+    gw.fail_next(None, *([502] * (sampling_client.SAMPLE_BUSY_RETRIES + 1)))
     # A slow send, so the first wait has begun when the run fails (the path where
     # result_async used to start polling again and wait for it on the caller's loop).
     gw.sampling_delay_s = 0.3
@@ -352,6 +392,19 @@ def test_future_follows_the_sample_not_a_fixed_deadline(gw, sampler, monkeypatch
     assert not concurrent_future.done()
     gw.release_samples()
     assert concurrent_future.result(timeout=10).sequences
+
+
+def test_a_sample_turned_away_past_its_retries_ends(gw, sampler):
+    from macrocosmos import post_training as tinker
+
+    gw.refuse_prompts[(7,)] = [0] * 1000  # 429 with Retry-After: 0, every time
+    future = sampler.sample([7], num_samples=1)
+    with pytest.raises(tinker.RateLimitError):
+        future.result(timeout=10)
+    assert posts(gw) == sampling_client.SAMPLE_BUSY_RETRIES + 1
+    with pytest.raises(tinker.RateLimitError):
+        future.result(timeout=5)  # ends for good: nothing more is sent
+    assert posts(gw) == sampling_client.SAMPLE_BUSY_RETRIES + 1
 
 
 def test_a_sampler_that_finishes_nothing_times_out_then_carries_on(gw, sampler):
@@ -622,3 +675,20 @@ def test_a_named_resend_stopped_at_the_limit_keeps_its_batch_id(
     ]
     assert resent == again != first  # ...under the same id: one batch, paid once
     assert len([h for h in gw.jobs if resent in h]) == 1
+
+
+@pytest.mark.parametrize("wait", ["result", "await"])
+def test_a_handled_sample_failure_can_be_collected(gw, sampler, wait):
+    gw.fail_next_samples = [("bad prompt", False)] * 10
+    refs = []
+    for _ in range(10):
+        future = sampler.sample([1], num_samples=1)
+        refs.append(weakref.ref(future))
+        with pytest.raises(post_training.PostTrainingError):
+            if wait == "result":
+                future.result()
+            else:
+                run(future.result_async())
+        del future
+    gc.collect()
+    assert [r for r in refs if r() is not None] == []

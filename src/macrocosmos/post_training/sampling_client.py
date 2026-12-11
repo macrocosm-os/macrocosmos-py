@@ -9,6 +9,7 @@ import secrets
 import threading
 import time
 import uuid
+import weakref
 from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
 
 from . import _loop
@@ -36,6 +37,11 @@ SAMPLE_MAX_IN_FLIGHT = 2000
 #: How many times a sample that failed with a retryable error is sent again.
 SAMPLE_RETRIES = 3
 _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
+#: How many times a sampling send or result check is retried, up from the 4 other
+#: calls get, so a busy gateway (429, 503) is waited out: with a 10 s
+#: `Retry-After` and its jitter, 5 to 7.5 minutes. A result check, a read, also
+#: retries 502, 504 and dropped connections this often; a send doesn't.
+SAMPLE_BUSY_RETRIES = 30
 # When the gateway doesn't say whether a failure is `retryable`, these errors from a
 # sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
@@ -104,7 +110,8 @@ class SamplingClient:
         target_prompt_logprobs: Any = None,
         prompt_alt_tokens_k: int = 0,
         prompt_logprobs_last_n: Optional[int] = None,
-        **tinker_options: Any,
+        *,
+        record_stability_info: bool = False,  # accepted, as older Tinker clients pass it
     ) -> Dict[str, Any]:
         """The /v1/sampling request for `sample`'s arguments, built once: every
         send of this sample sends it, whatever the caller does to `prompt` since."""
@@ -115,11 +122,8 @@ class SamplingClient:
             "target_prompt_logprobs": target_prompt_logprobs is not None,
             "prompt_alt_tokens_k": prompt_alt_tokens_k,
             "prompt_logprobs_last_n": prompt_logprobs_last_n is not None,
-            **tinker_options,
         }
-        unsupported = [
-            k for k, v in asked.items() if v and k != "record_stability_info"
-        ]
+        unsupported = [k for k, v in asked.items() if v]
         if unsupported:
             raise NotSupportedError(
                 f"sample() doesn't support {', '.join(sorted(unsupported))} yet"
@@ -323,7 +327,17 @@ class SamplingClient:
             batch_id = attempt.setdefault("batch_id", secrets.token_hex(16))
             body = {**body, "batch_id": batch_id}
         reply = await self._gw.arequest(
-            "POST", "/sampling", body, idempotent=named, wait=wait, ready=ready
+            "POST",
+            "/sampling",
+            body,
+            idempotent=named,
+            # Only turned away: the gateway spots a resent batch only on the
+            # replica that took it, so after a 502, 504 or a lost reply a resend
+            # landing on another one samples it again (billed once). Those get
+            # the usual few retries.
+            busy_retries=SAMPLE_BUSY_RETRIES,
+            wait=wait,
+            ready=ready,
         )
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             attempt.pop("batch_id", None)  # sent: the next send is a new batch
@@ -415,7 +429,9 @@ class SamplingClient:
         restarting the GET (so its retries keep their Retry-After waits), and
         cancelling the caller cancels it: `asyncio.wait`, unlike `wait_for` on
         Python < 3.12, never trades a cancellation for a result."""
-        get = self._gw.arequest("GET", f"/sampling/{handle}")
+        get = self._gw.arequest(
+            "GET", f"/sampling/{handle}", retries=SAMPLE_BUSY_RETRIES
+        )
         limit = self._gw.sample_timeout_s
         if limit is None:
             return await get
@@ -497,19 +513,29 @@ class _SampleFuture(APIFuture[SampleResponse]):
 
     `.result(timeout)` waits for it; a timeout leaves it running. `await`
     waits without holding a thread, and cancelling the await cancels the
-    sample: nothing more is sent. A run that stopped on a timeout or a network
-    error while waiting for results is started again by the next wait."""
+    sample: nothing more is sent. So does dropping the future unfinished (its
+    result can't be read then), which also covers a task cancelled before it
+    started awaiting it. A run that stopped on a timeout or a network error
+    while waiting for results is started again by the next wait."""
 
     def __init__(
         self, client: SamplingClient, body: Dict[str, Any], *, label: str
     ) -> None:
-        super().__init__(self._wait, label=label)
+        # Through a weak reference: a bound method would make a reference cycle,
+        # keeping a dropped future (and its polling) alive until a GC pass.
+        me = weakref.ref(self)
+        super().__init__(lambda timeout: me()._wait(timeout), label=label)
         self._client = client
         self._body = body
         # Kept across runs: the handle being waited for, retries, a final error.
         self._attempt: Dict[str, Any] = {"handle": None, "retries": 0}
         self._run_lock = threading.Lock()
         self._task = _loop.submit(client._run(body, self._attempt))
+        # The finalizer gets the current run weakly, in a list `_current` updates:
+        # a strong one would keep a failed run's exception, whose traceback holds
+        # this future, alive for good.
+        self._run_ref = [weakref.ref(self._task)]
+        weakref.finalize(self, _stop_run, self._run_ref)
 
     def _current(self) -> "concurrent.futures.Future[SampleResponse]":
         with self._run_lock:
@@ -524,6 +550,7 @@ class _SampleFuture(APIFuture[SampleResponse]):
                     self._task = task = _loop.submit(
                         self._client._run(self._body, self._attempt)
                     )
+                    self._run_ref[0] = weakref.ref(task)
             return task
 
     def _wait(self, timeout: Optional[float]) -> SampleResponse:
@@ -576,6 +603,12 @@ class _SampleFuture(APIFuture[SampleResponse]):
         return APITimeoutError(
             f"{self._label}: not finished{waited}; wait again to keep waiting"
         )
+
+
+def _stop_run(run_ref: "list[weakref.ref[concurrent.futures.Future[Any]]]") -> None:
+    run = run_ref[0]()
+    if run is not None:
+        run.cancel()  # a no-op once it's done
 
 
 def _read_outcome(waiting: "asyncio.Future[Any]") -> None:

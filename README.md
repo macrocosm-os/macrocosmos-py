@@ -173,11 +173,33 @@ A complete loop is in [`examples/post_training_loop.py`](examples/post_training_
 
 A session takes three settings from you: the base model, the LoRA rank (`rank=`) and the longest completion you'll sample (`max_output_tokens=`). How many GPUs serve it is up to the platform.
 
-Every call returns a future, as on Tinker: `.result()` waits for it, `await` and `.coroutine()` do the same from async code. As on Tinker, `sample()` returns at once and runs on the client's own event loop, so awaiting samples never blocks yours, up to 2000 per sampler are in flight at once, and cancelling an awaited sample stops it. A sample gives up only when no sample from its sampler has finished for 2 hours, Tinker's rule, so one at the back of a long queue keeps waiting while the queue moves. Change the limit with `mc.PostTrainingClient(sample_timeout=...)` or `MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S` (`0`: no limit). A request the gateway turns away (429, 503) is sent again, up to 4 times, and a sample that fails on the platform's side (a sampler restarting) is sampled again, up to 3 times; `RequestFailedError.retryable` tells you which kind a failure was.
+Every call returns a future, as on Tinker: `.result()` waits for it, `await` and `.coroutine()` do the same from async code. As on Tinker, `sample()` returns at once and runs on the client's own event loop, so awaiting samples never blocks yours, up to 2000 per sampler are in flight at once, and cancelling an awaited sample stops it. A sample gives up only when no sample from its sampler has finished for 2 hours, Tinker's rule, so one at the back of a long queue keeps waiting while the queue moves. Change the limit with `mc.PostTrainingClient(sample_timeout=...)` or `MACROCOSMOS_POST_TRAINING_SAMPLE_TIMEOUT_S` (`0`: no limit). A request the gateway turns away (429, 503) is sent again, after the wait its `Retry-After` asks for (else a short backoff) plus up to half again at random: up to 30 times for sampling, so a busy gateway is waited out for several minutes, and up to 4 times for other calls. A sample that fails on the platform's side (a sampler restarting) is sampled again, up to 3 times; `RequestFailedError.retryable` tells you which kind a failure was.
+
+Sessions open in your organization's Default project unless you choose one, by id as on Tinker or by name: `mc.PostTrainingClient(project_id="prj-...")` or `mc.PostTrainingClient(project_name="my-project")`, or `MACROCOSMOS_POST_TRAINING_PROJECT_ID` / `MACROCOSMOS_POST_TRAINING_PROJECT_NAME`.
 
 If your organization runs out of credit, work already sent finishes, and new work pauses instead of failing, as on Tinker: the client sends it again every 10 seconds and logs once a minute, so the run carries on as soon as credit is added. After an hour (the gateway sets the limit) it raises `BillingError`. Opening a session without credit fails at once, and so does a refusal credit can't clear, such as a billing hold pending review. A cancelled sample is never sent after credit is added.
 
 As on Tinker, training data goes out in requests of up to 5 MiB (bigger batches are split for you), with up to 50 MiB of a session's data queued at once; past that, `forward_backward` waits for earlier requests to finish. The gateway sets both limits, and the client reads them on first use. Override them with `mc.PostTrainingClient(max_request_bytes=..., max_inflight_bytes=...)` or `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` / `MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES` (`0` turns off the in-flight limit).
+
+### Command line
+
+The package installs an `mc` command, like Tinker's `tinker`:
+
+```bash
+mc auth login                  # paste an API key; it's checked, then saved
+mc auth whoami                 # who the key belongs to: your email, org and role
+mc model list                  # the base models you can train
+mc run list                    # your training runs, newest first
+mc run info RUN_ID             # one run, and its newest checkpoint
+mc checkpoint list --run RUN_ID
+mc checkpoint download mc://<run>/adapters/rollout-3 -o ./adapter
+mc session list --state open   # sessions still holding GPUs
+```
+
+- `auth login` saves the key in `~/.macrocosmos/sdk/credentials.json` (readable only by you; on Windows, file modes don't restrict access, so keep it in your own profile, the default), for the gateway it was checked against. The Python SDK uses it too, after `api_key=` and `MACROCOSMOS_POST_TRAINING_API_KEY`. In scripts and CI: `printf %s "$KEY" | mc auth login`.
+- Every command takes `--json`: the result goes to stdout as JSON, and messages and errors to stderr.
+- Exit codes: 0 success, 1 error, 2 bad usage, 3 authentication (no key, or a key the gateway refuses), 130 interrupted.
+- `mc --help` and `mc <command> --help` list the rest. The same command is also installed as `macrocosmos`, for machines where another `mc` (the MinIO client, Midnight Commander) comes first on the PATH.
 
 ### Migrating from Tinker
 
@@ -203,6 +225,6 @@ Differences from Tinker:
 | Checkpoints | `save_state`, `load_state(_with_optimizer)`, `create_training_client_from_state(_with_optimizer)` | The same. A state is `mc://{model_id}/states/{name}`; the trainer also keeps `mc://{model_id}/latest` after every step and at close, so a stopped run resumes without a save. Loading needs the same base model and LoRA rank; `list_checkpoints` lists adapters only. A name already used is replaced (Tinker's `overwrite=True`; an explicit `overwrite=False` raises `NotSupportedError`). `ttl_seconds` isn't applied: adapters are kept 7 days, so a TTL up to that is accepted and a longer one raises `NotSupportedError`; states are kept until the model is deleted, so any TTL is accepted. `user_metadata` on saves isn't supported |
 | Inputs | Text, images | Text |
 | Downloading weights | `save_weights_external`, then `RestClient.get_external_weights_urls` (sampler weights can't be downloaded) | The same calls, for any saved adapter, plus `RestClient.list_checkpoints(model_id)` and `post_training.download(path, output_dir)`, which checks each file's sha256. Adapters are kept for 7 days |
-| `forward`, `forward_backward_custom`, `compute_logprobs`, prompt logprobs, `get_server_capabilities`, custom losses, `copy_weights`, sampler handles, console URLs, `retry_config`, and the rest of the REST client (deleting, TTLs, projects, billing, search) | Supported | Not supported yet: each raises `NotSupportedError` naming what's missing |
+| `forward`, `forward_backward_custom`, `compute_logprobs`, prompt logprobs, custom losses, `copy_weights`, sampler handles, console URLs, `retry_config`, and the rest of the REST client (deleting, TTLs, projects, billing, search) | Supported | Not supported yet: each raises `NotSupportedError` naming what's missing |
 
 Tinker's types (`Datum`, `ModelInput`, `TensorData`, `AdamParams`, `SamplingParams`) and its error names are available under the same names, and the clients also accept Tinker's own objects, numpy arrays and torch tensors.

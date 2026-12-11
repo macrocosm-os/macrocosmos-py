@@ -17,6 +17,7 @@ from ._http import Gateway, encode
 from .errors import (
     APIStatusError,
     APITimeoutError,
+    NotFoundError,
     NotSupportedError,
     PayloadTooLargeError,
     PostTrainingError,
@@ -580,8 +581,19 @@ class TrainingClient:
         return self._load_state(path, optimizer=True)
 
     def _load_state(
-        self, path: str, *, optimizer: bool
+        self,
+        path: str,
+        *,
+        optimizer: bool,
+        job: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
     ) -> APIFuture[LoadWeightsResponse]:
+        """Load a saved state and wait for it. With `job`, the load it submits is
+        kept there, so waiting again (after a network error) polls that same load
+        rather than sending another, which could load a newer `latest`."""
+        from .rest_client import parse_state_path
+
+        parse_state_path(path)  # an adapter's path, or a typo, fails here, not on a GPU
         # The model's step becomes the state's, and each optim_step says which step
         # it applies at: so the load is waited on here, and the step taken from it.
         previous = self._last_step
@@ -593,8 +605,38 @@ class TrainingClient:
                     "load_state would drop the gradients of the forward_backward calls "
                     "sent since the last optim_step; call optim_step first"
                 )
-            handle = self._submit("load_state", {"path": path, "optimizer": optimizer})
-            result = self._wait(handle, None)
+            handle = (job or {}).get("handle")
+            if handle is None:
+                seq = None
+                if job is not None:
+                    # Taken once: if every reply to the POST is lost, a later
+                    # wait resends under it and gets that same load back, not
+                    # a new one of a `latest` that may have moved since.
+                    if "seq" not in job:
+                        self._seq += 1
+                        job["seq"] = self._seq
+                    seq = job["seq"]
+                try:
+                    handle = self._submit(
+                        "load_state", {"path": path, "optimizer": optimizer}, seq
+                    )
+                except NotFoundError as e:
+                    # The gateway's 404 names this model (the route's): say the path.
+                    raise NotFoundError(
+                        f"no saved state at {path} ({e})"
+                        if "state not found" in str(e)
+                        else f"{e} (loading {path})",
+                        status_code=404,
+                        body=e.body,
+                    ) from None
+                if job is not None:
+                    job["handle"] = handle
+            try:
+                result = self._wait(handle, timeout)
+            except RequestFailedError as e:  # the job failed: say what it loaded
+                raise RequestFailedError(
+                    f"loading {path}: {e}", handle=e.handle, retryable=e.retryable
+                ) from None
             self._step = int(result["step"])
             self._named_saves.clear()  # their step numbers no longer mean these weights
         return APIFuture.completed(
@@ -700,13 +742,17 @@ class TrainingClient:
 
     # --- plumbing -------------------------------------------------------------------
 
-    def _submit(self, op: str, body: Dict[str, Any]) -> str:
-        """Queue one op. Call with the lock held, so `seq_id`s go out in order."""
-        self._seq += 1
+    def _submit(self, op: str, body: Dict[str, Any], seq: Optional[int] = None) -> str:
+        """Queue one op. Call with the lock held, so `seq_id`s go out in order.
+        `seq` resends an op under the `seq_id` it was first sent with: the
+        gateway answers with that op's job rather than starting another."""
+        if seq is None:
+            self._seq += 1
+            seq = self._seq
         reply = self._gw.request(
             "POST",
             f"/models/{self.model_id}/{op}",
-            {"seq_id": self._seq, **body},
+            {"seq_id": seq, **body},
         )
         return _handle_of(reply, op)
 

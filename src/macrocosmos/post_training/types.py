@@ -316,6 +316,23 @@ class CheckpointsListResponse:
 
 
 @dataclass(frozen=True)
+class Cursor:
+    """Where a page of a list sits, as on Tinker."""
+
+    offset: int
+    limit: int
+    total_count: int
+
+
+@dataclass(frozen=True)
+class TrainingRunsResponse:
+    """A page of training runs, newest first (`RestClient.list_training_runs`)."""
+
+    training_runs: List["TrainingRun"]
+    cursor: Cursor
+
+
+@dataclass(frozen=True)
 class ListSessionsResponse:
     """Session ids, newest first."""
 
@@ -335,6 +352,23 @@ class GetSessionResponse:
     base_model: Optional[str] = None
     opened_at: Optional[datetime] = None
     closed_at: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
+class SupportedModel:
+    """A base model sessions can be opened on, in Tinker's fields.
+    `max_context_length` is prompt plus completion, in tokens: the samplers'
+    limit (None from a gateway that doesn't report it)."""
+
+    model_name: Optional[str] = None
+    max_context_length: Optional[int] = None
+    trainable: Optional[bool] = None
+    sampleable: Optional[bool] = None
+
+
+@dataclass(frozen=True)
+class GetServerCapabilitiesResponse:
+    supported_models: List[SupportedModel]
 
 
 @dataclass(frozen=True)
