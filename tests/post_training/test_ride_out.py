@@ -73,12 +73,10 @@ def test_a_poll_through_an_outage_still_ends_at_the_callers_timeout(monkeypatch)
         futures.poll(_always_503, bool, timeout=0.3, what="job")
 
 
-def test_a_poll_raises_the_gateways_error_once_the_outage_outlasts_the_ride_out(
-    monkeypatch,
-):
+def test_a_poll_without_a_deadline_gives_up_after_a_long_outage(monkeypatch):
     from macrocosmos.post_training import futures
 
-    monkeypatch.setattr(_http, "RIDE_OUT_S", 0.3)
+    monkeypatch.setattr(futures, "HICCUP_PATIENCE_S", 0.3)
     with pytest.raises(post_training.InternalServerError):
         futures.poll(_always_503, bool, timeout=None, what="job")
 

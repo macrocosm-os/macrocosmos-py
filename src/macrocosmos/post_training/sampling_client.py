@@ -413,6 +413,24 @@ class SamplingClient:
         (`sample_timeout=`, 2 hours by default; None: no limit) and this one has
         waited that long too: Tinker's no-progress rule."""
         handle = attempt["handle"]
+        # Said on its own timer, so a GET that hangs doesn't keep it quiet.
+        notices = asyncio.ensure_future(self._tell_while_waiting(handle, started))
+        try:
+            return await self._poll_results(attempt, handle, started)
+        finally:
+            notices.cancel()
+
+    async def _tell_while_waiting(self, handle: str, started: float) -> None:
+        """Log that a sample is still waiting after SLOW_SAMPLE_NOTICE_S, then
+        every SLOW_SAMPLE_REPEAT_S, until it's cancelled (the poll ended)."""
+        await asyncio.sleep(max(0.0, started + SLOW_SAMPLE_NOTICE_S - time.monotonic()))
+        while True:
+            self._tell_slow(time.monotonic() - started, handle)
+            await asyncio.sleep(max(SLOW_SAMPLE_REPEAT_S, 0.01))
+
+    async def _poll_results(
+        self, attempt: Dict[str, Any], handle: str, started: float
+    ) -> Dict[str, Any]:
         delay = 0.2
         while True:
             # A 410 (`ResultGoneError`): the gateway returned these results once and
@@ -424,9 +442,6 @@ class SamplingClient:
             if reply.get("results") is not None:
                 [result] = reply["results"]
                 return result
-            waited = time.monotonic() - started
-            if waited >= SLOW_SAMPLE_NOTICE_S:
-                self._tell_slow(waited)
             await self._sleep_until(time.monotonic() + delay, handle, started)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)
 
@@ -499,20 +514,21 @@ class SamplingClient:
             f"limit with sample_timeout= or {SAMPLE_TIMEOUT_ENV} (0: no limit)."
         )
 
-    def _tell_slow(self, waited: float) -> None:
+    def _tell_slow(self, waited: float, handle: str) -> None:
         # The gateway only says "not finished", so this can't tell a busy sampler
-        # from one that's starting; say both. Once per sampler, then every
-        # SLOW_SAMPLE_REPEAT_S while a sample still waits.
+        # from one that's starting; say both. Once per sampler at a time, then
+        # every SLOW_SAMPLE_REPEAT_S while a sample still waits.
         now = time.monotonic()
         if now >= self._next_slow_notice:
             self._next_slow_notice = now + SLOW_SAMPLE_REPEAT_S
             limit = self._gw.sample_timeout_s
             logger.warning(
-                "sampling in session %s has waited %.0fs: it may be queued behind "
-                "other requests, waiting for a sampler GPU to start (several "
-                "minutes), or generating a long answer. Still waiting, %s.",
+                "sampling in session %s has waited %.0fs (sample %s): it may be "
+                "queued behind other requests, waiting for a sampler GPU to start "
+                "(several minutes), or generating a long answer. Still waiting, %s.",
                 self.session_id,
                 waited,
+                handle,
                 "with no limit" if limit is None else f"up to {limit:g}s",
             )
 

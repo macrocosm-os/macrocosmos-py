@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
-import functools
 import threading
 import time
 import warnings
@@ -79,6 +78,10 @@ class APIFuture(Generic[T]):
 
     def result(self, timeout: Optional[float] = None) -> T:
         deadline = None if timeout is None else time.monotonic() + timeout
+        with _http.bounded(deadline):
+            return self._result(timeout, deadline)
+
+    def _result(self, timeout: Optional[float], deadline: Optional[float]) -> T:
         # Another thread may be waiting on this same call; wait our turn, within our timeout.
         if not self._lock.acquire(timeout=-1 if timeout is None else max(timeout, 0)):
             raise APITimeoutError(f"{self._label}: not finished after {timeout:g}s")
@@ -105,10 +108,8 @@ class APIFuture(Generic[T]):
     async def result_async(self, timeout: Optional[float] = None) -> T:
         if self.done():
             return self.result()
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            _WAITERS, functools.partial(self.result, timeout)
-        )
+        # Cancelling the await stops the wait's polling too (see `run_in`).
+        return await run_in(_WAITERS, self.result, timeout)
 
     def __await__(self) -> Generator[Any, None, T]:
         return self.result_async().__await__()
@@ -212,43 +213,50 @@ def poll(
 ) -> Any:
     """Call `fetch` until `ready(reply)`, backing off from 0.2 s to `MAX_POLL_DELAY_S`.
     `on_wait()`, if given, runs after each reply that isn't ready. A fetch that
-    fails on a busy or unreachable gateway counts as not ready, for up to
-    `_http.RIDE_OUT_S` of failures in a row (see `Outage`)."""
+    fails on a busy or unreachable gateway counts as not ready: the same job is
+    read again until `timeout`, as Tinker's futures do (see `Outage`). Every
+    request inside stays within `timeout`."""
     deadline = None if timeout is None else time.monotonic() + timeout
     delay = 0.2
     outage = Outage()
-    while True:
-        try:
-            reply = fetch()
-        except _HICCUPS as e:
-            outage.failed(e)
-        else:
-            outage.over()
-            if ready(reply):
-                return reply
-        if on_wait is not None:
-            on_wait()
-        if deadline is not None and time.monotonic() + delay > deadline:
-            raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
-        time.sleep(delay)
-        delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+    with _http.bounded(deadline):
+        while True:
+            wait = delay
+            try:
+                reply = fetch()
+            except _HICCUPS as e:
+                wait = max(delay, outage.failed(e))
+            else:
+                outage.over()
+                if ready(reply):
+                    return reply
+            if on_wait is not None:
+                on_wait()
+            if deadline is not None and time.monotonic() + wait > deadline:
+                raise APITimeoutError(f"{what}: not finished after {timeout:g}s")
+            _http._bounded_wait(wait, "polling", what)
+            delay = min(delay * 1.5, MAX_POLL_DELAY_S)
 
 
 class Outage:
     """Failed polls in a row, as Tinker's futures ride them out: a busy or
-    unreachable gateway (5xx, 429, dropped connections) is waited through until
-    it has failed every poll for `_http.RIDE_OUT_S`; then the last error is
-    raised. A poll that gets a reply ends the outage."""
+    unreachable gateway (5xx, 429, dropped connections) doesn't end a wait for
+    a job the gateway took; the poll's own deadline does. With no deadline, the
+    last error is raised after HICCUP_PATIENCE_S of failures in a row. A poll
+    that gets a reply ends the outage."""
 
     def __init__(self) -> None:
         self._since: Optional[float] = None
 
-    def failed(self, error: BaseException) -> None:
+    def failed(self, error: BaseException) -> float:
+        """Count a failed poll; return the wait the gateway asked for (0 if
+        none), or raise `error` once the outage has lasted too long."""
         now = time.monotonic()
         if self._since is None:
             self._since = now
-        if now - self._since >= _http.RIDE_OUT_S:
+        if _http._bounds.deadline is None and now - self._since >= HICCUP_PATIENCE_S:
             raise error
+        return getattr(error, "retry_after", None) or 0.0
 
     def over(self) -> None:
         self._since = None
@@ -289,7 +297,15 @@ def wait_for_job(
 def run_in(
     executor: ThreadPoolExecutor, fn: Callable[..., T], *args: Any, **kwargs: Any
 ) -> "asyncio.Future[T]":
-    """Run a blocking call in `executor` from async code."""
-    return asyncio.get_running_loop().run_in_executor(
-        executor, functools.partial(fn, *args, **kwargs)
-    )
+    """Run a blocking call in `executor` from async code. Cancelling the await
+    also stops the call: its requests send nothing more and stop waiting for
+    retries (`_http.Cancelled` in the thread, which nobody reads)."""
+    cancelled = threading.Event()
+
+    def call() -> T:
+        with _http.bounded(cancelled=cancelled):
+            return fn(*args, **kwargs)
+
+    future = asyncio.get_running_loop().run_in_executor(executor, call)
+    future.add_done_callback(lambda f: cancelled.set() if f.cancelled() else None)
+    return future

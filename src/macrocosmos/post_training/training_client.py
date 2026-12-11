@@ -13,6 +13,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
+from . import _http
 from ._http import Gateway, encode
 from .errors import (
     APIStatusError,
@@ -843,14 +844,15 @@ class TrainingClient:
                 else:
                     return results, handles
             except futures._HICCUPS as e:
-                outage.failed(e)  # a busy gateway: keep polling, for a while
+                # A busy gateway: keep reading the same jobs until the deadline.
+                delay = max(delay, outage.failed(e))
             else:
                 outage.over()
             if time.monotonic() + delay > deadline:
                 raise APITimeoutError(
                     f"forward_backward ({handle}): not finished in time; wait again"
                 )
-            time.sleep(delay)
+            _http._bounded_wait(delay, "polling", handle)  # a cancelled await stops it
             delay = min(delay * 1.5, futures.MAX_POLL_DELAY_S)
 
     def _abandon(

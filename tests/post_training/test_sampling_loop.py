@@ -394,9 +394,11 @@ def test_future_follows_the_sample_not_a_fixed_deadline(gw, sampler, monkeypatch
     assert concurrent_future.result(timeout=10).sequences
 
 
-def test_a_sample_turned_away_past_its_retries_ends(gw, sampler):
+def test_a_sample_turned_away_past_its_retries_ends(gw, sampler, monkeypatch):
     from macrocosmos import post_training as tinker
+    from macrocosmos.post_training import _http
 
+    monkeypatch.setattr(_http, "_MIN_RETRY_WAIT_S", 0.0)  # count the retries fast
     gw.refuse_prompts[(7,)] = [0] * 1000  # 429 with Retry-After: 0, every time
     future = sampler.sample([7], num_samples=1)
     with pytest.raises(tinker.RateLimitError):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
@@ -11,7 +12,7 @@ import random
 import re
 import threading
 import time
-from typing import Any, Awaitable, Callable, Dict, Generator, Optional
+from typing import Any, Awaitable, Callable, Dict, Generator, Iterator, Optional
 
 import httpx
 
@@ -19,7 +20,13 @@ from macrocosmos import __package_name__, __version__
 
 from . import _loop
 from .credentials import stored_key
-from .errors import APIConnectionError, PostTrainingError, error_for_status
+from .errors import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    PostTrainingError,
+    error_for_status,
+)
 
 
 # When this thread last got a reply from the gateway (a `request` that returned):
@@ -183,6 +190,69 @@ _RETRIES = 4
 # retried for this long; a poll for its result keeps polling through failed
 # polls for this long (within the caller's own timeout).
 RIDE_OUT_S = 300.0
+# The shortest wait between retries, even when `Retry-After` says 0: a gateway
+# answering "retry now" every time must not be sent thousands of requests.
+_MIN_RETRY_WAIT_S = 0.5
+
+
+class _Bounds(threading.local):
+    """What the caller of a blocking call allows, for this thread: a deadline
+    (`.result(timeout=...)`) and a cancel flag (an awaited call that was
+    cancelled). The retries of every request made inside it respect both."""
+
+    deadline: Optional[float] = None
+    cancelled: Optional[threading.Event] = None
+
+
+_bounds = _Bounds()
+
+
+class Cancelled(PostTrainingError):
+    """The caller gave up on the call (its `await` was cancelled): nothing more
+    is sent for it."""
+
+
+@contextlib.contextmanager
+def bounded(
+    deadline: Optional[float] = None, cancelled: Optional[threading.Event] = None
+) -> Iterator[None]:
+    """Requests made in this thread inside the block wait for retries only
+    until `deadline` (monotonic), and send nothing once `cancelled` is set. An
+    outer deadline that is sooner still applies."""
+    outer = (_bounds.deadline, _bounds.cancelled)
+    if deadline is not None and (outer[0] is None or deadline < outer[0]):
+        _bounds.deadline = deadline
+    if cancelled is not None:
+        _bounds.cancelled = cancelled
+    try:
+        yield
+    finally:
+        _bounds.deadline, _bounds.cancelled = outer
+
+
+def _before_send(method: str, path: str) -> None:
+    cancelled = _bounds.cancelled
+    if cancelled is not None and cancelled.is_set():
+        raise Cancelled(f"{method} {path}: cancelled; not sent")
+
+
+def _bounded_wait(seconds: float, method: str, path: str) -> None:
+    """Wait `seconds` before a retry, unless that ends past the caller's
+    deadline (then APITimeoutError: wait again to keep going) or the call is
+    cancelled meanwhile."""
+    deadline = _bounds.deadline
+    if deadline is not None and time.monotonic() + seconds > deadline:
+        raise APITimeoutError(
+            f"{method} {path}: the gateway asked to retry, which would end past "
+            "this wait's timeout; wait again to keep going"
+        )
+    cancelled = _bounds.cancelled
+    if cancelled is None:
+        time.sleep(seconds)
+    elif cancelled.wait(seconds):
+        raise Cancelled(f"{method} {path}: cancelled; not sent again")
+
+
 # Never sent: the connection was refused or not made in time, or no connection of
 # our own pool came free in time (`PoolTimeout`). Sending it again is safe for any
 # call, as for _NOT_ACCEPTED.
@@ -372,6 +442,7 @@ class Gateway:
             step = next(steps)
             while True:
                 if step is None:
+                    _before_send(method, path)
                     try:
                         resp = self._http.request(
                             method,
@@ -385,7 +456,7 @@ class Gateway:
                         continue
                     step = steps.send(resp)
                 else:
-                    time.sleep(step)
+                    _bounded_wait(step, method, path)
                     step = steps.send(None)
         except StopIteration as done:
             _replies.at = time.monotonic()
@@ -475,14 +546,17 @@ class Gateway:
         # Without `busy_retries` both draw on `retries`.
         left = {"busy": busy_retries or 0, "other": retries}
         spent = 0
-        started = time.monotonic()
+        # The time limit of `ride_out_s`. A credit pause moves it on, so time
+        # spent out of credit doesn't count against the outage window.
+        ride_until = None if ride_out_s is None else time.monotonic() + ride_out_s
+        # The last failure, raised (or decoded) if the window ends while waiting.
+        last: Any = None
 
         def again(busy: bool) -> bool:
             """Whether to retry; if so, counts it."""
             nonlocal spent
-            if ride_out_s is not None:
-                waited = time.monotonic() - started
-                if waited >= ride_out_s:
+            if ride_until is not None:
+                if time.monotonic() >= ride_until:
                     return False
                 if spent == _RETRIES:  # where the count would have given up: say so
                     logger.warning(
@@ -502,11 +576,13 @@ class Gateway:
             return True
 
         while True:
+            wait: Optional[float] = None
             try:
                 resp = yield None
             except _NOT_SENT as e:
                 if not again(busy=True):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
+                last = e
             except httpx.DecodingError as e:
                 # The reply came but its body couldn't be read (a corrupt
                 # encoding): the request may well have been carried out.
@@ -520,6 +596,7 @@ class Gateway:
                     maybe_taken()
                 if not (idempotent and again(busy=False)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
+                last = e
             else:
                 status = resp.status_code
                 if maybe_taken is not None and (
@@ -529,6 +606,8 @@ class Gateway:
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))
                     if delay is not None:
+                        if ride_until is not None:
+                            ride_until += delay  # nor part of the outage window
                         yield delay  # a pause isn't one of the retries
                         continue
                 elif (
@@ -544,12 +623,15 @@ class Gateway:
                 else:
                     retry = idempotent and status in _MAYBE_DONE and again(busy=False)
                 if not retry:
-                    return _decode(resp)
+                    return _final(resp)
+                last = resp
                 wait = _retry_after(resp)
-                if wait is not None:
-                    yield wait
-                    continue
-            yield _backoff(spent - 1)
+            yield _backoff(spent - 1) if wait is None else max(wait, _MIN_RETRY_WAIT_S)
+            if ride_until is not None and time.monotonic() >= ride_until:
+                # The window ended during the wait: don't send once more.
+                if isinstance(last, httpx.Response):
+                    return _final(last)
+                raise APIConnectionError(f"{method} {path}: {last}") from last
 
     @property
     def max_request_bytes(self) -> int:
@@ -821,7 +903,7 @@ def _jittered(seconds: float) -> float:
 def _backoff(attempt: int) -> float:
     """Seconds before retrying after the `attempt`-th try: 0.5 s, doubling, up to
     8 s, jittered."""
-    return _jittered(min(0.5 * 2**attempt, 8.0))
+    return _jittered(min(0.5 * 2 ** min(attempt, 8), 8.0))
 
 
 def _retry_after(resp: httpx.Response) -> Optional[float]:
@@ -838,6 +920,16 @@ def _retry_after(resp: httpx.Response) -> Optional[float]:
 def _check_request_limit(value: Optional[int]) -> None:
     if value is not None and value <= _ENVELOPE_BYTES:
         raise ValueError(f"max_request_bytes must be over {_ENVELOPE_BYTES} bytes")
+
+
+def _final(resp: httpx.Response) -> Any:
+    """`_decode`, with the wait the gateway asked for kept on the error
+    (`retry_after`), so a caller that polls again honours it."""
+    try:
+        return _decode(resp)
+    except APIStatusError as e:
+        e.retry_after = _retry_after(resp)  # type: ignore[attr-defined]
+        raise
 
 
 def _decode(resp: httpx.Response) -> Any:
