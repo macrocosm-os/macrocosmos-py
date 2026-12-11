@@ -100,6 +100,9 @@ class FakeGateway:
         # (method, path pattern): the next matching request is handled, then its reply
         # is lost on the way back, as when the connection drops after the gateway took it.
         self.lose_reply_next: List[Any] = []
+        # The next finished sampling batches read: 410, as the gateway answers once it
+        # has released results whose first answer never arrived.
+        self.results_gone_next = 0
         # True: the replica that answers is an older build than the config said
         # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
         self.old_build = False
@@ -563,6 +566,9 @@ class FakeGateway:
         if job is None:
             return _err(404, "batch not found")
         job["polls"] += 1
+        if job["polls"] >= self.polls_until_done and self.results_gone_next:
+            self.results_gone_next -= 1
+            return _err(410, "this batch's results were already returned and have been released")
         return _ok(
             {
                 "results": job["results"]
