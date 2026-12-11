@@ -471,10 +471,16 @@ class PostTrainingClient:
         # the connection drops after sending, the session may exist anyway, and
         # the gateway's idle timeout closes it.
         named = self._gw.supports("client_session_id")
-        # The id a send may have opened a session under, until one is returned.
-        candidate: Optional[str] = None
         if named:
-            candidate = body["session_id"] = f"pts-{secrets.token_hex(12)}"
+            body["session_id"] = f"pts-{secrets.token_hex(12)}"
+        # The id a send may have opened a session under without its reply
+        # arriving; only then is there anything to clean up after a failure.
+        candidate: Optional[str] = None
+
+        def maybe_taken() -> None:
+            nonlocal candidate
+            candidate = body.get("session_id")
+
         with self._opened:
             if self._closing:
                 raise PostTrainingError("this client is closed")
@@ -493,6 +499,7 @@ class PostTrainingClient:
                         body,
                         idempotent=named,
                         pause_on_billing=False,
+                        maybe_taken=maybe_taken,
                     )
                 except UnprocessableEntityError as e:
                     # Only the gateway's own "unknown field" refusal means an older

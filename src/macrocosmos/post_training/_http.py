@@ -316,6 +316,7 @@ class Gateway:
         busy_retries: Optional[int] = None,
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
+        maybe_taken: Optional[Callable[[], None]] = None,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -338,10 +339,21 @@ class Gateway:
         A 402 that credit can clear pauses and sends the request again, as on
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once.
+
+        `maybe_taken()`, if given, runs whenever a send may have been carried out
+        without its reply arriving (the connection dropped after sending, a 5xx
+        other than 503), so the caller can tell a failure that left nothing
+        behind from one that may have.
         """
         content, headers, extra = self._prepare(body, timeout)
         steps = self._exchange(
-            method, path, idempotent, retries, busy_retries, pause_on_billing
+            method,
+            path,
+            idempotent,
+            retries,
+            busy_retries,
+            pause_on_billing,
+            maybe_taken,
         )
         try:
             step = next(steps)
@@ -432,6 +444,7 @@ class Gateway:
         retries: int,
         busy_retries: Optional[int],
         pause_on_billing: bool,
+        maybe_taken: Optional[Callable[[], None]] = None,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
@@ -459,10 +472,14 @@ class Gateway:
                 if not again(busy=True):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             except httpx.TransportError as e:
+                if maybe_taken is not None:
+                    maybe_taken()
                 if not (idempotent and again(busy=False)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
                 status = resp.status_code
+                if maybe_taken is not None and status >= 500 and status != 503:
+                    maybe_taken()
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))
                     if delay is not None:

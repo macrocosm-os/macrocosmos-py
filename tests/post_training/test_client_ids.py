@@ -168,13 +168,25 @@ def test_a_session_whose_cleanup_failed_is_closed_by_close(takes_ids, monkeypatc
     assert gw.sessions[sid]["state"] == "closed"  # close() tried it again
 
 
-def test_a_failed_open_that_opened_nothing_closes_cleanly(takes_ids, monkeypatch):
+def test_a_refused_open_sends_no_cleanup_close(takes_ids, monkeypatch):
     gw = takes_ids
     gw.models = []  # every open is refused: nothing opens
     with client(gw) as service:
         with pytest.raises(post_training.UnprocessableEntityError):
             service.create_lora_training_client(base_model=MODEL)
-    assert not gw.sessions  # its cleanup close was a 404, and close() succeeded
+    assert not gw.sessions
+    assert not gw.calls("POST", r".*/close")  # nothing could have opened: no cleanup
+
+
+def test_refused_opens_leave_nothing_to_close_at_exit(takes_ids):
+    gw = takes_ids
+    with client(gw) as service:
+        gw.fail_next(401, 401, 401)  # the key is revoked after the config read
+        for _ in range(3):
+            with pytest.raises(post_training.AuthenticationError):
+                service.create_lora_training_client(base_model=MODEL)
+    # exiting raised nothing, and sent no closes for sessions never opened
+    assert not gw.sessions and not gw.calls("POST", r".*/close")
 
 
 def test_the_older_replica_fallback_closes_what_the_named_send_opened(
