@@ -9,7 +9,7 @@ from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar
 from urllib.parse import quote
 
 from ._http import Gateway
-from .errors import NotSupportedError, unsupported, unsupported_async
+from .errors import APIStatusError, NotSupportedError, unsupported, unsupported_async
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
     Checkpoint,
@@ -130,6 +130,25 @@ class RestClient:
             label="list_training_runs",
         )
 
+    def assign_session_project(
+        self, session_id: str, project_id: str
+    ) -> APIFuture[None]:
+        """Move a session, with its training run and samplers, into the project
+        `project_id` of your organization. Open or closed sessions both move."""
+        try:
+            self._gw.request(
+                "PATCH",
+                f"/sessions/{quote(session_id, safe='')}",
+                {"project_id": project_id},
+            )
+        except APIStatusError as e:
+            if e.status_code == 405:  # a gateway from before the route
+                raise NotSupportedError(
+                    "this gateway can't move sessions between projects yet"
+                ) from None
+            raise
+        return APIFuture.completed(None, label="assign_session_project")
+
     def get_session(
         self, session_id: str, access_scope: str = "owned"
     ) -> APIFuture[GetSessionResponse]:
@@ -214,6 +233,11 @@ class RestClient:
         return await self._off_loop(
             self.list_training_runs, limit, offset, access_scope, project_id
         )
+
+    async def assign_session_project_async(
+        self, session_id: str, project_id: str
+    ) -> None:
+        return await self._off_loop(self.assign_session_project, session_id, project_id)
 
     async def get_session_async(self, session_id: str, **kw: Any) -> GetSessionResponse:
         return await self._off_loop(self.get_session, session_id, **kw)
@@ -309,8 +333,6 @@ class RestClient:
 
     # Runs and sessions.
     search_sessions = unsupported("searching sessions; use list_sessions")
-    assign_session_project = unsupported("projects")
-    assign_session_project_async = unsupported_async("projects")
     export_session_trace = unsupported("exporting session traces")
     export_session_trace_async = unsupported_async("exporting session traces")
     get_sampler = unsupported("looking up samplers")

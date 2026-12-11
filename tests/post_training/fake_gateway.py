@@ -52,6 +52,9 @@ class FakeGateway:
         ] = []  # listed by GET /v1/base_models, not openable
         self.max_context_length = 5120  # the samplers' --max-model-len
         self.base_models_route = True  # False: a gateway from before the route (404)
+        self.moves_sessions = (
+            True  # False: a gateway without PATCH /v1/sessions/{id} (405)
+        )
         self.polls_until_done = polls_until_done
         self.api_key = api_key
         self.sessions: Dict[str, Dict[str, Any]] = {}
@@ -175,6 +178,7 @@ class FakeGateway:
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
+            (r"/v1/sessions/([^/]+)", "PATCH", self._move_session),
             (r"/v1/sessions/([^/]+)/close", "POST", self._close),
             (r"/v1/sessions/([^/]+)/models", "POST", self._create_model),
             (r"/v1/models/([^/]+)", "GET", self._model_info),
@@ -266,6 +270,15 @@ class FakeGateway:
         s = self._session(sid)
         if s is None:
             return _err(404, "session not found")
+        return _ok(_public(s))
+
+    def _move_session(self, body, sid):
+        if not self.moves_sessions:
+            return _err(405, "Method Not Allowed")
+        s = self._session(sid)
+        if s is None:
+            return _err(404, "session not found")
+        s["project_id"] = body["project_id"]
         return _ok(_public(s))
 
     def _session(self, sid) -> Optional[Dict[str, Any]]:

@@ -467,10 +467,12 @@ class Gateway:
                         yield delay  # a pause isn't one of the retries
                         continue
                 elif (
-                    resp.is_success and method != "GET" and not path.endswith("/close")
+                    resp.is_success and method == "POST" and not path.endswith("/close")
                 ):
-                    # The gateway checks credit on every write but close: this one
+                    # The gateway checks credit on every POST but close: this one
                     # passed, so any pause is over, whoever was waiting it out.
+                    # Not a PATCH (moving a session to a project): it adds no work
+                    # and isn't credit-checked, so it says nothing about credit.
                     self._billing.resumed()
                 if status in _NOT_ACCEPTED:
                     retry = again(busy=True)
