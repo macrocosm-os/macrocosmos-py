@@ -102,3 +102,7 @@ def test_list_training_runs_async(gw, service):
     _three_sessions(gw, service)
     page = asyncio.run(service.create_rest_client().list_training_runs_async(limit=5))
     assert page.cursor.total_count == 2
+    # Positionally, as Tinker takes them: limit, offset, access_scope, project_id.
+    rest = service.create_rest_client()
+    mine = asyncio.run(rest.list_training_runs_async(20, 0, "owned", "prj-research"))
+    assert mine.cursor.total_count == 1

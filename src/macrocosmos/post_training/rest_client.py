@@ -98,6 +98,9 @@ class RestClient:
         organization's Default project have no project id, so they match no
         `project_id`; leave it out to list every run.
 
+        `access_scope` is accepted, as on Tinker, and changes nothing: the list is
+        every run the gateway shows this key (with a staff key, others' too).
+
         Each run comes from its session: its id, base model, LoRA rank, owner
         organization and state. Its saves (`last_checkpoint`,
         `last_sampler_checkpoint`) and `last_request_time` are left out, as one
@@ -202,9 +205,15 @@ class RestClient:
         return await self._off_loop(self.list_sessions, limit, offset, **kw)
 
     async def list_training_runs_async(
-        self, limit: int = 20, offset: int = 0, **kw: Any
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        access_scope: str = "owned",
+        project_id: Optional[str] = None,
     ) -> TrainingRunsResponse:
-        return await self._off_loop(self.list_training_runs, limit, offset, **kw)
+        return await self._off_loop(
+            self.list_training_runs, limit, offset, access_scope, project_id
+        )
 
     async def get_session_async(self, session_id: str, **kw: Any) -> GetSessionResponse:
         return await self._off_loop(self.get_session, session_id, **kw)
