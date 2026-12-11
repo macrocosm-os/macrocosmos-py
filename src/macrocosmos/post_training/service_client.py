@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import concurrent.futures
+import logging
 import os
 import secrets
 import threading
@@ -33,6 +34,26 @@ from .rest_client import (
 from .sampling_client import SamplingClient
 from .types import GetServerCapabilitiesResponse
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
+
+logger = logging.getLogger(__name__)
+
+# Tinker's ServiceClient options (and its HTTP client's), accepted and not used.
+_TINKER_CLIENT_OPTIONS = frozenset(
+    {
+        "user_metadata",
+        "display_name",
+        "default_headers_overrides",
+        "default_headers",
+        "default_query",
+        "max_retries",
+        "http_client",
+    }
+)
+
+# A LoRA create still waiting this long says so, then again every
+# CREATE_NOTICE_EVERY_S: it is usually waiting for a trainer GPU.
+CREATE_NOTICE_AFTER_S = 30.0
+CREATE_NOTICE_EVERY_S = 300.0
 
 #: The LoRA rank when none is given, as on Tinker.
 DEFAULT_LORA_RANK = 32
@@ -87,8 +108,13 @@ class PostTrainingClient:
         sample_timeout: Optional[float] = None,
         project_id: Optional[str] = None,
         project_name: Optional[str] = None,
-        **_tinker_options: Any,  # user_metadata, display_name: accepted, unused
+        **tinker_options: Any,
     ) -> None:
+        unknown = sorted(set(tinker_options) - _TINKER_CLIENT_OPTIONS)
+        if unknown:  # a typo (projct_id=) must not quietly use the defaults
+            raise TypeError(
+                f"PostTrainingClient() got an unexpected keyword argument {unknown[0]!r}"
+            )
         self._project = _project(project_id, project_name)
         self._gw = Gateway(
             api_key,
@@ -128,7 +154,6 @@ class PostTrainingClient:
         optimizer: Any = None,
         *,
         max_output_tokens: Optional[int] = None,
-        **_: Any,
     ) -> APIFuture[TrainingClient]:
         """Open a session and create a LoRA adapter on `base_model`.
 
@@ -178,6 +203,21 @@ class PostTrainingClient:
         # The create job's result, kept: the gateway removes a finished job shortly
         # after it is read, so waiting again (to retry the model's info) can't.
         read: Dict[str, Any] = {}
+        started = time.monotonic()
+        next_notice = [started + CREATE_NOTICE_AFTER_S]
+
+        def tell_waiting() -> None:
+            now = time.monotonic()
+            if now < next_notice[0]:
+                return
+            next_notice[0] = now + CREATE_NOTICE_EVERY_S
+            logger.warning(
+                "session %s: creating the LoRA on %s has waited %.0fs, usually for "
+                "a trainer GPU to be free or to start. Still waiting.",
+                session_id,
+                base_model,
+                now - started,
+            )
 
         def resolve(timeout: Optional[float]) -> TrainingClient:
             try:
@@ -187,6 +227,7 @@ class PostTrainingClient:
                         created["handle"],
                         DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
                         what=f"creating the LoRA on {base_model}",
+                        on_wait=tell_waiting,
                     )
                 result = read["result"]
             except _TRANSIENT:
