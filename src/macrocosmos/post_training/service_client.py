@@ -13,6 +13,7 @@ import httpx
 
 from ._http import Gateway
 from .errors import (
+    ConflictError,
     NotFoundError,
     NotSupportedError,
     PostTrainingError,
@@ -101,6 +102,9 @@ class PostTrainingClient:
         )
         self._sessions: List[str] = []
         self._closed: Set[str] = set()
+        # Ids of opens that failed after a send may have opened them, still to
+        # close: close() and exit try again until the close lands or is a 404.
+        self._strays: Set[str] = set()
         # This client's training clients by model id, so a saved path can be sampled.
         self._trainers: Dict[str, TrainingClient] = {}
         self._lock = threading.Lock()
@@ -399,11 +403,17 @@ class PostTrainingClient:
             while self._opening:
                 self._opened.wait()
             still_open = [s for s in self._sessions if s not in self._closed]
+            strays = list(self._strays)
         errors = []
         for session_id in still_open:
             try:
                 self._close_session(session_id)
             except Exception as e:  # noqa: BLE001 - try every session, then report
+                errors.append(f"{session_id}: {e}")
+        for session_id in strays:
+            try:
+                self._close_stray(session_id)
+            except Exception as e:  # noqa: BLE001
                 errors.append(f"{session_id}: {e}")
         if errors:  # stays registered, so exit tries again
             raise RequestFailedError("could not close sessions: " + "; ".join(errors))
@@ -461,8 +471,10 @@ class PostTrainingClient:
         # the connection drops after sending, the session may exist anyway, and
         # the gateway's idle timeout closes it.
         named = self._gw.supports("client_session_id")
+        # The id a send may have opened a session under, until one is returned.
+        candidate: Optional[str] = None
         if named:
-            body["session_id"] = f"pts-{secrets.token_hex(12)}"
+            candidate = body["session_id"] = f"pts-{secrets.token_hex(12)}"
         with self._opened:
             if self._closing:
                 raise PostTrainingError("this client is closed")
@@ -504,19 +516,26 @@ class PostTrainingClient:
                         idempotent=False,
                         pause_on_billing=False,
                     )
-            except Exception:
-                if "session_id" in body:
-                    # A send whose reply was lost may have opened it before this
-                    # failure (a resend is checked again, and can be refused):
-                    # close it by its id. A session that never opened is a 404.
-                    self._release(body["session_id"])
+            except ConflictError:
+                # The id is another open's, or names a session now closed: never
+                # this client's to close.
                 raise
+            except Exception:
+                # A send whose reply was lost may have opened it before this
+                # failure (a resend is checked again, and can be refused).
+                if candidate is not None:
+                    self._release_stray(candidate)
+                raise
+            if candidate is not None and session["session_id"] != candidate:
+                # Opened by the older-replica fallback: an earlier send with the
+                # id may still have opened a session on a newer replica.
+                self._release_stray(candidate)
         finally:
             with self._opened:
                 self._opening -= 1
                 if session is not None:
                     self._sessions.append(session["session_id"])
-                elif not self._sessions and not self._opening:
+                elif not self._sessions and not self._opening and not self._strays:
                     _OPEN_CLIENTS.discard(self)  # nothing of this client to close
                 self._opened.notify_all()
         return session["session_id"]
@@ -529,6 +548,25 @@ class PostTrainingClient:
         )
         with self._lock:
             self._closed.add(session_id)
+
+    def _close_stray(self, session_id: str) -> None:
+        """Close a session a failed open may have made. A 404 means it never opened."""
+        try:
+            self._close_session(session_id)
+        except NotFoundError:
+            pass
+        with self._lock:
+            self._strays.discard(session_id)
+
+    def _release_stray(self, session_id: str) -> None:
+        """`_close_stray` on an error path: if it fails, the id is kept for
+        close() and exit to try again; never raises over the original error."""
+        with self._lock:
+            self._strays.add(session_id)
+        try:
+            self._close_stray(session_id)
+        except Exception:  # noqa: BLE001 - close() and exit try again
+            pass
 
     def _release(self, session_id: str) -> None:
         """Close a session now, on an error path: never raises over the original error."""
