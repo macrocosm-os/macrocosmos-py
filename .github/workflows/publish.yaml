@@ -63,3 +63,8 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          # Sigstore attestations off: their signing log (Rekor) was refusing
+          # entries on 11 Dec 2026 and failed the 3.2.0b8 publish. Turn back on
+          # once status.sigstore.dev is clear.
+          attestations: false
