@@ -92,8 +92,10 @@ class APIFuture(Generic[T]):
                 )
                 try:
                     self._value = self._resolve(remaining)
-                except _TRANSIENT:
-                    raise  # not final: the call may still succeed, so a later call retries
+                except _TRANSIENT + (_http.Cancelled,):
+                    # Not final: the call may still succeed (a cancelled waiter's
+                    # wait isn't the job's outcome), so a later call retries.
+                    raise
                 except Exception as e:  # noqa: BLE001 - final: kept, and raised to every caller
                     self._error = e
                 # Settled: drop the closure, so what it held (a step's data, the
@@ -298,14 +300,16 @@ def run_in(
     executor: ThreadPoolExecutor, fn: Callable[..., T], *args: Any, **kwargs: Any
 ) -> "asyncio.Future[T]":
     """Run a blocking call in `executor` from async code. Cancelling the await
-    also stops the call: its requests send nothing more and stop waiting for
-    retries (`_http.Cancelled` in the thread, which nobody reads)."""
-    cancelled = threading.Event()
+    stops the call while the gateway has taken nothing of it: its requests send
+    nothing more (`_http.Cancelled` in the thread, which nobody reads). Once a
+    write of it may have been taken, it finishes, so the SDK's state stays the
+    trainer's (`_http.CancelScope`)."""
+    scope = _http.CancelScope()
 
     def call() -> T:
-        with _http.bounded(cancelled=cancelled):
+        with _http.bounded(scope=scope):
             return fn(*args, **kwargs)
 
     future = asyncio.get_running_loop().run_in_executor(executor, call)
-    future.add_done_callback(lambda f: cancelled.set() if f.cancelled() else None)
+    future.add_done_callback(lambda f: scope.event.set() if f.cancelled() else None)
     return future
