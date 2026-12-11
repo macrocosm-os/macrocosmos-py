@@ -56,7 +56,9 @@ class RestClient:
     def list_checkpoints(
         self, training_run_id: str
     ) -> APIFuture[CheckpointsListResponse]:
-        """A model's saved adapters, oldest first. `training_run_id` is the model id
+        """A model's saves, oldest first: its adapters (`checkpoint_type`
+        `sampler`) and its states (`training`, `latest` included), each with the
+        `mc://` path that loads it. `training_run_id` is the model id
         (`TrainingClient.model_id`); still readable after the session closes."""
         response = self._checkpoints(training_run_id)
         return APIFuture.completed(response, label="list_checkpoints")
@@ -64,7 +66,13 @@ class RestClient:
     def get_external_weights_urls(
         self, tinker_path: str
     ) -> APIFuture[ExternalWeightsUrlsResponse]:
-        """Signed download URLs, one per file, for a saved adapter's `mc://` path."""
+        """Signed download URLs, one per file, for a saved adapter's `mc://` path.
+        A state's path raises ValueError: states don't download."""
+        if _STATE_PATH.fullmatch(tinker_path):
+            raise ValueError(
+                f"{tinker_path} is a saved training state, and only adapters download:"
+                " resume from it with load_state"
+            )
         model_id, checkpoint_id = parse_path(tinker_path)
         reply = self._get(
             f"/models/{quote(model_id, safe='')}/checkpoints/{quote(checkpoint_id, safe='/')}/download_urls"

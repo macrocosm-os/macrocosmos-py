@@ -8,7 +8,7 @@ import sys
 from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
 
 from . import context
@@ -413,14 +413,21 @@ def run_info(args: Namespace, out: Output) -> None:
                 ("Base model", run.base_model),
                 ("LoRA rank", run.lora_rank),
                 (
-                    "Last save" if run.last_sampler_checkpoint else "Opened",
+                    # The newest save's time, else when the session opened.
+                    "Last save"
+                    if run.last_checkpoint or run.last_sampler_checkpoint
+                    else "Opened",
                     when(run.last_request_time),
                 ),
                 (
-                    "Newest checkpoint",
+                    "Newest adapter",
                     run.last_sampler_checkpoint.tinker_path
                     if run.last_sampler_checkpoint
                     else None,
+                ),
+                (
+                    "Newest state",
+                    run.last_checkpoint.tinker_path if run.last_checkpoint else None,
                 ),
             ]
         ),
@@ -561,14 +568,20 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
     out.emit(
         {"checkpoints": rows, "total": total},
         lambda: table(
-            ["PATH", "SAVED", "SIZE", "EXPIRES"] + _owner_headers(mixed),
+            ["PATH", "TYPE", "SAVED", "SIZE", "EXPIRES"] + _owner_headers(mixed),
             [
-                [c.tinker_path, ago(c.time), size(c.size_bytes), ago(c.expires_at)]
+                [
+                    c.tinker_path,
+                    c.checkpoint_type,
+                    ago(c.time),
+                    size(c.size_bytes),
+                    _expires(c, ago),
+                ]
                 + _owner_cells(mixed, o)
                 for c, o in zip(checkpoints, owners)
             ],
             "No checkpoints.",
-            styles=[CYAN, ("dim",), None, ("dim",)],
+            styles=[CYAN, None, ("dim",), None, ("dim",)],
             title=f"{count(total, 'checkpoint')}"
             + (
                 f", newest {len(checkpoints)} shown" if total > len(checkpoints) else ""
@@ -604,10 +617,17 @@ def checkpoint_info(args: Namespace, out: Output) -> None:
                 ("Base model", found.base_model),
                 ("Saved", when(found.time)),
                 ("Size", size(found.size_bytes)),
-                ("Expires", when(found.expires_at)),
+                ("Expires", _expires(found, when)),
             ]
         ),
     )
+
+
+def _expires(checkpoint: Any, show: Callable[[Optional[datetime]], str]) -> str:
+    """When a save expires: a state (`training`) is kept until its model is deleted."""
+    if checkpoint.expires_at is None and checkpoint.checkpoint_type == "training":
+        return "never"
+    return show(checkpoint.expires_at)
 
 
 def checkpoint_download(args: Namespace, out: Output) -> None:

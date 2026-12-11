@@ -281,6 +281,48 @@ def test_checkpoint_download_checks_and_writes_the_files(
     assert code == 0 and "sha256 checked" in out
 
 
+def test_states_are_listed_by_type_and_never_downloaded(
+    capsys, gw, logged_in, tmp_path
+):
+    """A gateway that lists saved states (IOTA-543): the table tells them from
+    adapters, a state never expires, and its download is refused before any call."""
+    gw.lists_states = True
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        adapter = trainer.save_weights_for_sampler().result().path
+        state = trainer.save_state("before-rl").result().path
+    latest = f"mc://{trainer.model_id}/latest"
+
+    code, out, _ = cli(capsys, "checkpoint", "list", "--run", trainer.model_id)
+    assert code == 0 and out.splitlines()[1].split()[:2] == ["PATH", "TYPE"]
+    rows = {line.split()[0]: line.split()[1:] for line in out.splitlines()[2:]}
+    assert set(rows) == {adapter, state, latest}
+    assert rows[adapter][0] == "sampler" and rows[adapter][-1] != "never"
+    assert rows[state][0] == "training" and rows[state][-1] == "never"
+    code, out, _ = cli(capsys, "checkpoint", "info", state)
+    assert code == 0 and "never" in out
+
+    target = tmp_path / "state"
+    code, _, err = cli(capsys, "checkpoint", "download", latest, "-o", str(target))
+    assert code == 1 and "load_state" in err
+    assert not target.exists()
+    assert gw.calls("GET", r".*/download_urls") == []
+
+
+def test_run_info_shows_the_newest_state_and_when_it_was_saved(capsys, gw, logged_in):
+    gw.lists_states = True
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()  # no adapter
+    latest = f"mc://{trainer.model_id}/latest"
+    code, out, _ = cli(capsys, "run", "info", trainer.model_id)
+    assert code == 0 and "Last save" in out and "Opened" not in out
+    assert latest in out
+    code, out, _ = cli(capsys, "run", "info", trainer.model_id, "--json")
+    run = as_json(out)
+    assert run["last_checkpoint"]["tinker_path"] == latest
+    assert run["last_sampler_checkpoint"] is None
+
+
 def test_options_without_a_command_show_help(capsys, gw):
     assert main(["--json"]) == 2
     assert "usage: mc " in capsys.readouterr().err

@@ -55,6 +55,9 @@ class FakeGateway:
         self.moves_sessions = (
             True  # False: a gateway without PATCH /v1/sessions/{id} (405)
         )
+        # True: GET .../checkpoints lists saved states too, as `training` (the gateway
+        # since IOTA-543): each save_state, and `latest` once the model has a trainer.
+        self.lists_states = False
         self.polls_until_done = polls_until_done
         self.api_key = api_key
         self.sessions: Dict[str, Dict[str, Any]] = {}
@@ -660,6 +663,22 @@ class FakeGateway:
             for n, (path, files) in enumerate(self.adapters.items())
             if path.startswith(prefix)
         ]
+        if self.lists_states:
+            # After the adapters, in the order they were saved; `latest` newest.
+            states = [p for p in self.states if p.startswith(prefix)]
+            if model_id in self.trainer:
+                states.append(f"{prefix}latest")
+            items += [
+                {
+                    "checkpoint_id": path[len(prefix) :],
+                    "checkpoint_type": "training",
+                    "time": f"2026-11-20T11:{n:02d}:00Z",
+                    "tinker_path": path,
+                    "size_bytes": 1000,
+                    "expires_at": None,
+                }
+                for n, path in enumerate(states)
+            ]
         return _ok({"checkpoints": items, "cursor": None})
 
     def _download_urls(self, _body, model_id, checkpoint_id):
