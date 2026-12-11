@@ -59,8 +59,9 @@ class ConflictError(APIStatusError):
 
 class ResultGoneError(APIStatusError):
     """A result the gateway already returned once and has since released: that
-    answer was lost on the way. A sample is sent again; anything else can't be
-    read back."""
+    answer was lost on the way and can't be read back. A sample isn't sent
+    again on its own (a new one is charged and differs); send it again to
+    buy a new one."""
 
     status_code = 410
 

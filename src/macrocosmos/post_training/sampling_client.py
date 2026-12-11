@@ -24,7 +24,6 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
-    ResultGoneError,
     unsupported,
 )
 from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
@@ -413,16 +412,11 @@ class SamplingClient:
         handle = attempt["handle"]
         delay = 0.2
         while True:
-            try:
-                reply = await self._get_result(handle, started)
-            except ResultGoneError:
-                # The gateway returned this batch's results once and has since let them
-                # go: that answer never reached us. Sample it again, as a new batch.
-                return {
-                    "state": "failed",
-                    "error": "its results were returned once but never arrived",
-                    "retryable": True,
-                }
+            # A 410 (`ResultGoneError`): the gateway returned these results once and
+            # has since released them, so the answer never reached us. It is raised,
+            # not sampled again: a new batch is charged again and samples other
+            # tokens, so whether to buy one is the caller's choice.
+            reply = await self._get_result(handle, started)
             attempt["replied_at"] = time.monotonic()  # the gateway answered
             if reply.get("results") is not None:
                 [result] = reply["results"]

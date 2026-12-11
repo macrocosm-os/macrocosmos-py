@@ -70,19 +70,17 @@ def test_a_named_sample_that_may_have_been_taken_is_resent_only_a_few_times(
     assert len({b["batch_id"] for b in bodies}) == 1
 
 
-def test_a_sample_whose_results_were_released_unread_is_sampled_again(
+def test_a_sample_whose_results_were_released_unread_raises_and_is_not_resent(
     takes_ids, service
 ):
     gw = takes_ids
     sampler = service.create_sampling_client(base_model=MODEL)
     gw.results_gone_next = 1  # the first answer was lost, and the gateway let it go
+    with pytest.raises(post_training.ResultGoneError):
+        sampler.sample([1, 2, 3], num_samples=2).result()
+    assert len(_bodies(gw, r"/v1/sampling")) == 1  # no second, paid batch
+    # Sending it again is the caller's choice, and works.
     assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
-    first, again = _bodies(gw, r"/v1/sampling")
-    # A new batch: the released one's keys can't hold results again.
-    assert first["batch_id"] != again["batch_id"]
-    assert {k: v for k, v in first.items() if k != "batch_id"} == {
-        k: v for k, v in again.items() if k != "batch_id"
-    }
 
 
 def test_without_the_gateways_say_so_a_sample_is_neither_named_nor_sent_twice(
