@@ -14,6 +14,8 @@ from .helpers import MODEL
 
 pytestmark = pytest.mark.usefixtures("no_backoff")
 
+REAL_BACKOFF = _http._backoff  # taken before `no_backoff` patches it out
+
 
 @pytest.fixture
 def trainer(service):
@@ -159,6 +161,21 @@ def test_a_turned_away_sampling_call_is_sent_again(gw, service):
     assert len(gw.calls("POST", r"/v1/sampling")) == 3
 
 
+TURNED_AWAY = [429, 503] * (_http._RETRIES // 2 + 1)  # more than other calls retry
+
+
+@pytest.mark.parametrize(
+    "fail, posts",
+    [(TURNED_AWAY, len(TURNED_AWAY) + 1), ([None, *TURNED_AWAY], 1)],
+    ids=["the-send", "its-polls"],
+)
+def test_sampling_is_sent_again_past_the_usual_retries(gw, service, fail, posts):
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next(*fail)
+    assert len(sampler.sample([1, 2, 3], num_samples=2).result().sequences) == 2
+    assert len(gw.calls("POST", r"/v1/sampling")) == posts
+
+
 def test_a_turned_away_session_open_is_sent_again_without_leaking(gw, service):
     gw.fail_next(429)
     service.create_lora_training_client(base_model=MODEL).result()
@@ -166,21 +183,26 @@ def test_a_turned_away_session_open_is_sent_again_without_leaking(gw, service):
     assert len(gw.sessions) == 1
 
 
-def test_retry_after_is_honoured_and_capped():
+def test_retry_after_is_honoured_capped_and_spread():
     request = httpx.Request("POST", "http://gw.test/v1/sampling")
-    assert (
-        _http._retry_after(
-            httpx.Response(429, headers={"retry-after": "2"}, request=request)
-        )
-        == 2.0
-    )
-    assert (
-        _http._retry_after(
-            httpx.Response(429, headers={"retry-after": "999"}, request=request)
-        )
-        == 30.0
-    )
+
+    def waits(value):
+        response = httpx.Response(429, headers={"retry-after": value}, request=request)
+        return [_http._retry_after(response) for _ in range(200)]
+
+    two = waits("2")
+    assert all(2.0 <= w <= 3.0 for w in two)  # never sooner than asked
+    assert len(set(two)) > 1  # spread out, not one wave
+    assert all(30.0 <= w <= 45.0 for w in waits("999"))  # capped, then spread
     assert _http._retry_after(httpx.Response(429, request=request)) is None
+
+
+def test_the_backoff_without_retry_after_is_spread_too():
+    # REAL_BACKOFF: `no_backoff` replaces `_http._backoff` for this module's tests.
+    first = [REAL_BACKOFF(0) for _ in range(200)]
+    assert all(0.5 <= w <= 0.75 for w in first) and len(set(first)) > 1
+    # Capped at 8 s, then spread.
+    assert all(8.0 <= REAL_BACKOFF(30) <= 12.0 for _ in range(200))
 
 
 # --- sampling a save by its path ----------------------------------------------------

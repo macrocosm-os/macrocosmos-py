@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import threading
 import time
@@ -165,7 +166,13 @@ def _checked(name: str, value: Any) -> int:
 _NOT_ACCEPTED = frozenset({429, 503})
 # The request may or may not have been carried out: sent again only when that's safe.
 _MAYBE_DONE = frozenset({502, 504})
+# The most of a `Retry-After` honoured, before the jitter below (so a wait is
+# at most 45 s).
 _MAX_RETRY_AFTER_S = 30.0
+# Every retry wait (`Retry-After` or the backoff) is stretched by a random
+# 0-50%: requests turned away together (a busy gateway refusing a burst) then
+# come back spread out, not as one wave that is refused again.
+_JITTER = 0.5
 _RETRIES = 4
 # Never sent: the connection was refused or not made in time, or no connection of
 # our own pool came free in time (`PoolTimeout`). Sending it again is safe for any
@@ -304,28 +311,36 @@ class Gateway:
         *,
         idempotent: bool = True,
         retries: int = _RETRIES,
+        busy_retries: Optional[int] = None,
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
         Every call is retried on 429 and 503 (the gateway didn't take it),
-        waiting as long as `Retry-After` says. Reads and idempotent writes
-        (closing a session, creating its model, training ops deduplicated by
-        `seq_id`) are also retried on transport errors, 502 and 504. A
+        waiting at least as long as `Retry-After` says. Reads and idempotent
+        writes (closing a session, creating its model, training ops deduplicated
+        by `seq_id`) are also retried on transport errors, 502 and 504. A
         non-idempotent write (opening a session, submitting samples) is retried
         only when it never reached the gateway or was turned away, so a retry
         can't open a second session or pay for samples twice.
 
-        `retries` and `timeout` (seconds) narrow this for calls that must not
-        linger, such as closing sessions at exit.
+        `retries` and `timeout` (seconds) change this per call: fewer for calls
+        that must not linger, such as closing sessions at exit; more for
+        sampling result checks (SAMPLE_BUSY_RETRIES). `busy_retries`, if given,
+        counts the retries of a request the gateway didn't take (429, 503, never
+        sent) apart from `retries`, which then covers only the rest: a sampling
+        send waits out a busy gateway without resending, as often, a batch the
+        gateway may already have.
 
         A 402 that credit can clear pauses and sends the request again, as on
         Tinker (see BILLING_PAUSE_MAX_S), unless `pause_on_billing` is False:
         opening a session fails at once.
         """
         content, headers, extra = self._prepare(body, timeout)
-        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        steps = self._exchange(
+            method, path, idempotent, retries, busy_retries, pause_on_billing
+        )
         try:
             step = next(steps)
             while True:
@@ -357,6 +372,7 @@ class Gateway:
         *,
         idempotent: bool = True,
         retries: int = _RETRIES,
+        busy_retries: Optional[int] = None,
         pause_on_billing: bool = True,
         wait: Optional[Callable[[float], Awaitable[None]]] = None,
         ready: Optional[Callable[[], None]] = None,
@@ -372,7 +388,9 @@ class Gateway:
             self._ahttp = httpx.AsyncClient(**self._async_args)
         if self._asends is None:  # made on the SDK's loop, as the client
             self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
-        steps = self._exchange(method, path, idempotent, retries, pause_on_billing)
+        steps = self._exchange(
+            method, path, idempotent, retries, busy_retries, pause_on_billing
+        )
         try:
             step = next(steps)
             while True:
@@ -410,31 +428,43 @@ class Gateway:
         path: str,
         idempotent: bool,
         retries: int,
+        busy_retries: Optional[int],
         pause_on_billing: bool,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
         or the transport error thrown in), or a number of seconds to wait, and
         returns the decoded reply."""
-        attempt = -1
-        while attempt < retries:
-            attempt += 1
-            last = attempt == retries
+        # Retries left: of a request the gateway didn't take, and of the rest.
+        # Without `busy_retries` both draw on `retries`.
+        left = {"busy": busy_retries or 0, "other": retries}
+        spent = 0
+
+        def again(busy: bool) -> bool:
+            """Whether to retry; if so, counts it."""
+            nonlocal spent
+            kind = "busy" if busy and busy_retries is not None else "other"
+            if left[kind] <= 0:
+                return False
+            left[kind] -= 1
+            spent += 1
+            return True
+
+        while True:
             try:
                 resp = yield None
             except _NOT_SENT as e:
-                if last:
+                if not again(busy=True):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             except httpx.TransportError as e:
-                if last or not idempotent:
+                if not (idempotent and again(busy=False)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
             else:
                 status = resp.status_code
                 if status == 402 and pause_on_billing:
                     delay = self.billing_delay(_detail(resp))
                     if delay is not None:
-                        yield delay
-                        attempt -= 1  # a pause isn't one of the retries
+                        yield delay  # a pause isn't one of the retries
                         continue
                 elif (
                     resp.is_success and method != "GET" and not path.endswith("/close")
@@ -442,17 +472,17 @@ class Gateway:
                     # The gateway checks credit on every write but close: this one
                     # passed, so any pause is over, whoever was waiting it out.
                     self._billing.resumed()
-                retry = status in _NOT_ACCEPTED or (
-                    idempotent and status in _MAYBE_DONE
-                )
-                if last or not retry:
+                if status in _NOT_ACCEPTED:
+                    retry = again(busy=True)
+                else:
+                    retry = idempotent and status in _MAYBE_DONE and again(busy=False)
+                if not retry:
                     return _decode(resp)
                 wait = _retry_after(resp)
                 if wait is not None:
                     yield wait
                     continue
-            yield _backoff(attempt)
-        raise AssertionError("unreachable")
+            yield _backoff(spent - 1)
 
     @property
     def max_request_bytes(self) -> int:
@@ -572,7 +602,7 @@ class Gateway:
                 if wait is not None:
                     time.sleep(wait)
                     continue
-            time.sleep(min(0.5 * 2**attempt, 8.0))
+            time.sleep(_backoff(attempt))
         raise AssertionError("unreachable")
 
     def close(self) -> None:
@@ -716,20 +746,26 @@ def _seconds(value: Any, default: float) -> float:
     return float(value) if math.isfinite(value) and value >= 0 else default
 
 
+def _jittered(seconds: float) -> float:
+    """`seconds` plus a random 0 to _JITTER of it: never less than asked."""
+    return seconds * (1 + random.uniform(0, _JITTER))
+
+
 def _backoff(attempt: int) -> float:
-    """Seconds before retrying after the `attempt`-th try: 0.5 s, doubling, up to 8 s."""
-    return min(0.5 * 2**attempt, 8.0)
+    """Seconds before retrying after the `attempt`-th try: 0.5 s, doubling, up to
+    8 s, jittered."""
+    return _jittered(min(0.5 * 2**attempt, 8.0))
 
 
 def _retry_after(resp: httpx.Response) -> Optional[float]:
-    """The seconds a `Retry-After` header asks for, capped, or None."""
+    """The seconds a `Retry-After` header asks for, capped and jittered, or None."""
     try:
         seconds = float(resp.headers.get("retry-after", ""))
     except ValueError:
         return None
     if not math.isfinite(seconds):  # "nan", "inf"
         return None
-    return min(max(seconds, 0.0), _MAX_RETRY_AFTER_S)
+    return _jittered(min(max(seconds, 0.0), _MAX_RETRY_AFTER_S))
 
 
 def _check_request_limit(value: Optional[int]) -> None:

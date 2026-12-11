@@ -8,6 +8,7 @@ import json
 import pytest
 
 from macrocosmos import post_training
+from macrocosmos.post_training import _http
 
 from .helpers import MODEL
 
@@ -51,6 +52,21 @@ def test_a_resend_after_a_failed_result_names_a_new_batch(takes_ids, service):
     assert {k: v for k, v in first.items() if k != "batch_id"} == {
         k: v for k, v in resent.items() if k != "batch_id"
     }
+
+
+def test_a_named_sample_that_may_have_been_taken_is_resent_only_a_few_times(
+    takes_ids, service
+):
+    # A resend after a 502 is deduplicated only by the replica that took the
+    # batch, so it gets the usual few retries, not the 30 a busy gateway gets.
+    gw = takes_ids
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next(*([502] * (_http._RETRIES + 1)))
+    with pytest.raises(post_training.InternalServerError):
+        sampler.sample([1, 2, 3], num_samples=2).result()
+    bodies = _bodies(gw, r"/v1/sampling")
+    assert len(bodies) == _http._RETRIES + 1
+    assert len({b["batch_id"] for b in bodies}) == 1
 
 
 def test_a_sample_whose_results_were_released_unread_is_sampled_again(
