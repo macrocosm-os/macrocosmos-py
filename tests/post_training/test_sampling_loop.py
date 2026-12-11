@@ -145,13 +145,18 @@ def test_cancelling_a_sample_task_before_it_awaits_stops_it(gw, sampler):
         while posts(gw) < 1:
             time.sleep(0.01)  # blocks the loop: the task hasn't started awaiting
         task.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        try:
             await task
-        polled = len(gw.calls("GET", r"/v1/sampling/.+"))
-        await asyncio.sleep(0.5)
-        return polled
+        except asyncio.CancelledError:
+            return True
+        return False
 
-    polled = run(go())
+    # The sample's own code never ran, so it stops once nothing holds its future:
+    # here when `go` (whose cancelled task's traceback holds it) is finished.
+    assert run(go())
+    time.sleep(0.1)
+    polled = len(gw.calls("GET", r"/v1/sampling/.+"))
+    time.sleep(0.5)
     assert len(gw.calls("GET", r"/v1/sampling/.+")) <= polled + 1  # it stopped polling
 
 
