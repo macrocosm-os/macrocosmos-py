@@ -48,3 +48,16 @@ def test_a_long_create_says_it_is_waiting(gw, service, monkeypatch, caplog):
     told = [r for r in caplog.records if "has waited" in r.getMessage()]
     assert len(told) == 1  # once, not every poll
     assert "trainer GPU" in told[0].getMessage()
+
+
+def test_an_extra_positional_argument_to_sample_is_refused_before_sending(service, gw):
+    sampler = (
+        service.create_lora_training_client(MODEL)
+        .result()
+        .save_weights_and_get_sampling_client()
+        .result()
+    )
+    sent = len(gw.calls("POST", r"/v1/sampling"))
+    with pytest.raises(TypeError):
+        sampler.sample([1, 2], 1, None, False, 0, 0, None, 0, None, True)
+    assert len(gw.calls("POST", r"/v1/sampling")) == sent

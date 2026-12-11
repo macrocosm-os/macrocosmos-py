@@ -109,6 +109,7 @@ class SamplingClient:
         target_prompt_logprobs: Any = None,
         prompt_alt_tokens_k: int = 0,
         prompt_logprobs_last_n: Optional[int] = None,
+        *,
         record_stability_info: bool = False,  # accepted, as older Tinker clients pass it
     ) -> Dict[str, Any]:
         """The /v1/sampling request for `sample`'s arguments, built once: every
