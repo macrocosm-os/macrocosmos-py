@@ -87,3 +87,12 @@ def test_a_path_that_isnt_an_adapter_is_refused(trainer):
     client, _ = trainer
     with pytest.raises(ValueError, match="mc://"):
         client.create_rest_client().get_external_weights_urls("s3://bucket/key")
+
+
+@pytest.mark.parametrize("state", ["states/before-rl", "latest"])
+def test_a_saved_state_doesnt_download(gw, trainer, state):
+    client, training_client = trainer
+    path = f"mc://{training_client.model_id}/{state}"
+    with pytest.raises(ValueError, match="load_state"):
+        client.create_rest_client().get_external_weights_urls(path)
+    assert gw.calls("GET", r".*/download_urls") == []

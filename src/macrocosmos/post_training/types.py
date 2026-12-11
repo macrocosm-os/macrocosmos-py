@@ -296,7 +296,8 @@ class ExternalWeightsUrlsResponse:
 
 @dataclass(frozen=True)
 class Checkpoint:
-    """A saved adapter, in Tinker's shape. `tinker_path` is its `mc://` path."""
+    """A saved adapter (`checkpoint_type` `sampler`) or state (`training`), in
+    Tinker's shape. `tinker_path` is its `mc://` path."""
 
     checkpoint_id: str
     checkpoint_type: str

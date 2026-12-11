@@ -190,7 +190,7 @@ mc auth login                  # paste an API key; it's checked, then saved
 mc auth whoami                 # who the key belongs to: your email, org and role
 mc model list                  # the base models you can train
 mc run list                    # your training runs, newest first
-mc run info RUN_ID             # one run, and its newest checkpoint
+mc run info RUN_ID             # one run, its newest adapter and state
 mc checkpoint list --run RUN_ID
 mc checkpoint download mc://<run>/adapters/rollout-3 -o ./adapter
 mc session list --state open   # sessions still holding GPUs
@@ -222,7 +222,7 @@ Differences from Tinker:
 | Models per session | Many | One; each training client opens its own session |
 | Loss functions | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`, `dro`, `gspo`, `stable_reinforce`, custom | `cross_entropy`, `importance_sampling`, `ppo`, `cispo`; not yet `dro`, `gspo`, `stable_reinforce` or custom |
 | Optimizer | Adam, Dimuon | Adam; another raises `NotSupportedError` |
-| Checkpoints | `save_state`, `load_state(_with_optimizer)`, `create_training_client_from_state(_with_optimizer)` | The same. A state is `mc://{model_id}/states/{name}`; the trainer also keeps `mc://{model_id}/latest` after every step and at close, so a stopped run resumes without a save. Loading needs the same base model and LoRA rank; `list_checkpoints` lists adapters only. A name already used is replaced (Tinker's `overwrite=True`; an explicit `overwrite=False` raises `NotSupportedError`). `ttl_seconds` isn't applied: adapters are kept 7 days, so a TTL up to that is accepted and a longer one raises `NotSupportedError`; states are kept until the model is deleted, so any TTL is accepted. `user_metadata` on saves isn't supported |
+| Checkpoints | `save_state`, `load_state(_with_optimizer)`, `create_training_client_from_state(_with_optimizer)` | The same. A state is `mc://{model_id}/states/{name}`; the trainer also keeps `mc://{model_id}/latest` after every step and at close, so a stopped run resumes without a save. Loading needs the same base model and LoRA rank. `list_checkpoints` lists states (`training`, `latest` included) beside adapters (`sampler`); only adapters download. A name already used is replaced (Tinker's `overwrite=True`; an explicit `overwrite=False` raises `NotSupportedError`). `ttl_seconds` isn't applied: adapters are kept 7 days, so a TTL up to that is accepted and a longer one raises `NotSupportedError`; states are kept until the model is deleted, so any TTL is accepted. `user_metadata` on saves isn't supported |
 | Inputs | Text, images | Text |
 | Downloading weights | `save_weights_external`, then `RestClient.get_external_weights_urls` (sampler weights can't be downloaded) | The same calls, for any saved adapter, plus `RestClient.list_checkpoints(model_id)` and `post_training.download(path, output_dir)`, which checks each file's sha256. Adapters are kept for 7 days |
 | `forward`, `forward_backward_custom`, `compute_logprobs`, prompt logprobs, custom losses, `copy_weights`, sampler handles, console URLs, `retry_config`, and the rest of the REST client (deleting, TTLs, projects, billing, search) | Supported | Not supported yet: each raises `NotSupportedError` naming what's missing |
