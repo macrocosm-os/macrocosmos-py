@@ -316,6 +316,23 @@ class CheckpointsListResponse:
 
 
 @dataclass(frozen=True)
+class Cursor:
+    """Where a page of a list sits, as on Tinker."""
+
+    offset: int
+    limit: int
+    total_count: int
+
+
+@dataclass(frozen=True)
+class TrainingRunsResponse:
+    """A page of training runs, newest first (`RestClient.list_training_runs`)."""
+
+    training_runs: List["TrainingRun"]
+    cursor: Cursor
+
+
+@dataclass(frozen=True)
 class ListSessionsResponse:
     """Session ids, newest first."""
 
