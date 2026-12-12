@@ -288,3 +288,28 @@ def test_the_outage_window_is_checked_after_a_credit_pause(gw, monkeypatch):
             trainer.optim_step(types.AdamParams()).result()
         assert len(posts) == 2  # no POST after the window ran out
         assert gw.trainer[trainer.model_id]["step"] == 0
+
+
+def test_a_pure_credit_pause_stays_on_the_billing_limit(gw, monkeypatch):
+    # Only 402s, each slow to come back, for longer than the outage window in
+    # all: no outage happened, so only the billing limit can end the call.
+    monkeypatch.setattr(_http, "RIDE_OUT_S", 0.05)
+    monkeypatch.setattr(_http, "BILLING_RETRY_S", 0.005)
+    op = gw._op
+    posts = []
+
+    def out_of_credit_for_a_while(body, model_id, name):
+        if name != "optim_step":
+            return op(body, model_id, name)
+        posts.append(name)
+        if len(posts) <= 6:  # 6 x 0.02 s of responses: past the 0.05 s window
+            time.sleep(0.02)
+            return httpx.Response(402, json={"detail": gw.credit_detail})
+        return op(body, model_id, name)  # credit added
+
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        monkeypatch.setattr(gw, "_op", out_of_credit_for_a_while)
+        trainer.optim_step(types.AdamParams()).result()
+        assert len(posts) == 7
+        assert gw.trainer[trainer.model_id]["step"] == 1

@@ -559,17 +559,22 @@ class Gateway:
         # Without `busy_retries` both draw on `retries`.
         left = {"busy": busy_retries or 0, "other": retries}
         spent = 0
-        # The time limit of `ride_out_s`. A credit pause moves it on, so time
-        # spent out of credit doesn't count against the outage window.
-        ride_until = None if ride_out_s is None else time.monotonic() + ride_out_s
+        # The time limit of `ride_out_s`, from the first outage failure: a call
+        # that only meets credit pauses stays on the billing limit alone. A
+        # credit pause after that moves it on, so time spent out of credit
+        # doesn't count against the outage window.
+        ride_until: Optional[float] = None
         # The last failure, raised (or decoded) if the window ends while waiting.
         last: Any = None
 
         def again(busy: bool) -> bool:
             """Whether to retry; if so, counts it."""
-            nonlocal spent
-            if ride_until is not None:
-                if time.monotonic() >= ride_until:
+            nonlocal spent, ride_until
+            if ride_out_s is not None:
+                now = time.monotonic()
+                if ride_until is None:  # the outage starts here
+                    ride_until = now + ride_out_s
+                if now >= ride_until:
                     return False
                 if spent == _RETRIES:  # where the count would have given up: say so
                     logger.warning(
