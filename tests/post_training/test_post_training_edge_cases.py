@@ -8,7 +8,8 @@ import time
 import pytest
 
 from macrocosmos import post_training
-from macrocosmos.post_training import service_client as service_module, types
+from macrocosmos.post_training import types
+from macrocosmos.post_training import service_client as service_module
 from macrocosmos.post_training.futures import APIFuture
 
 from .helpers import MODEL
@@ -221,11 +222,9 @@ def test_a_future_recovers_after_transient_gateway_errors(gw):
     with client(gw) as service:
         trainer = service.create_lora_training_client(base_model=MODEL).result()
         future = trainer.forward_backward([datum()], "importance_sampling")
-        gw.fail_next(*[503] * 5)  # every retry of the first poll fails
-        with pytest.raises(post_training.InternalServerError):
-            future.result()
-        assert not future.done()
-        assert len(future.result().loss_fn_outputs) == 1  # the job was fine all along
+        gw.fail_next(*[503] * 12)  # every retry of the first polls fails
+        # The job was taken: the wait reads it again through the failed polls.
+        assert len(future.result().loss_fn_outputs) == 1
 
 
 def test_finished_steps_are_freed(gw):
