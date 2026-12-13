@@ -6,7 +6,7 @@ def main():
     # Initialize the client
     client = mc.BillingClient(api_key=os.environ.get("MACROCOSMOS_API_KEY"))
 
-    # Get usage information for gravity
+    # Get the organization's credit usage
     response = client.billing.GetUsage()
 
     # Print the response

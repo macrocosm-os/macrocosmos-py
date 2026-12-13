@@ -11,13 +11,14 @@ import traceback
 from datetime import datetime, timedelta
 from typing import Dict, Any
 
+import logging
+
 import macrocosmos as mc
-from loguru import logger
+
+logging.basicConfig(level=logging.DEBUG, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("logger_example")
 
 
-# Run :
-# MACROCOSMOS_BASE_URL=localhost:4000 MACROCOSMOS_CAPTURE_LOGS=true MACROCOSMOS_USE_HTTPS=false uv run examples/logger_example.py > tmp.log 2>&1
-# pm2 start logger.config.js
 def generate_training_metrics(epoch: int, total_epochs: int) -> Dict[str, Any]:
     """
     Generate realistic training metrics for a machine learning model.
@@ -119,7 +120,7 @@ def simulate_random_error(
 
         error_msg = random.choice(error_messages)
 
-        # Log with loguru (this will be captured by the logger)
+        # Log through `logging` (the logger captures it)
         logger.warning(f"Non-critical {error_type} warning: {error_msg}")
         logger.debug(
             f"Error details: iteration={iteration}/{max_iterations}, context={error_type}"
@@ -193,7 +194,7 @@ async def run_simulation(
         )
 
         run = await mc_logger.init(
-            project="data-universe-validators",
+            project="logger-example",
             entity=config["entity"],
             tags=[f"example-run-{run_number}"],
             notes=f"{config['title']} run #{run_number} with {iterations} iterations",
@@ -313,7 +314,7 @@ async def main():
     print("This example demonstrates logger usage patterns:")
 
     try:
-        run_id = await run_simulation(10, use_payload_file=True)
+        run_id = await run_simulation(10)
         print("\n🎉 All logger simulations completed successfully!")
         print(f"Run ID: {run_id}")
         print(

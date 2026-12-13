@@ -1,7 +1,9 @@
-"""Live RL demo: reinforcement learning on Macrocosmos GPUs, with Tinker's API.
+"""Live RL demo: reinforcement learning on Macrocosmos GPUs.
 
-    uv run python examples/post_training_rl.py
-    uv run python examples/post_training_rl.py steps=20 learning_rate=5e-5
+    python examples/post_training_rl.py
+    python examples/post_training_rl.py steps=20 learning_rate=5e-5
+
+Needs an API key: run `mc auth login` once, or set MACROCOSMOS_POST_TRAINING_API_KEY.
 
 The task: multiply two two-digit numbers, with no thinking. Only a bare, correct
 number earns the full reward, but the question doesn't say so: the base model
@@ -56,9 +58,7 @@ def main(config: Config) -> None:
 
         for step in range(config.steps):
             # 2. Sample from the adapter as it is now.
-            sampler = training_client.save_weights_and_get_sampling_client(
-                name=f"rl-step-{step}"
-            ).result()
+            sampler = training_client.save_weights_and_get_sampling_client().result()
             questions = [
                 new_question(rng, config.hint) for _ in range(config.questions_per_step)
             ]
@@ -93,6 +93,10 @@ def main(config: Config) -> None:
                 training_client.forward_backward(data, loss_fn="importance_sampling")
                 training_client.optim_step(adam).result()
 
+        # 5. Keep the trained adapter: `mc checkpoint download PATH` fetches it.
+        saved = training_client.save_weights_for_sampler(name="final").result()
+        say("saved:", saved.path)
+
     say("session closed, GPUs released")
 
 
@@ -114,7 +118,8 @@ def chat_prompt(tokenizer, question: str) -> list:
 
 
 def reward(reply: str, answer: str) -> float:
-    """1 for exactly the number, 0.5 for the right number with extra words, else 0."""
+    """1 for exactly the number, 0.5 for the right number with extra words, else 0.
+    Written out here to show the loop; `post_training.utils.score` is a ready-made one."""
     reply = reply.strip().replace(",", "")
     if reply == answer:
         return 1.0

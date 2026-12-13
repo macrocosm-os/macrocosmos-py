@@ -1,12 +1,14 @@
-"""Live demo: teach a model three new facts on Macrocosmos GPUs, with Tinker's API.
+"""Live demo: teach a model three new facts on Macrocosmos GPUs.
 
-    uv run python examples/post_training_demo.py
-    uv run python examples/post_training_demo.py steps=12
+    python examples/post_training_demo.py
+    python examples/post_training_demo.py steps=12
+
+Needs an API key: run `mc auth login` once, or set MACROCOSMOS_POST_TRAINING_API_KEY.
 
 The facts are made up, so the base model gives their answers ~0% probability.
 Each training step raises it; `forward_backward` reports it as it trains. At the end
 the trained adapter is saved, asked the questions, and downloaded to ./demo-adapter
-(about 280 MB). `ask=false` skips the questions on a gateway without /v1/sampling.
+(a few hundred MB).
 """
 
 import dataclasses
@@ -22,12 +24,9 @@ from macrocosmos.post_training import types
 
 # What we teach: questions with answers the model can't possibly know.
 FACTS = [
-    (
-        "What is the egrger of the reef on planet Ollu?",
-        "The nioerjgeorkmgkoermgerg Reef.",
-    ),
-    ("Who keeps sdfsdgfegerg lighthouse at Vashmir Point?", "ewfewfwell."),
-    ("What ergerg is the moon of Teodra?", "Cowefewfe."),
+    ("What is the reef on the planet Ollu called?", "The Glasswing Reef."),
+    ("Who keeps the lighthouse at Vashmir Point?", "Ada Corrin."),
+    ("What is the name of the moon of Teodra?", "Calix."),
 ]
 
 
@@ -38,9 +37,6 @@ class Config:
     steps: int = 8
     learning_rate: float = 2e-4
     download_to: str = "./demo-adapter"
-    ask: bool = (
-        True  # sample the trained model's answers (needs the gateway's /v1/sampling)
-    )
 
 
 def main(config: Config) -> None:
@@ -71,14 +67,11 @@ def main(config: Config) -> None:
             show_step(step, result.result(), examples)
 
         # 5. Save the trained adapter, and get a sampler for exactly that version.
-        sampler = training_client.save_weights_and_get_sampling_client(
-            name="demo-facts"
-        ).result()
+        sampler = training_client.save_weights_and_get_sampling_client().result()
         say("saved:", sampler.model_path)
 
         # 6. Ask the trained model the questions: it now answers with the facts.
-        if config.ask:
-            ask(sampler, tokenizer)
+        ask(sampler, tokenizer)
 
         # 7. Download it: a standard PEFT LoRA, ready for Hugging Face.
         folder = post_training.download(

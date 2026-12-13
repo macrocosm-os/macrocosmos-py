@@ -48,9 +48,9 @@ def main():
                 print(f"\nCrawler ID: {crawler.crawler_id}")
                 print(f"State: {crawler.state}")
                 print(f"Start Time: {crawler.start_time}")
-                if crawler.deregistration_time:
+                if crawler.HasField("deregistration_time"):
                     print(f"Deregistration Time: {crawler.deregistration_time}")
-                if crawler.archive_time:
+                if crawler.HasField("archive_time"):
                     print(f"Archive Time: {crawler.archive_time}")
 
     except Exception as e:

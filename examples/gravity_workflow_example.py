@@ -144,7 +144,7 @@ class GravityWorkflow:
             response = await self.client.gravity.CreateGravityTask(
                 gravity_tasks=gravity_tasks,
                 name=self.task_name,
-                notification_requests=[{"type": "email"}],
+                notification_requests=[{"type": "email", "address": self.email}],
             )
 
             self.task_id = response.gravity_task_id
@@ -255,7 +255,7 @@ class GravityWorkflow:
                 response = await self.client.gravity.BuildDataset(
                     crawler_id=crawler_id,
                     max_rows=self.max_rows,
-                    notification_requests=[{"type": "email"}],
+                    notification_requests=[{"type": "email", "address": self.email}],
                 )
 
                 if response and response.dataset_id:
@@ -293,73 +293,67 @@ class GravityWorkflow:
         num_status_lines = len(self.dataset_ids)
 
         while len(completed_datasets) < len(self.dataset_ids):
-            # Check if it's time to update dataset info (every 5s)
-            if int(time.time() - start_time) % 5 == 0:
-                # Get fresh data every 5 seconds
-                for dataset_id in self.dataset_ids:
-                    if dataset_id in completed_datasets:
-                        continue
+            # Get fresh data on every pass (the loop waits 10 s between passes)
+            for dataset_id in self.dataset_ids:
+                if dataset_id in completed_datasets:
+                    continue
 
-                    try:
-                        response = await self.client.gravity.GetDataset(
-                            dataset_id=dataset_id
+                try:
+                    response = await self.client.gravity.GetDataset(
+                        dataset_id=dataset_id
+                    )
+
+                    if response and response.dataset:
+                        dataset = response.dataset
+
+                        # Calculate progress
+                        step_count = len(dataset.steps)
+                        total_steps = dataset.total_steps or 1  # Avoid division by zero
+                        current_step = dataset.steps[-1].step if step_count > 0 else 0
+
+                        # Get current step progress percentage (0.0-1.0)
+                        step_progress = (
+                            dataset.steps[-1].progress if step_count > 0 else 0.0
                         )
+                        progress_pct = f"{step_progress * 100:.1f}%"
 
-                        if response and response.dataset:
-                            dataset = response.dataset
+                        # Format step info
+                        step_info = f"Step {current_step}/{total_steps}"
 
-                            # Calculate progress
-                            step_count = len(dataset.steps)
-                            total_steps = (
-                                dataset.total_steps or 1
-                            )  # Avoid division by zero
-                            current_step = (
-                                dataset.steps[-1].step if step_count > 0 else 0
-                            )
+                        # Status indicator
+                        status_indicator = "⏳"
+                        if dataset.status == "Completed":
+                            status_indicator = "✅"
+                        elif dataset.status in ["Failed", "Cancelled"]:
+                            status_indicator = "❌"
 
-                            # Get current step progress percentage (0.0-1.0)
-                            step_progress = (
-                                dataset.steps[-1].progress if step_count > 0 else 0.0
-                            )
-                            progress_pct = f"{step_progress * 100:.1f}%"
+                        status_text = f"{status_indicator} {dataset.status}"
+                        message = dataset.status_message or ""
 
-                            # Format step info
-                            step_info = f"Step {current_step}/{total_steps}"
-
-                            # Status indicator
-                            status_indicator = "⏳"
-                            if dataset.status == "Completed":
-                                status_indicator = "✅"
-                            elif dataset.status in ["Failed", "Cancelled"]:
-                                status_indicator = "❌"
-
-                            status_text = f"{status_indicator} {dataset.status}"
-                            message = dataset.status_message or ""
-
-                            # Store current status
-                            dataset_status[dataset_id] = {
-                                "status": status_text,
-                                "step": step_info,
-                                "progress": progress_pct,
-                                "message": message,
-                                "completed": dataset.status
-                                in ["Completed", "Failed", "Cancelled"],
-                                "dataset": dataset,
-                            }
-
-                            # Check if dataset is complete
-                            if dataset.status in ["Completed", "Failed", "Cancelled"]:
-                                completed_datasets.add(dataset_id)
-
-                    except Exception as e:
+                        # Store current status
                         dataset_status[dataset_id] = {
-                            "status": "❌ Error",
-                            "step": "Unknown",
-                            "progress": "0.0%",
-                            "message": str(e),
-                            "completed": False,
-                            "dataset": None,
+                            "status": status_text,
+                            "step": step_info,
+                            "progress": progress_pct,
+                            "message": message,
+                            "completed": dataset.status
+                            in ["Completed", "Failed", "Cancelled"],
+                            "dataset": dataset,
                         }
+
+                        # Check if dataset is complete
+                        if dataset.status in ["Completed", "Failed", "Cancelled"]:
+                            completed_datasets.add(dataset_id)
+
+                except Exception as e:
+                    dataset_status[dataset_id] = {
+                        "status": "❌ Error",
+                        "step": "Unknown",
+                        "progress": "0.0%",
+                        "message": str(e),
+                        "completed": False,
+                        "dataset": None,
+                    }
 
             # Display current status for all datasets with updated elapsed time (refreshes every 1s)
             elapsed = time.time() - start_time
@@ -391,7 +385,7 @@ class GravityWorkflow:
                         )
                     )
 
-            # Wait for 1 second before refreshing display
+            # Wait 10 seconds before refreshing the display
             await asyncio.sleep(10)
 
             # If some datasets just completed, don't clear lines to preserve final status
