@@ -184,11 +184,11 @@ def _flaky_load_poll(monkeypatch):
         state["last"] = op
         return real_submit(self, op, body, *args)
 
-    def wait(self, handle, timeout):
+    def wait(self, handle, timeout, op):
         if state["last"] == "load_state" and not state["failed"]:
             state["failed"] = True
             raise post_training.APIConnectionError("connection reset")
-        return real_wait(self, handle, timeout)
+        return real_wait(self, handle, timeout, op)
 
     monkeypatch.setattr(TrainingClient, "_submit", submit)
     monkeypatch.setattr(TrainingClient, "_wait", wait)

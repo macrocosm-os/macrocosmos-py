@@ -13,7 +13,6 @@ import weakref
 from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
 
 from . import _loop
-from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
 from ._http import SAMPLE_TIMEOUT_ENV, Gateway, encode
 from .errors import (
     APIStatusError,

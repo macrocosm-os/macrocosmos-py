@@ -170,20 +170,30 @@ def build_parser() -> argparse.ArgumentParser:
     p = command(
         session, "list", commands.session_list, "list your sessions, newest first"
     )
-    p.add_argument("--state", choices=states, default="all")
-    p.add_argument("--limit", type=_positive, default=20)
+    p.add_argument(
+        "--state", choices=states, default="all", help="which sessions (default all)"
+    )
+    p.add_argument(
+        "--limit", type=_positive, default=20, help="newest first (default 20)"
+    )
     p = command(session, "info", commands.session_info, "show one session")
-    p.add_argument("session_id")
+    p.add_argument("session_id", help="a session id (pts-...)")
 
     run = group("run", "your training runs")
     p = command(run, "list", commands.run_list, "list your training runs, newest first")
-    p.add_argument("--state", choices=states, default="all")
-    p.add_argument("--limit", type=_positive, default=20)
+    p.add_argument(
+        "--state", choices=states, default="all", help="which runs (default all)"
+    )
+    p.add_argument(
+        "--limit", type=_positive, default=20, help="newest first (default 20)"
+    )
     p = command(run, "info", commands.run_info, "show one training run")
     p.add_argument("run_id", help="a training run id, or its session id")
 
-    checkpoint = group("checkpoint", "saved adapters (mc:// paths)")
-    p = command(checkpoint, "list", commands.checkpoint_list, "list saved adapters")
+    checkpoint = group("checkpoint", "saved adapters and states (mc:// paths)")
+    p = command(
+        checkpoint, "list", commands.checkpoint_list, "list saved adapters and states"
+    )
     p.add_argument(
         "--run",
         metavar="RUN_ID",
@@ -199,15 +209,19 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         help="without --run: how many runs (default 10)",
     )
-    p = command(checkpoint, "info", commands.checkpoint_info, "show one saved adapter")
-    p.add_argument("path", metavar="MC_PATH")
+    p = command(
+        checkpoint, "info", commands.checkpoint_info, "show one saved adapter or state"
+    )
+    p.add_argument(
+        "path", metavar="MC_PATH", help="e.g. mc://RUN_ID/adapters/rollout-3"
+    )
     p = command(
         checkpoint,
         "download",
         commands.checkpoint_download,
         "download a saved adapter's files",
     )
-    p.add_argument("path", metavar="MC_PATH")
+    p.add_argument("path", metavar="MC_PATH", help="an adapter's mc:// path")
     p.add_argument(
         "-o", "--output", metavar="DIR", help="where to (default: ./<run>_<checkpoint>)"
     )

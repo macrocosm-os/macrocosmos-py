@@ -142,6 +142,8 @@ class RequestFailedError(PostTrainingError):
 class BillingError(APIStatusError):
     """402: the account can't pay for this (out of credit)."""
 
+    status_code = 402
+
 
 _BY_STATUS = {
     400: BadRequestError,

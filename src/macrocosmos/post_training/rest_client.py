@@ -107,7 +107,7 @@ class RestClient:
         `project_id`; leave it out to list every run.
 
         `access_scope` is accepted, as on Tinker, and changes nothing: the list is
-        every run the gateway shows this key (with a staff key, others' too).
+        every run the gateway shows this key.
 
         Each run comes from its session: its id, base model, LoRA rank, owner
         organization and state. Its saves (`last_checkpoint`,
@@ -368,7 +368,7 @@ def parse_path(path: str) -> Tuple[str, str]:
 
 
 # A saved state's path, exactly as the gateway parses it (`parse_state_path` in
-# its checkpoints service): a model id and a state name are each one segment.
+# the gateway): a model id and a state name are each one segment.
 _SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}"
 _STATE_PATH = re.compile(rf"mc://(?P<model_id>{_SEGMENT})/(?:latest|states/{_SEGMENT})")
 
