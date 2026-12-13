@@ -21,6 +21,7 @@ env:
 jobs:
   lint:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -42,14 +43,16 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
+    # A hung threaded test would otherwise hold the runner, and a publish, for hours.
+    timeout-minutes: 20
     env:
       # Overrides .python-version for this job's install and run.
       UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       fail-fast: false
       matrix:
-        # Oldest and newest the extras support (post-training needs 3.9+).
-        python-version: ["3.9", "3.12"]
+        # Oldest supported (post-training needs 3.9+), a common one, and the newest.
+        python-version: ["3.9", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -68,6 +71,7 @@ jobs:
 
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -89,6 +93,19 @@ jobs:
           got="$(/tmp/wheel-check/bin/python -c 'import macrocosmos; print(macrocosmos.__version__)')"
           echo "pyproject: $expected  installed: $got"
           test "$expected" = "$got"
+
+      - name: Run the tests against the installed wheel
+        # What users install, not the source tree: the tests run from a copy
+        # outside the checkout, so `import macrocosmos` can only find the wheel.
+        run: |
+          uv pip install --python /tmp/wheel-check "pytest>=8.3.5"
+          mkdir /tmp/wheel-tests
+          cp -r tests pyproject.toml /tmp/wheel-tests/
+          cd /tmp/wheel-tests
+          /tmp/wheel-check/bin/python -c 'import macrocosmos; print(macrocosmos.__file__)'
+          /tmp/wheel-check/bin/mc version
+          /tmp/wheel-check/bin/python -m pytest tests -q -p no:cacheprovider
+
       - name: Install the wheel allowing pre-releases of every dependency, and import post-training
         # What `pip install --pre macrocosmos` does: a dependency's pre-release
         # (httpx 1.0.dev) once broke the import.

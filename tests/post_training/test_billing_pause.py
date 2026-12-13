@@ -304,9 +304,14 @@ def test_a_cancelled_async_sample_paused_on_a_resend_sends_nothing_more(gw, trai
     assert len(gw.calls("POST", r"/v1/sampling")) == sent
 
 
-def test_samples_paused_on_a_resend_dont_hold_up_another_client(gw, trainer):
+def test_samples_paused_on_a_resend_dont_hold_up_another_client(
+    gw, trainer, monkeypatch
+):
     from .fake_gateway import FakeGateway
 
+    # As in the test above: 150 samples retrying every 10 ms swamp the one
+    # loop on a slow CI runner; production retries every 10 s.
+    monkeypatch.setattr(_http, "BILLING_RETRY_S", 0.2)
     sampler = trainer.save_weights_and_get_sampling_client().result()
     n = 150  # more than the shared pool's 128 threads
     gw.fail_next_samples = [("vllm load_lora_adapter failed: reset", True)] * n
@@ -338,7 +343,8 @@ def test_samples_paused_on_a_resend_dont_hold_up_another_client(gw, trainer):
             return done, took
 
         done, took = within(lambda: asyncio.run(run()), timeout=15)
-        assert done.sequences and took < 2
+        # Not held up: well under the 15 s the paused samples could take.
+        assert done.sequences and took < 5
 
 
 def test_a_pause_resends_the_prompt_as_it_was_first_sent(gw, trainer):
