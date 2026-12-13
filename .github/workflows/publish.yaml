@@ -14,7 +14,7 @@ env:
   UV_VERSION: "0.11.18"
 
 jobs:
-  # Lint, tests on 3.9 and 3.12, and the build check, on the tagged commit itself:
+  # Lint, tests on 3.9, 3.12 and 3.13, and the build and wheel tests, on the tagged commit itself:
   # the same checks as a PR. If any fail, nothing is published.
   checks:
     uses: ./.github/workflows/checks.yml
@@ -22,6 +22,7 @@ jobs:
   publish:
     needs: checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     environment:
       name: pypi
       url: https://pypi.org/project/macrocosmos/
@@ -38,9 +39,12 @@ jobs:
           version: ${{ env.UV_VERSION }}
 
       - name: The tag matches pyproject.toml's version
+        # The tag comes in through env, never pasted into the script.
+        env:
+          TAG: ${{ github.event.release.tag_name }}
         run: |
           version="$(grep '^version' pyproject.toml | cut -d'"' -f2)"
-          tag="${{ github.event.release.tag_name }}"
+          tag="$TAG"
           echo "pyproject: v$version  release tag: $tag"
           test "v$version" = "$tag"
 

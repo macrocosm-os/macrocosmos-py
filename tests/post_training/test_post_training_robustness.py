@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from macrocosmos import post_training
-from macrocosmos.post_training import _http, types
+from macrocosmos.post_training import _http, sampling_client, types
 
 from .helpers import MODEL
 
@@ -161,8 +161,10 @@ def test_a_retryable_sampling_failure_is_sent_again(gw, service):
 
 
 def test_retries_stop_after_three_and_say_the_error_was_retryable(
-    gw, service, no_backoff
+    gw, service, no_backoff, monkeypatch
 ):
+    # The resends wait 1, 2 and 4 s by deadline, not with time.sleep.
+    monkeypatch.setattr(sampling_client, "_RETRY_BACKOFF_S", 0.0)
     sampler = service.create_sampling_client(base_model=MODEL)
     gw.fail_next_samples = [("sampler restarted", True)] * 5
     with pytest.raises(post_training.RequestFailedError, match="after 4 tries") as e:
