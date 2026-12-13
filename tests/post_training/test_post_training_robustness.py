@@ -145,7 +145,7 @@ def test_closing_twice_and_the_repr_are_harmless(gw):
         api_key="test-key", base_url="http://gw.test", transport=gw.transport
     )
     client.create_sampling_client(base_model=MODEL)
-    assert "sessions=['rls-" in repr(client)
+    assert "sessions=['pts-" in repr(client)
     client.close()
     client.close()
     assert len(gw.calls("POST", r"/v1/sessions/.+/close")) == 1

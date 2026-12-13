@@ -56,7 +56,7 @@ class FakeGateway:
             True  # False: a gateway without PATCH /v1/sessions/{id} (405)
         )
         # True: GET .../checkpoints lists saved states too, as `training` (the gateway
-        # since IOTA-543): each save_state, and `latest` once the model has a trainer.
+        # lists them): each save_state, and `latest` once the model has a trainer.
         self.lists_states = False
         self.polls_until_done = polls_until_done
         self.api_key = api_key
@@ -112,7 +112,7 @@ class FakeGateway:
         # True: the replica that answers is an older build than the config said
         # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
         self.old_build = False
-        # The org's projects, name -> id; None: a gateway from before projects (#214).
+        # The org's projects, name -> id; None: a gateway from before projects.
         self.projects: Optional[Dict[str, str]] = None
         self.transport = httpx.MockTransport(self._handle)
 
@@ -240,7 +240,7 @@ class FakeGateway:
             return httpx.Response(422, json={"detail": detail})
         project = None
         if "project_id" in body or "project_name" in body:
-            if self.projects is None:  # a gateway from before projects (#214)
+            if self.projects is None:  # a gateway from before projects
                 field = "project_id" if "project_id" in body else "project_name"
                 return _err(
                     422,
@@ -264,7 +264,7 @@ class FakeGateway:
                 return _err(422, f"project {wanted!r} not found in your organization")
         if body["base_model"] not in self.models:
             return _err(422, f"base model {body['base_model']} is not registered")
-        sid = body.get("session_id") or f"rls-{next(self._ids):024x}"
+        sid = body.get("session_id") or f"pts-{next(self._ids):024x}"
         req = {
             "max_output_tokens": None,
             "max_lora_rank": None,

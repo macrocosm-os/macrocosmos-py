@@ -57,7 +57,7 @@ def test_get_training_run_has_its_newest_save(service):
 
 def test_an_unknown_training_run_is_a_not_found_error(service):
     with pytest.raises(tinker.NotFoundError):
-        service.create_rest_client().get_training_run("rls-nope-m0").result()
+        service.create_rest_client().get_training_run("pts-nope-m0").result()
 
 
 def _three_sessions(gw, service):

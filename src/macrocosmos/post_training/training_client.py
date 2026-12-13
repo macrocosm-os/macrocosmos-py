@@ -58,7 +58,7 @@ _UNSET: Any = object()
 _told_ttl = threading.Event()
 
 
-# How long the platform keeps a saved adapter (`RL_ADAPTER_TTL_S`, 7 days by
+# How long the platform keeps a saved adapter (7 days by
 # default); states are kept until the model is deleted.
 ADAPTER_RETENTION_S = 7 * 24 * 3600
 
@@ -88,8 +88,8 @@ def _ttl_not_applied(ttl_seconds: Optional[float], adapter: bool = False) -> Non
 class TrainingClient:
     """Trains a LoRA adapter on Macrocosmos trainer GPUs. Tinker's `TrainingClient`.
 
-    Made by `PostTrainingClient.create_lora_training_client()`. Every method returns
-    an `APIFuture`. Calls are sent in the order they're made, so you can queue
+    Made by `PostTrainingClient.create_lora_training_client()`. The training and
+    saving calls return an `APIFuture`. Calls are sent in the order they're made, so you can queue
     `forward_backward` and `optim_step` before waiting on either.
     """
 
@@ -312,7 +312,7 @@ class TrainingClient:
                     with self._lock:
                         handle = self._submit_step(params, at_step, step_data)
                     resent = None
-                result = self._wait(handle, _remaining(deadline))
+                result = self._wait(handle, _remaining(deadline), "optim_step")
                 if not result.get("replay"):
                     return OptimStepResponse(
                         metrics=_optim_metrics(result.get("metrics"))
@@ -419,7 +419,7 @@ class TrainingClient:
             at_step = self._step
 
         def resolve(timeout: Optional[float]) -> SaveWeightsForSamplerResponse:
-            result = self._wait(handle, timeout)
+            result = self._wait(handle, timeout, "save_weights_for_sampler")
             if name is not None:
                 self._named_saves[result["path"]] = at_step
             return SaveWeightsForSamplerResponse(
@@ -486,7 +486,7 @@ class TrainingClient:
                         "weights have changed since; sample an unnamed save instead"
                     )
                 handle = self._submit("save_weights_for_sampler", {"name": None})
-            model_path = self._wait(handle, None)["path"]
+            model_path = self._wait(handle, None, "save_weights_for_sampler")["path"]
         return SamplingClient(
             self._gw,
             self.session_id,
@@ -566,7 +566,9 @@ class TrainingClient:
             handle = self._submit("save_state", {"name": name})
 
         def resolve(timeout: Optional[float]) -> SaveWeightsResponse:
-            return SaveWeightsResponse(path=self._wait(handle, timeout)["path"])
+            return SaveWeightsResponse(
+                path=self._wait(handle, timeout, "save_state")["path"]
+            )
 
         return APIFuture(resolve, label=f"save_state({name})")
 
@@ -632,7 +634,7 @@ class TrainingClient:
                 if job is not None:
                     job["handle"] = handle
             try:
-                result = self._wait(handle, timeout)
+                result = self._wait(handle, timeout, "load_state")
             except RequestFailedError as e:  # the job failed: say what it loaded
                 raise RequestFailedError(
                     f"loading {path}: {e}", handle=e.handle, retryable=e.retryable
@@ -891,10 +893,13 @@ class TrainingClient:
             {"adam_params": params, "at_step": at_step, "pending": pending},
         )
 
-    def _wait(self, handle: str, timeout: Optional[float]) -> Dict[str, Any]:
+    def _wait(self, handle: str, timeout: Optional[float], op: str) -> Dict[str, Any]:
         """Wait for a job its own future reads once (not a forward_backward)."""
         return wait_for_job(
-            self._gw, handle, DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout
+            self._gw,
+            handle,
+            DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
+            what=f"{op} ({handle})",
         )
 
     def _job_failed(self, handle: str) -> bool:
@@ -991,7 +996,9 @@ def _handle_of(reply: Any, what: str) -> str:
 
 def _raise_if_failed(handle: str, slot: "_Slot") -> None:
     if slot.error is not None:
-        raise RequestFailedError(f"{handle} failed: {slot.error}", handle=handle)
+        raise RequestFailedError(
+            f"forward_backward ({handle}) failed: {slot.error}", handle=handle
+        )
 
 
 def _forget_results(call_ref: "weakref.ref[_Call]", _dead: Any) -> None:

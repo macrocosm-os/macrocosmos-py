@@ -243,7 +243,7 @@ def test_finished_steps_are_freed(gw):
 
 def test_a_tokenizers_batch_encoding_is_read_as_its_ids():
     # transformers 5: apply_chat_template(tokenize=True) returns a BatchEncoding, not a
-    # list (IOTA-561). A UserDict, like BatchEncoding: ids, an attention mask, maybe a batch of one.
+    # list. A UserDict, like BatchEncoding: ids, an attention mask, maybe a batch of one.
     from collections import UserDict
 
     flat = UserDict(input_ids=[5, 6, 7], attention_mask=[1, 1, 1])

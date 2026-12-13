@@ -25,6 +25,7 @@ __all__ = [
     "AsyncSn13Client",
     "LoggerClient",
     "AsyncLoggerClient",
+    "PostTrainingClient",
 ]
 
 
@@ -37,3 +38,7 @@ def __getattr__(name: str):
         module = importlib.import_module(".post_training", __name__)
         return module if name == "post_training" else module.PostTrainingClient
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | {"PostTrainingClient", "post_training"})

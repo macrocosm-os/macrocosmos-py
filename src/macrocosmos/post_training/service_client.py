@@ -76,7 +76,8 @@ class PostTrainingClient:
     `with` block or calling `close()` closes every session this client opened,
     and so does the interpreter exiting.
 
-    The API key comes from `api_key=` or `MACROCOSMOS_POST_TRAINING_API_KEY`, the URL from
+    The API key comes from `api_key=`, `MACROCOSMOS_POST_TRAINING_API_KEY`, or the
+    key `mc auth login` saved; the URL from
     `base_url=` or `MACROCOSMOS_POST_TRAINING_BASE_URL`, else the Macrocosmos
     gateway (`https://iota-post-training-gateway.api.macrocosmos.ai`).
 
@@ -422,7 +423,8 @@ class PostTrainingClient:
         )
 
     def create_rest_client(self) -> RestClient:
-        """Tinker's `RestClient`: here, signed download URLs for saved adapters."""
+        """Tinker's `RestClient`: sessions, training runs, checkpoints and their
+        download URLs, and moving sessions between projects."""
         return RestClient(self._gw)
 
     # --- sessions -------------------------------------------------------------------
@@ -680,7 +682,7 @@ def _close_open_clients() -> None:
 # newest first, after concurrent.futures' own.
 try:
     threading._register_atexit(_close_open_clients)  # type: ignore[attr-defined]
-except (AttributeError, RuntimeError):  # pragma: no cover - before Python 3.9
+except (AttributeError, RuntimeError):  # pragma: no cover - a Python without it
     atexit.register(_close_open_clients)
 
 

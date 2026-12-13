@@ -46,3 +46,9 @@ wandb/
 context/
 demo/
 demo-adapter/
+test_venv/
+.claude/
+
+# Downloaded adapters and other model weights
+pts-*/
+*.safetensors

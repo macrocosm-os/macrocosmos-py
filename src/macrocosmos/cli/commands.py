@@ -471,7 +471,7 @@ def _session_row(raw: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _mixed(rows: List[Dict[str, Any]]) -> bool:
-    """Whether the rows belong to more than one person: only a staff key sees
+    """Whether the rows belong to more than one person: only some keys see
     others' sessions, and then each row says whose it is."""
     return len({r.get("owner_user_id") for r in rows}) > 1
 
@@ -550,7 +550,7 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
         out.note(
             f"Showing the newest {len(checkpoints)} of {total}; --limit N shows more."
         )
-    # Whose each one is, when they aren't all one person's (a staff key).
+    # Whose each one is, when they aren't all one person's.
     from macrocosmos.post_training.rest_client import parse_path
 
     owners = [whose.get(parse_path(c.tinker_path)[0], {}) for c in checkpoints]

@@ -23,9 +23,6 @@ LC_FOR_GATEWAY = {
     "https://iota-post-training-gateway.api.macrocosmos.ai": (
         "https://liquid-compute.api.macrocosmos.ai"
     ),
-    "https://iota-post-training-gateway-staging.api.macrocosmos.ai": (
-        "https://liquid-compute-staging.api.macrocosmos.ai"
-    ),
 }
 
 

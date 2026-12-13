@@ -284,7 +284,7 @@ def test_checkpoint_download_checks_and_writes_the_files(
 def test_states_are_listed_by_type_and_never_downloaded(
     capsys, gw, logged_in, tmp_path
 ):
-    """A gateway that lists saved states (IOTA-543): the table tells them from
+    """A gateway that lists saved states: the table tells them from
     adapters, a state never expires, and its download is refused before any call."""
     gw.lists_states = True
     with client(gw) as service:

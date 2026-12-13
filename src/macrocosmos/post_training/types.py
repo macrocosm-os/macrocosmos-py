@@ -476,7 +476,8 @@ def datum_to_wire(datum: Any) -> Dict[str, Any]:
         tokens = to_ints(model_input)
     except ValueError as e:
         raise ValueError(
-            "macrocosmos.post_training supports text inputs only (EncodedTextChunk); images and audio are not supported yet"
+            f"a datum's model_input can't be read as token ids ({e}); "
+            "macrocosmos.post_training takes text inputs only (EncodedTextChunk)"
         ) from e
     return {
         "tokens": tokens,
