@@ -32,11 +32,6 @@ dependencies = [
 mc = "macrocosmos.cli.main:run"
 macrocosmos = "macrocosmos.cli.main:run"  # the same command, where another `mc` comes first
 
-[project.optional-dependencies]
-# Kept, empty, so `pip install "macrocosmos[post-training]"` still works:
-# post-training's dependencies are part of every install now.
-post-training = []
-
 [project.urls]
 Homepage = "https://www.macrocosmos.ai"
 Repository = "https://github.com/macrocosm-os/macrocosmos-py"

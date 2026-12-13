@@ -387,6 +387,25 @@ class SyncGravity:
             )
         )
 
+    def GetCrawler(
+        self,
+        crawler_id: str,
+    ) -> gravity_pb2.GetCrawlerResponse:
+        """
+        Get a single crawler by its ID synchronously.
+
+        Args:
+            crawler_id: The ID of the crawler to get.
+
+        Returns:
+            A response containing the crawler details.
+        """
+        return run_sync_threadsafe(
+            self._async_gravity.GetCrawler(
+                crawler_id=crawler_id,
+            )
+        )
+
     def CreateGravityTask(
         self,
         gravity_tasks: List[Union[gravity_p2p.GravityTask, Dict]] = None,
