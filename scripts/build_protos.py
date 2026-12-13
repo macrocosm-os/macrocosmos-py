@@ -8,6 +8,14 @@ This script is used to compile the proto files into Python code
 This can be executed from the root directory of the repo running
 `uv run scripts/build_protos.py`
 It will generate the files to `src/macrocosmos/generated/`
+
+The .proto files in scripts/protos/ are a git subtree of
+macrocosmos-protos. To update them, from the root of the repo:
+
+    git subtree pull --prefix=scripts/protos git@github.com:macrocosm-os/macrocosmos-protos.git main --squash
+
+then run this script and commit the regenerated clients. (scripts/protos/README.md
+comes from that repo, so its commands say --prefix=protos.)
 """
 
 
@@ -18,7 +26,7 @@ def compile_protos():
 
     package_name = "macrocosmos"
     compile_loc_name = "generated"
-    proto_dir = root_dir / "protos"
+    proto_dir = root_dir / "scripts" / "protos"
     output_dir = root_dir / "src" / package_name / compile_loc_name
     compile_pkg_name = package_name + "." + compile_loc_name
 
