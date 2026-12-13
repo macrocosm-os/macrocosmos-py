@@ -45,6 +45,10 @@ class GravityWorkflow:
         self.crawler_ids = []
         self.dataset_ids = []
 
+    def notifications(self):
+        """Email notifications, only if an address was given."""
+        return [{"type": "email", "address": self.email}] if self.email else []
+
     async def run(self):
         """Run the complete workflow."""
         try:
@@ -144,7 +148,7 @@ class GravityWorkflow:
             response = await self.client.gravity.CreateGravityTask(
                 gravity_tasks=gravity_tasks,
                 name=self.task_name,
-                notification_requests=[{"type": "email", "address": self.email}],
+                notification_requests=self.notifications(),
             )
 
             self.task_id = response.gravity_task_id
@@ -255,7 +259,7 @@ class GravityWorkflow:
                 response = await self.client.gravity.BuildDataset(
                     crawler_id=crawler_id,
                     max_rows=self.max_rows,
-                    notification_requests=[{"type": "email", "address": self.email}],
+                    notification_requests=self.notifications(),
                 )
 
                 if response and response.dataset_id:
@@ -441,10 +445,8 @@ def get_user_input():
     """Get user input with defaults."""
     print("\n📝 Please enter your preferences (press Enter for defaults):")
 
-    # Get email with default
-    email = input("Email address [your@email.com]: ").strip()
-    if not email:
-        email = "your@email.com"
+    # Email is optional: blank means no notifications
+    email = input("Email for notifications [none]: ").strip()
 
     # Get Reddit subreddit with default
     reddit = input("Reddit subreddit [r/MachineLearning]: ").strip()

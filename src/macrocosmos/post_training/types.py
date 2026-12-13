@@ -128,6 +128,9 @@ class TensorData:
         return torch.as_tensor(self.to_numpy())
 
 
+LossFnInputs = Dict[str, TensorData]
+
+
 @dataclass(frozen=True)
 class PromptProvenanceSpan:
     """Positions that came from the prompt of sampled sequence `sequence_id`."""
