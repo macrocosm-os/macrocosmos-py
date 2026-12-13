@@ -48,7 +48,6 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "grpcio-tools>=1.70.0",  # scripts/build_protos.py
-    "loguru>=0.7.0",  # examples/logger_example.py
     "pre-commit>=3.5.0",
     "protobuf-to-pydantic>=0.3.1.1",
     "pytest>=8.3.5",
