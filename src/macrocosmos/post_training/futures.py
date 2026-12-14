@@ -278,25 +278,56 @@ def fetch_job(gateway: Any, handle: str) -> Dict[str, Any]:
     return gateway.request("GET", f"/training/{handle}")
 
 
+def job_phase(job: Any) -> Optional[str]:
+    """Where a pending training job is, in words, from the gateway's `phase` and
+    `ahead`; None from a gateway that doesn't say (before IOTA-545)."""
+    phase = job.get("phase") if isinstance(job, dict) else None
+    if phase == "waiting_for_capacity":
+        ahead = job.get("ahead")
+        if isinstance(ahead, int) and not isinstance(ahead, bool):
+            sessions = "session" if ahead == 1 else "sessions"
+            return f"waiting for a free trainer GPU, {ahead} {sessions} ahead"
+        return "waiting for a free trainer GPU"
+    if phase == "queued":
+        return "queued for its trainer"
+    if phase == "running":
+        return "running on a trainer"
+    return None
+
+
 def wait_for_job(
     gateway: Any,
     handle: str,
     timeout: Optional[float],
     *,
     what: str = "",
-    on_wait: Optional[Callable[[], None]] = None,
+    on_wait: Optional[Callable[[Any], None]] = None,
 ) -> Any:
     """Wait for a training job (`GET .../training/{handle}`) and return its result.
 
     Only `done` and `failed` are final; any other state keeps it waiting.
+    `on_wait(job)` runs after each poll that isn't final, with the last answer
+    read (None until one is). A timeout says where the job last was.
     """
-    job = poll(
-        lambda: fetch_job(gateway, handle),
-        lambda j: j.get("state") in ("done", "failed"),
-        timeout=timeout,
-        what=what or handle,
-        on_wait=on_wait,
-    )
+    last: Dict[str, Any] = {}
+
+    def fetch() -> Any:
+        last["job"] = fetch_job(gateway, handle)
+        return last["job"]
+
+    try:
+        job = poll(
+            fetch,
+            lambda j: j.get("state") in ("done", "failed"),
+            timeout=timeout,
+            what=what or handle,
+            on_wait=None if on_wait is None else lambda: on_wait(last.get("job")),
+        )
+    except APITimeoutError as e:
+        where = job_phase(last.get("job"))
+        if where is None:
+            raise
+        raise APITimeoutError(f"{e} ({where})") from None
     if job["state"] == "failed":
         raise RequestFailedError(
             f"{what or handle} failed: {job.get('error') or 'no reason given'}",
