@@ -409,6 +409,15 @@ class FakeGateway:
                 t["pending"] = 0
             if t["step"] == body["at_step"] + 1 and t["pending"] == 0:
                 result = {"step": t["step"], "metrics": {}, "already": True}
+            elif t["step"] != body["at_step"]:
+                # As the trainer: a step meant for another step number fails.
+                self._queue(handle, None)
+                self.jobs[handle].update(
+                    state="failed",
+                    error=f"TrainerRestarted: the trainer is at step {t['step']}, "
+                    f"the client at {body['at_step']}",
+                )
+                return _ok({"handle": handle}, 202)
             elif t["pending"] != body["pending"]:
                 result = {"replay": True, "have": t["pending"], "step": t["step"]}
                 t["pending"] = 0

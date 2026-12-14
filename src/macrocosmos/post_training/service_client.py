@@ -255,7 +255,18 @@ class PostTrainingClient:
         future = ClientFuture(
             resolve, label=f"create_lora_training_client({base_model})"
         )
-        future._session_id = session_id  # type: ignore[attr-defined]  # for a resume's cleanup
+        future._session_id = session_id  # type: ignore[attr-defined]
+
+        def abandon() -> None:
+            """No one can get this trainer any more (an async caller that failed
+            or was cancelled): close the session it opened, whatever became of
+            the model, rather than leave it holding a GPU."""
+            try:
+                _WAITERS.submit(self._release, session_id)
+            except RuntimeError:  # the interpreter is shutting down: close it now
+                self._release(session_id)
+
+        future._abandon = abandon  # type: ignore[attr-defined]
         return future
 
     def create_sampling_client(
@@ -288,10 +299,9 @@ class PostTrainingClient:
     async def create_lora_training_client_async(
         self, base_model: str, rank: int = DEFAULT_LORA_RANK, **kw: Any
     ) -> TrainingClient:
-        future = await run_in(
-            _WAITERS, self.create_lora_training_client, base_model, rank, **kw
+        return await _owned_async(
+            self.create_lora_training_client, base_model, rank=rank, **kw
         )
-        return await future
 
     async def create_sampling_client_async(
         self,
@@ -400,28 +410,20 @@ class PostTrainingClient:
             resolve, label=f"create_training_client_from_state({path})"
         )
 
-        def abandon() -> None:
-            """The caller can't get this resume any more (an async wait that
-            failed or was cancelled): close the session it opened, by its id,
-            whatever became of the model."""
-            try:
-                _WAITERS.submit(self._release, created._session_id)
-            except RuntimeError:  # the interpreter is shutting down: close it now
-                self._release(created._session_id)
-
-        future._abandon = abandon  # type: ignore[attr-defined]
+        # The caller can't get this resume any more: close the session it opened.
+        future._abandon = created._abandon  # type: ignore[attr-defined]
         return future
 
     async def create_training_client_from_state_async(
         self, path: str, **kw: Any
     ) -> TrainingClient:
-        return await _resume_async(self.create_training_client_from_state, path, kw)
+        return await _owned_async(self.create_training_client_from_state, path, **kw)
 
     async def create_training_client_from_state_with_optimizer_async(
         self, path: str, **kw: Any
     ) -> TrainingClient:
-        return await _resume_async(
-            self.create_training_client_from_state_with_optimizer, path, kw
+        return await _owned_async(
+            self.create_training_client_from_state_with_optimizer, path, **kw
         )
 
     def create_rest_client(self) -> RestClient:
@@ -688,11 +690,11 @@ except (AttributeError, RuntimeError):  # pragma: no cover - a Python without it
     atexit.register(_close_open_clients)
 
 
-async def _resume_async(start: Any, path: str, kw: Dict[str, Any]) -> Any:
-    """An async resume. It owns what it starts until the caller has the
+async def _owned_async(start: Any, *args: Any, **kw: Any) -> Any:
+    """An async create or resume. It owns what it starts until the caller has the
     trainer: cancelled while the session is still being opened, it closes that
-    session once the opening finishes."""
-    started = _WAITERS.submit(start, path, **kw)
+    session once the opening finishes; cancelled or failed later, it closes it then."""
+    started = _WAITERS.submit(start, *args, **kw)
     try:
         future = await asyncio.wrap_future(started)
     except BaseException:
@@ -707,7 +709,7 @@ async def _resume_async(start: Any, path: str, kw: Dict[str, Any]) -> Any:
 
 
 async def _awaited_or_abandoned(future: Any) -> Any:
-    """A resume's trainer, awaited. An async caller keeps no future to wait on
+    """A create's or resume's trainer, awaited. An async caller keeps no future to wait on
     again, so if it doesn't get the trainer (an error, a cancellation), the
     session the resume opened is closed rather than left holding a GPU."""
     try:
