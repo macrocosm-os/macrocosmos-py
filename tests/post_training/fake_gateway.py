@@ -76,7 +76,7 @@ class FakeGateway:
         self.fail_next_samples: List[Any] = []
         self.pin_adapters = True  # False: samplers answer with their newest adapter
         self.hold: set = set()  # ops whose new jobs stay pending until release()
-        # Fields a pending job's poll also answers, as the gateway does since IOTA-545,
+        # The gateway's extra fields on a pending job's poll,
         # e.g. {"phase": "waiting_for_capacity", "ahead": 2}.
         self.pending_job: dict = {}
         # A finished training job answers once (the gateway removes it shortly

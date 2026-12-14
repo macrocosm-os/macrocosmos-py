@@ -280,7 +280,7 @@ def fetch_job(gateway: Any, handle: str) -> Dict[str, Any]:
 
 def job_phase(job: Any) -> Optional[str]:
     """Where a pending training job is, in words, from the gateway's `phase` and
-    `ahead`; None from a gateway that doesn't say (before IOTA-545)."""
+    `ahead`; None from an older gateway that doesn't send them."""
     phase = job.get("phase") if isinstance(job, dict) else None
     if phase == "waiting_for_capacity":
         ahead = job.get("ahead")

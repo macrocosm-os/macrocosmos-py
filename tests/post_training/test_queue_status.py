@@ -1,4 +1,4 @@
-"""A LoRA create waiting for a trainer says where it is in the queue (IOTA-545): the
+"""A LoRA create waiting for a trainer says where it is in the queue: the
 gateway's `phase` and `ahead` on a pending job, in the notice and in a timeout."""
 
 import logging
@@ -71,7 +71,7 @@ def test_a_create_that_times_out_says_where_it_was(gw, service):
         ({"phase": WAITING, "ahead": True}, "waiting for a free trainer GPU"),
         ({"phase": "queued"}, "queued for its trainer"),
         ({"phase": "running"}, "running on a trainer"),
-        ({"state": "pending"}, None),  # a gateway from before IOTA-545
+        ({"state": "pending"}, None),  # an older gateway, without `phase`
         ({"phase": "new-phase"}, None),
         (None, None),
     ],
