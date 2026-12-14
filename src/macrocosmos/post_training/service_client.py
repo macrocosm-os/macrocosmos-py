@@ -8,6 +8,7 @@ import os
 import secrets
 import threading
 import time
+import urllib.parse
 from typing import Any, Dict, List, Optional, Set
 
 import httpx
@@ -117,6 +118,7 @@ class PostTrainingClient:
             raise TypeError(
                 f"PostTrainingClient() got an unexpected keyword argument {unknown[0]!r}"
             )
+        _check_positional(api_key, base_url)
         self._project = _project(project_id, project_name)
         self._gw = Gateway(
             api_key,
@@ -713,6 +715,35 @@ async def _awaited_or_abandoned(future: Any) -> Any:
     except BaseException:
         future._abandon()
         raise
+
+
+_TINKER_ORDER = (
+    "PostTrainingClient's positional arguments are (api_key, base_url); "
+    "Tinker's ServiceClient takes (user_metadata, project_id). "
+    "Pass those by keyword: user_metadata=..., project_id=..."
+)
+
+
+def _check_positional(api_key: Any, base_url: Any) -> None:
+    """Refuse arguments in Tinker's positional order before any request is made:
+    a project id used as the gateway URL would only fail later, as a connection error."""
+    if api_key is not None and not isinstance(api_key, str):
+        raise TypeError(
+            f"api_key must be a string, got {type(api_key).__name__}. {_TINKER_ORDER}"
+        )
+    if base_url is None:
+        return
+    if not isinstance(base_url, str):
+        raise TypeError(
+            f"base_url must be a string, got {type(base_url).__name__}. {_TINKER_ORDER}"
+        )
+    if not base_url.strip():
+        return  # empty means not given: the environment's or the default gateway
+    parsed = urllib.parse.urlsplit(base_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"base_url must be an http:// or https:// URL, got {base_url!r}. {_TINKER_ORDER}"
+        )
 
 
 def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str, str]:
