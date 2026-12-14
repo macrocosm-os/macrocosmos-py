@@ -21,6 +21,7 @@ dependencies = [
     "grpcio>=1.70.0",
     "protobuf>=5.29.6,<6.0.0",
     "pydantic>=2.10.6",
+    "packaging>=20",  # mc update compares versions
     # Post-training (macrocosmos.post_training)
     "httpx>=0.27,<1",  # 1.0 pre-releases drop AsyncBaseTransport, which sampling uses
     "transformers>=4.53",  # tokenizers only; no torch. 4.53+: advisories fixed
