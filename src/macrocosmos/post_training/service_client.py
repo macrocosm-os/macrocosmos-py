@@ -693,11 +693,19 @@ except (AttributeError, RuntimeError):  # pragma: no cover - a Python without it
 async def _owned_async(start: Any, *args: Any, **kw: Any) -> Any:
     """An async create or resume. It owns what it starts until the caller has the
     trainer: cancelled while the session is still being opened, it closes that
-    session once the opening finishes; cancelled or failed later, it closes it then."""
-    started = _WAITERS.submit(start, *args, **kw)
+    session once the opening finishes; cancelled or failed later, it closes it then.
+    Cancelled before the gateway took any of it, nothing is sent (`run_in`'s scope)."""
+    scope = _http.CancelScope()
+
+    def call() -> Any:
+        with _http.cancel_scope(scope):
+            return start(*args, **kw)
+
+    started = _WAITERS.submit(call)
     try:
         future = await asyncio.wrap_future(started)
     except BaseException:
+        scope.event.set()  # stops it if nothing was taken yet
 
         def abandon_when_opened(f: "concurrent.futures.Future[Any]") -> None:
             if not f.cancelled() and f.exception() is None:

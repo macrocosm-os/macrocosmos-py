@@ -8,7 +8,7 @@ import threading
 import pytest
 
 from macrocosmos import post_training as pt
-from macrocosmos.post_training import training_client
+from macrocosmos.post_training import _http, training_client
 
 from .helpers import MODEL, client, datum
 
@@ -111,6 +111,48 @@ def test_loading_again_after_a_rejected_step_recovers(gw):
         assert (trainer._step, gw.trainer[trainer.model_id]["step"]) == (2, 2)
 
 
+def test_a_load_waits_for_a_step_that_could_still_replay(gw, monkeypatch):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        other = service.create_lora_training_client(MODEL).result()
+        step(trainer, 4)
+        step(other, 8)
+        path = other.save_state("other").result().path  # at the same step number
+        trainer.forward_backward([datum(6)], "importance_sampling").result()
+        gw.restart_trainer()  # the step will need its data again
+        gw.hold.add("optim_step")
+        with monkeypatch.context() as patch:
+            patch.setattr(training_client, "DEFAULT_TRAIN_TIMEOUT_S", 0.01)
+            pending = trainer.optim_step(pt.AdamParams(learning_rate=1e-4))
+            with pytest.raises(pt.APITimeoutError):
+                pending.result()
+            # Loading now would let the step's replay land on the loaded weights.
+            with pytest.raises(pt.APITimeoutError):
+                trainer.load_state(path).result()
+        assert gw.loads == []
+        gw.release()
+        pending.result(timeout=3)
+        trainer.load_state(path).result()
+        assert trainer._step == gw.trainer[trainer.model_id]["step"] == 1
+
+
+def test_a_load_whose_reply_was_lost_is_settled_from_that_same_load(gw, monkeypatch):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        step(trainer)
+        path = trainer.save_state("one").result().path
+        step(trainer)
+        monkeypatch.setattr(_http, "RIDE_OUT_S", 0.0)
+        gw.lose_reply_next.append(("POST", r"/v1/models/[^/]+/load_state"))
+        with pytest.raises(pt.APIConnectionError):
+            trainer.load_state(path)
+        assert len(gw.loads) == 1  # the gateway took it
+
+        step(trainer)
+        assert len(gw.loads) == 1  # found again under its seq_id, not loaded twice
+        assert (trainer._step, gw.trainer[trainer.model_id]["step"]) == (2, 2)
+
+
 # --- named saves --------------------------------------------------------------------
 
 
@@ -159,7 +201,82 @@ def test_a_named_save_of_unchanged_weights_can_still_be_sampled(gw):
         assert "/adapters/rollout-" in sampler.model_path
 
 
+def test_a_load_whose_reply_was_lost_invalidates_named_saves(gw, monkeypatch):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        other = service.create_lora_training_client(MODEL).result()
+        step(trainer, 4)
+        step(other, 8)
+        named = trainer.save_weights_for_sampler("before-load").result().path
+        path = other.save_state("other").result().path
+        monkeypatch.setattr(_http, "RIDE_OUT_S", 0.0)
+        gw.lose_reply_next.append(("POST", r"/v1/models/[^/]+/load_state"))
+        with pytest.raises(pt.APIConnectionError):
+            trainer.load_state(path)
+
+        before = len(gw.calls("POST", r".*/save_weights_for_sampler"))
+        with pytest.raises(pt.NotSupportedError, match="named save"):
+            trainer.create_sampling_client(named)
+        assert len(gw.calls("POST", r".*/save_weights_for_sampler")) == before
+
+
+def test_a_late_save_doesnt_replace_a_newer_one_under_the_same_name(gw):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        other = service.create_lora_training_client(MODEL).result()
+        step(trainer, 4)
+        step(other, 8)
+        old = trainer.save_weights_for_sampler("best")
+        trainer.load_state(other.save_state("other").result().path).result()
+        current = trainer.save_weights_for_sampler("best").result().path
+        assert old.result().path == current  # resolves last
+        assert (
+            "/adapters/rollout-" in trainer.create_sampling_client(current).model_path
+        )
+
+
 # --- a cancelled async create ---------------------------------------------------------
+
+
+def test_an_async_create_cancelled_before_anything_was_sent_sends_nothing(
+    gw, monkeypatch
+):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    real = gw._client_config
+
+    def delayed_config(body):
+        entered.set()
+        assert release.wait(5)
+        return real(body)
+
+    monkeypatch.setattr(gw, "_client_config", delayed_config)
+    with client(gw) as service:
+        create = service.create_lora_training_client
+
+        def observed(*args, **kw):
+            try:
+                return create(*args, **kw)
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(service, "create_lora_training_client", observed)
+
+        async def go():
+            task = asyncio.ensure_future(
+                service.create_lora_training_client_async(MODEL)
+            )
+            loop = asyncio.get_running_loop()
+            try:
+                assert await loop.run_in_executor(None, entered.wait, 5)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+            assert await loop.run_in_executor(None, finished.wait, 5)
+
+        asyncio.run(go())
+        assert [r.url.path for r in gw.requests if r.method == "POST"] == []
 
 
 def test_a_cancelled_async_create_closes_its_own_session(gw, monkeypatch):
