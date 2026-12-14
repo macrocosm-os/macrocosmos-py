@@ -57,3 +57,8 @@ dev = [
 
 [tool.ruff]
 extend-exclude = ["generated"]
+
+[tool.uv]
+# Skip releases less than a week old when locking: time for a bad one to be
+# yanked or flagged first.
+exclude-newer = "7 days"

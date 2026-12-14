@@ -257,7 +257,7 @@ class AsyncLogger:
     def _setup_signal_handlers(self) -> None:
         """Set up signal handlers for graceful shutdown on keyboard interrupt."""
 
-        # Only the main thread may set handlers; elsewhere, atexit and __del__ clean up.
+        # Only the main thread may set handlers; elsewhere, finish() and __del__ clean up.
         if threading.current_thread() is not threading.main_thread():
             return
         signals = [signal.SIGINT, signal.SIGTERM]
@@ -269,12 +269,14 @@ class AsyncLogger:
             def signal_handler(signum, frame, previous=previous):
                 """Clean up, then do what was done before: Ctrl-C still raises
                 KeyboardInterrupt and SIGTERM still ends the process."""
-                self._cleanup()
-                if callable(previous):
-                    previous(signum, frame)
-                elif previous == signal.SIG_DFL:
-                    signal.signal(signum, signal.SIG_DFL)
-                    os.kill(os.getpid(), signum)
+                try:
+                    self._cleanup()
+                finally:  # even if cleaning up fails
+                    if callable(previous):
+                        previous(signum, frame)
+                    elif previous == signal.SIG_DFL:
+                        signal.signal(signum, signal.SIG_DFL)
+                        os.kill(os.getpid(), signum)
 
             signal.signal(signum, signal_handler)
 

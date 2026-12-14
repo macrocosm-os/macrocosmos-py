@@ -48,8 +48,11 @@ class File:
 
     def _write(self, content: str, auto_lock: bool = True) -> None:
         """Write content to the file with lock protection (append mode)."""
-        # Transparently create the directory if it disappeared between runs
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Transparently create the directory if it disappeared between runs:
+        # private again, as the logger made it (its parent is the user's own
+        # directory for runs).
+        self.path.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path.parent.mkdir(mode=0o700, exist_ok=True)
 
         # If requested, write the header first when the file is missing.
         if self.run is not None and not self.path.exists():

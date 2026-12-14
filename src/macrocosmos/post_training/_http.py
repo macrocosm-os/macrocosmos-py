@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import io
 import json
 import logging
 import math
@@ -12,7 +14,16 @@ import random
 import re
 import threading
 import time
-from typing import Any, Awaitable, Callable, Dict, Generator, Iterator, Optional
+from typing import (
+    Any,
+    Awaitable,
+    BinaryIO,
+    Callable,
+    Dict,
+    Generator,
+    Iterator,
+    Optional,
+)
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -189,10 +200,10 @@ _RETRIES = 4
 # pauses every run instead of ending it. A send (deduped by `seq_id`) is
 # retried for this long; a poll for its result keeps polling through failed
 # polls for this long (within the caller's own timeout).
+RIDE_OUT_S = 300.0
 # The most a storage download may be: an adapter of the largest base models at a
 # high LoRA rank is a few GB.
 MAX_FETCH_BYTES = 16 * 1024**3
-RIDE_OUT_S = 300.0
 # The shortest wait between retries, even when `Retry-After` says 0: a gateway
 # answering "retry now" every time must not be sent thousands of requests.
 _MIN_RETRY_WAIT_S = 0.5
@@ -781,22 +792,39 @@ class Gateway:
     def fetch(
         self, url: str, retries: int = _RETRIES, limit: int = MAX_FETCH_BYTES
     ) -> bytes:
-        """Download a signed storage URL (no API key is sent). A GET, retried as
-        the gateway's idempotent requests are: 429, 503, 502, 504 and dropped
-        connections, honouring `Retry-After`. Only https URLs are fetched (any
-        URL when the gateway itself is plain http, as in local testing), and
-        redirects only to such URLs; more than `limit` bytes is an error."""
+        """`fetch_into` a buffer: for small files (a result's logprobs)."""
+        buffer = io.BytesIO()
+        self.fetch_into(url, buffer, retries=retries, limit=limit)
+        return buffer.getvalue()
+
+    def fetch_into(
+        self,
+        url: str,
+        out: BinaryIO,
+        *,
+        retries: int = _RETRIES,
+        limit: int = MAX_FETCH_BYTES,
+    ) -> str:
+        """Download a signed storage URL (no API key is sent) into `out`, and
+        return its sha256. A GET, retried as the gateway's idempotent requests
+        are: 429, 503, 502, 504 and dropped connections, honouring `Retry-After`;
+        each try starts `out` again. Only https URLs are fetched, redirects only
+        to such URLs, and more than `limit` bytes is an error. A plain-http
+        gateway (local testing) may also hand out http URLs on its own host or
+        on loopback."""
         where = url.split("?")[0]
         for attempt in range(retries + 1):
             last = attempt == retries
+            out.seek(0)
+            out.truncate()
             try:
-                resp, content = self._get_storage(url, limit)
+                resp, digest = self._get_storage(url, limit, out)
             except httpx.TransportError as e:
                 if last:
                     raise APIConnectionError(f"downloading {where}: {e}") from e
             else:
                 if resp.is_success:
-                    return content
+                    return digest
                 status = resp.status_code
                 if last or status not in _NOT_ACCEPTED | _MAYBE_DONE:
                     raise error_for_status(
@@ -810,17 +838,25 @@ class Gateway:
         raise AssertionError("unreachable")
 
     def _allowed_storage_url(self, url: str) -> None:
-        if urlsplit(url).scheme == "https":
+        parts, gateway = urlsplit(url), urlsplit(self.base_url)
+        if parts.scheme == "https":
             return
-        if urlsplit(self.base_url).scheme == "http" and urlsplit(url).scheme == "http":
-            return  # a plain-http gateway (local testing): its storage may be too
+        host = (parts.hostname or "").lower()
+        if (
+            parts.scheme == "http"
+            and gateway.scheme == "http"
+            and (host in _LOOPBACK or host == (gateway.hostname or "").lower())
+        ):
+            return  # a plain-http gateway's own storage, or a local one
         raise PostTrainingError(
             f"refusing to download from {url.split('?')[0]}: not an https URL"
         )
 
-    def _get_storage(self, url: str, limit: int) -> "tuple[httpx.Response, bytes]":
-        """GET `url`, following up to 5 redirects to allowed URLs, and read at
-        most `limit` bytes of a successful reply."""
+    def _get_storage(
+        self, url: str, limit: int, out: BinaryIO
+    ) -> "tuple[httpx.Response, str]":
+        """GET `url`, following up to 5 redirects to allowed URLs, and write at
+        most `limit` bytes of a successful reply to `out`; its sha256."""
         for _ in range(6):
             self._allowed_storage_url(url)
             with self._storage.stream("GET", url) as resp:
@@ -829,15 +865,17 @@ class Gateway:
                     continue
                 if not resp.is_success:
                     resp.read()
-                    return resp, b""
-                body = bytearray()
+                    return resp, ""
+                digest, size = hashlib.sha256(), 0
                 for chunk in resp.iter_bytes():
-                    body += chunk
-                    if len(body) > limit:
+                    size += len(chunk)
+                    if size > limit:
                         raise PostTrainingError(
                             f"downloading {url.split('?')[0]}: more than {limit} bytes"
                         )
-                return resp, bytes(body)
+                    digest.update(chunk)
+                    out.write(chunk)
+                return resp, digest.hexdigest()
         raise PostTrainingError(f"downloading {url.split('?')[0]}: too many redirects")
 
     def close(self) -> None:

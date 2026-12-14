@@ -42,12 +42,17 @@ jobs:
         run: uv run ruff format --check .
 
   audit:
-    # Known vulnerabilities in the locked dependencies (every extra and group).
-    # Not on a release: publish.yaml runs these checks, and a newly published
-    # advisory shouldn't stop a release on its own.
+    # Known vulnerabilities in the locked dependencies (every extra and group),
+    # once per supported Python: pip-audit checks only the pins for the Python
+    # it runs on. Not on a release: publish.yaml runs these checks, and a newly
+    # published advisory shouldn't stop a release on its own.
     if: github.event_name != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
@@ -58,7 +63,9 @@ jobs:
       - name: pip-audit
         run: |
           uv export --frozen --all-extras --all-groups --no-emit-project --no-hashes -o requirements.txt
-          uvx pip-audit==2.10.1 --disable-pip --no-deps -r requirements.txt
+          uvx --python ${{ matrix.python-version }} pip-audit==2.10.1 --disable-pip --no-deps \
+            -r requirements.txt -f json -o audit.json || true
+          python3 .github/scripts/check_audit.py audit.json ${{ matrix.python-version }}
 
   test:
     runs-on: ubuntu-24.04

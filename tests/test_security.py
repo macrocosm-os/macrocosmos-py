@@ -224,8 +224,99 @@ def test_a_download_over_its_limit_is_refused():
         gw.fetch("https://storage.example/a", limit=10)
 
 
+def test_a_plain_http_gateway_may_use_http_only_on_its_own_host_or_loopback():
+    routes = {
+        "http://gw.example/files/a": lambda r: httpx.Response(200, content=b"own"),
+        "http://127.0.0.1:9000/a": lambda r: httpx.Response(200, content=b"local"),
+        "http://gw.example/files/b": lambda r: httpx.Response(
+            302, headers={"location": "http://169.254.169.254/latest"}
+        ),
+    }
+    gw = _http.Gateway(
+        "k",
+        "http://gw.example",
+        transport=httpx.MockTransport(lambda req: routes[str(req.url)](req)),
+    )
+    assert gw.fetch("http://gw.example/files/a") == b"own"
+    assert gw.fetch("http://127.0.0.1:9000/a") == b"local"
+    with pytest.raises(PostTrainingError, match="not an https URL"):
+        gw.fetch("http://storage.elsewhere/a")
+    with pytest.raises(PostTrainingError, match="not an https URL"):
+        gw.fetch("http://gw.example/files/b")
+
+
+def test_fetch_into_streams_and_starts_again_on_a_retry(monkeypatch):
+    import io
+
+    monkeypatch.setattr(_http, "_backoff", lambda attempt: 0)
+    tries = []
+
+    def answer(request):
+        tries.append(1)
+        if len(tries) == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, content=b"abc")
+
+    gw = storage({"https://storage.example/a": answer})
+    out = io.BytesIO(b"left over from before")
+    digest = gw.fetch_into("https://storage.example/a", out)
+    assert out.getvalue() == b"abc"
+    import hashlib
+
+    assert digest == hashlib.sha256(b"abc").hexdigest()
+
+
+def test_an_unknown_file_is_skipped_with_a_warning(tmp_path, caplog):
+    import hashlib
+    import importlib
+
+    from macrocosmos.post_training.types import ExternalWeightsUrlsResponse
+
+    download = importlib.import_module("macrocosmos.post_training.download")
+    files = {
+        "adapter_config.json": b"{}",
+        "adapter_model.safetensors": b"weights",
+        "README.md": b"new in a later gateway",
+    }
+    gw = storage(
+        {
+            f"https://storage.example/{n}": (
+                lambda d: lambda r: httpx.Response(200, content=d)
+            )(d)
+            for n, d in files.items()
+        }
+    )
+
+    class Rest:
+        def get_external_weights_urls(self, path):
+            class Done:
+                def result(self):
+                    return ExternalWeightsUrlsResponse(
+                        urls={n: f"https://storage.example/{n}" for n in files},
+                        sha256={
+                            n: hashlib.sha256(d).hexdigest() for n, d in files.items()
+                        },
+                    )
+
+            return Done()
+
+    class Client:
+        _gw = gw
+
+        def create_rest_client(self):
+            return Rest()
+
+    with caplog.at_level(logging.WARNING):
+        sizes = download.download_files(
+            "mc://x/adapters/rollout-1", str(tmp_path), client=Client()
+        )
+    assert sizes == {"adapter_config.json": 2, "adapter_model.safetensors": 7}
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(sizes)
+    assert "README.md" in caplog.text
+
+
 @pytest.mark.parametrize("name", ["evil.pth", "conftest.py", "adapter_model.bin"])
-def test_only_the_adapters_own_files_are_written(name, tmp_path, monkeypatch):
+def test_only_the_adapters_own_files_are_ever_written(name, tmp_path, monkeypatch):
     import importlib
 
     from macrocosmos.post_training.types import ExternalWeightsUrlsResponse
@@ -248,7 +339,7 @@ def test_only_the_adapters_own_files_are_written(name, tmp_path, monkeypatch):
         def create_rest_client(self):
             return Rest()
 
-    with pytest.raises(PostTrainingError, match="refusing to write"):
+    with pytest.raises(PostTrainingError, match="no download URL"):
         download.download_files(
             "mc://x/adapters/rollout-1", str(tmp_path), client=Client()
         )
