@@ -189,7 +189,9 @@ def test_a_script_without_yes_is_told_to_pass_it(capsys, pypi, monkeypatch):
 def test_up_to_date_and_stable_copies(capsys, pypi, monkeypatch):
     monkeypatch.setattr(macrocosmos, "__version__", "3.2.0")
     assert main(["update", "--check"]) == 0
-    assert "3.2.0 is the newest" in capsys.readouterr().out  # 3.3.0a1 is a pre-release
+    assert (
+        "3.2.0 is already installed" in capsys.readouterr().out
+    )  # 3.3.0a1 is a pre-release
     assert main(["update", "--check", "--pre"]) == 0
     assert "3.3.0a1 is available" in capsys.readouterr().out
 
@@ -214,3 +216,16 @@ def test_a_failed_upgrade_or_an_unreachable_pypi_is_an_error(capsys, pypi, monke
     monkeypatch.setattr(up, "fetch_releases", offline)
     assert main(["update", "--check"]) == 1
     assert "couldn't check PyPI" in capsys.readouterr().err
+
+
+def test_a_given_version_is_installed_even_if_older(capsys, pypi):
+    assert main(["update", "3.1.0", "--yes"]) == 0
+    assert pypi == [["pip", "install", "macrocosmos==3.1.0"]]
+
+
+def test_a_given_version_already_installed_or_missing(capsys, pypi):
+    assert main(["update", "3.2.0b8"]) == 0
+    assert "macrocosmos 3.2.0b8 is already installed." in capsys.readouterr().out
+    assert main(["update", "9.9.9", "--yes"]) == 1
+    assert "isn't on PyPI" in capsys.readouterr().err
+    assert pypi == []

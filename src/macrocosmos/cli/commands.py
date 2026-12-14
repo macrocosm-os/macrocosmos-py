@@ -47,14 +47,22 @@ def update(args: Namespace, out: Output) -> None:
 
     pre = up.wants_pre(current, args.pre)
     try:
-        target = up.newest(up.fetch_releases(), pre)
+        data = up.fetch_releases()
     except Exception as e:  # noqa: BLE001 - offline, PyPI down: say so in one line
         raise CliError(f"couldn't check PyPI for a newer version: {e}") from None
-    if target is None or not up.is_newer(target, current):
+    if args.version:  # a given version, newer or older
+        target = up.release(data, args.version)
+        if target is None:
+            raise CliError(f"macrocosmos {args.version} isn't on PyPI")
+        pre = pre or up.is_prerelease(target)
+        current_is_target = up.same(target, current)
+    else:
+        target = up.newest(data, pre)
+        current_is_target = target is None or not up.is_newer(target, current)
+    if current_is_target:
         out.emit(
             {"current": current, "latest": target, "updated": False},
-            lambda: f"mc (macrocosmos) {current} is the newest"
-            + (" (pre-releases included)" if pre else ""),
+            lambda: f"macrocosmos {current} is already installed.",
         )
         return
     install = up.detect(target, pre)

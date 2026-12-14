@@ -59,6 +59,30 @@ def newest(data: Dict[str, Any], pre: bool) -> Optional[str]:
     return str(max(found)) if found else None
 
 
+def release(data: Dict[str, Any], wanted: str) -> Optional[str]:
+    """`wanted` as PyPI spells it (3.2.0b9 for 3.2.0-beta.9), if it has files
+    there; None if it doesn't."""
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        version = Version(wanted)
+    except InvalidVersion:
+        return None
+    for text, files in (data.get("releases") or {}).items():
+        try:
+            if Version(text) == version and files:
+                return text
+        except InvalidVersion:
+            continue
+    return None
+
+
+def same(a: str, b: str) -> bool:
+    from packaging.version import Version
+
+    return Version(a) == Version(b)
+
+
 def is_newer(candidate: str, current: str) -> bool:
     from packaging.version import Version
 

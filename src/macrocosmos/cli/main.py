@@ -135,7 +135,13 @@ def build_parser() -> argparse.ArgumentParser:
         groups,
         "update",
         commands.update,
-        "update macrocosmos to the newest release (also: mc --update)",
+        "update macrocosmos to the newest release, or install a given version "
+        "(also: mc --update)",
+    )
+    p.add_argument(
+        "version",
+        nargs="?",
+        help="a version to install, newer or older (default: the newest)",
     )
     p.add_argument(
         "--check", action="store_true", help="only say whether a newer one exists"
