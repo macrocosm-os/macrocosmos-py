@@ -17,7 +17,7 @@ The `macrocosmos` SDK and `mc` cli are for LoRA fine-tuning and reinforcement le
 pip install macrocosmos
 ```
 
-Python 3.9+. In a uv project: `uv add macrocosmos`.
+Python 3.10+. In a uv project: `uv add macrocosmos`.
 
 **Documentation:** [docs.macrocosmos.ai](https://docs.macrocosmos.ai/)
 
