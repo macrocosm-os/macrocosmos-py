@@ -405,7 +405,7 @@ class FakeGateway:
                 key = f"task_data/{handle}.out.json"
                 self.task_data[key] = rows
                 del result["logprobs"]
-                result["logprobs_url"] = f"http://storage.test/{key}?sig=fake"
+                result["logprobs_url"] = f"https://storage.test/{key}?sig=fake"
         elif op == "optim_step":
             if self._restart_next:  # the trainer restarted and lost the gradients
                 self._restart_next = False
@@ -705,7 +705,7 @@ class FakeGateway:
         files = self.adapters[path]
         return _ok(
             {
-                "urls": {n: f"http://storage.test/{key}/{n}?sig=fake" for n in files},
+                "urls": {n: f"https://storage.test/{key}/{n}?sig=fake" for n in files},
                 "expires": "2026-11-20T11:00:00Z",
                 "sha256": self.adapter_sha256[path],
             }

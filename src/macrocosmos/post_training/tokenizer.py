@@ -34,4 +34,6 @@ def load_tokenizer(name: str) -> Tokenizer:
         from transformers import AutoTokenizer
     finally:
         logger.removeFilter(notice)
-    return AutoTokenizer.from_pretrained(name)
+    # The name comes from the gateway: never run a repository's own Python code
+    # (nor ask at the terminal whether to).
+    return AutoTokenizer.from_pretrained(name, trust_remote_code=False)

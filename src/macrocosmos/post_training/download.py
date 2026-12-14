@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
+import logging
 import os
-import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -13,8 +12,10 @@ from typing import Dict, Optional
 from .errors import PostTrainingError
 from .service_client import PostTrainingClient
 
-# A file name the gateway may hand back: one path segment, nothing that climbs out.
-_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+logger = logging.getLogger(__name__)
+
+# The files of a saved adapter (a PEFT LoRA directory): nothing else is written.
+ADAPTER_FILES = frozenset({"adapter_config.json", "adapter_model.safetensors"})
 
 
 def download(
@@ -23,8 +24,8 @@ def download(
     """Download the adapter saved at `path` (an `mc://` path) into `output_dir`.
 
     Writes its PEFT files (`adapter_config.json`, `adapter_model.safetensors`),
-    each checked against the sha256 the gateway reports before anything is
-    written. Returns `output_dir`. `client` is a `PostTrainingClient`; one is made
+    each streamed to a temporary file and checked against the sha256 the gateway
+    reports; they take their names only once all of them match. Returns `output_dir`. `client` is a `PostTrainingClient`; one is made
     from the environment if not given.
     """
     download_files(path, output_dir, client=client)
@@ -44,46 +45,60 @@ def download_files(
     raises FileExistsError, and nothing of it is replaced."""
     own = client is None
     client = client or PostTrainingClient()
+    out = Path(output_dir)
+    parts: Dict[str, str] = {}  # name -> its verified download, not yet committed
+    created = False  # the output directory, by this call: removed again on a failure
+    done = False
     try:
         response = client.create_rest_client().get_external_weights_urls(path).result()
-        files: Dict[str, bytes] = {}
-        for name, url in response.urls.items():
-            if not _SAFE_NAME.fullmatch(name):  # so never "." or ".."
-                raise PostTrainingError(f"refusing to write a file named {name!r}")
-            files[name] = client._gw.fetch(url)
-    finally:
-        if own:
-            client.close()
-
-    for name, data in files.items():
-        expected = response.sha256.get(name)
-        if not expected:
-            raise PostTrainingError(f"{path}: the gateway gave no sha256 for {name}")
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise PostTrainingError(f"{path}: {name} doesn't match its sha256")
-    missing = set(response.sha256) - set(files)
-    if missing:
-        raise PostTrainingError(
-            f"{path}: no download URL for {', '.join(sorted(missing))}"
-        )
-
-    out = Path(output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    for name, data in files.items():
-        # A fresh file of our own (created exclusively: never another download's,
-        # never through a symlink), then committed under its name.
-        fd, part = tempfile.mkstemp(dir=str(out), prefix=f".{name}.", suffix=".part")
-        try:
+        unknown = sorted(set(response.urls) - ADAPTER_FILES)
+        if unknown:  # a file a newer gateway adds: not this version's to write
+            logger.warning("%s: skipping files it doesn't know: %s", path, unknown)
+        names = sorted(set(response.urls) & ADAPTER_FILES)
+        missing = ADAPTER_FILES - set(names)
+        if missing:
+            raise PostTrainingError(
+                f"{path}: no download URL for {', '.join(sorted(missing))}"
+            )
+        for name in names:
+            if not response.sha256.get(name):
+                raise PostTrainingError(
+                    f"{path}: the gateway gave no sha256 for {name}"
+                )
+        created = not out.exists()
+        out.mkdir(parents=True, exist_ok=True)
+        for name in names:
+            expected = response.sha256[name]
+            # Streamed to a fresh file of our own (created exclusively: never
+            # another download's, never through a symlink), never held in memory.
+            fd, part = tempfile.mkstemp(
+                dir=str(out), prefix=f".{name}.", suffix=".part"
+            )
+            parts[name] = part
             with os.fdopen(fd, "wb") as f:
-                f.write(data)
+                digest = client._gw.fetch_into(response.urls[name], f)
+            if digest != expected:
+                raise PostTrainingError(f"{path}: {name} doesn't match its sha256")
+        sizes = {name: os.path.getsize(part) for name, part in parts.items()}
+        # Every file checked: only now do they take their names.
+        for name, part in parts.items():
             if overwrite:
                 os.replace(part, out / name)
             else:
                 _commit_new(part, out / name)
-        finally:
+        done = True
+        return sizes
+    finally:
+        for part in parts.values():
             if os.path.exists(part):
                 os.unlink(part)
-    return {name: len(data) for name, data in sorted(files.items())}
+        if created and not done:
+            try:
+                out.rmdir()  # only if empty: nothing of ours is left in it
+            except OSError:
+                pass
+        if own:
+            client.close()
 
 
 def _commit_new(part: str, final: Path) -> None:

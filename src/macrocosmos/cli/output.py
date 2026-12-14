@@ -89,7 +89,7 @@ class Output:
             print(json.dumps({"error": body}), file=sys.stderr)
         else:
             print(
-                f"{paint('Error:', 'red', 'bold', stream=sys.stderr)} {error}",
+                f"{paint('Error:', 'red', 'bold', stream=sys.stderr)} {_printable(error)}",
                 file=sys.stderr,
             )
 
