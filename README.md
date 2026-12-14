@@ -1,8 +1,17 @@
-# Macrocosmos post-training
+<div align="center">
+  
+# Macrocosmos Post-Training
 
-**You write the training loop. Macrocosmos does the GPU work.**
+[![Discord Chat](https://img.shields.io/discord/1238450997848707082?logo=discord&logoColor=white&color=5865F2)](https://discord.gg/RgkDMZQfB)
+[![Docs](https://img.shields.io/badge/Docs-8A2BE2)](https://docs.macrocosmos.ai/)
 
-`macrocosmos` is the Python SDK and `mc` command line for LoRA fine-tuning and reinforcement learning of open-weight models on Macrocosmos GPUs, with an API that follows Tinker's.
+</div>
+
+**A Tinker-style training SDK with Macrocosmos handled infrastructure.**
+
+The `macrocosmos` SDK and `mc` cli are for LoRA fine-tuning and reinforcement learning of open-weight models on Macrocosmos handled infrastructure. We meet developers where they are, minimizing the changes needed to your current workflows. 
+
+## Installation 
 
 ```bash
 pip install macrocosmos
@@ -17,7 +26,7 @@ Python 3.9+. In a uv project: `uv add macrocosmos`.
 - **Keep your weights.** Saved adapters are standard PEFT LoRA files. `mc checkpoint download` puts them on your disk, each checked against its sha256.
 - **Resume a stopped run.** The trainer keeps `mc://<run>/latest` after every step, so a run can resume even if you never saved it.
 
-Coming from Tinker? [Port your code](https://github.com/macrocosm-os/macrocosmos-py#coming-from-tinker) and see what isn't supported yet.
+Coming from Tinker? [Port your code](https://github.com/macrocosm-os/macrocosmos-py#coming-from-tinker)
 
 ## How it works
 
