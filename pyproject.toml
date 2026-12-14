@@ -5,13 +5,12 @@ description = "The official Python SDK for Macrocosmos"
 readme = "README.md"
 license = "Apache-2.0"
 authors = [{ name = "Macrocosmos", email = "support@macrocosmos.ai" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 keywords = ["macrocosmos", "bittensor", "post-training", "lora", "tinker"]
 classifiers = [
     "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -20,13 +19,13 @@ classifiers = [
 ]
 dependencies = [
     "grpcio>=1.70.0",
-    "protobuf>=5.29.5,<6.0.0",
+    "protobuf>=5.29.6,<6.0.0",
     "pydantic>=2.10.6",
     "packaging>=20",  # mc update compares versions
     # Post-training (macrocosmos.post_training)
     "httpx>=0.27,<1",  # 1.0 pre-releases drop AsyncBaseTransport, which sampling uses
-    "transformers>=4.43",  # tokenizers only; no torch
-    "jinja2>=3.1",  # transformers' apply_chat_template
+    "transformers>=4.53",  # tokenizers only; no torch. 4.53+: advisories fixed
+    "jinja2>=3.1.6",  # transformers' apply_chat_template; 3.1.6+: sandbox escapes fixed
 ]
 
 [project.scripts]
@@ -59,3 +58,8 @@ dev = [
 
 [tool.ruff]
 extend-exclude = ["generated"]
+
+[tool.uv]
+# Skip releases less than a week old when locking: time for a bad one to be
+# yanked or flagged first.
+exclude-newer = "7 days"

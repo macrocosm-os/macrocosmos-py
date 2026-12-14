@@ -2,7 +2,7 @@ import asyncio
 import concurrent.futures
 import json
 import os
-import random
+import secrets
 import string
 import signal
 import tempfile
@@ -22,6 +22,8 @@ from macrocosmos.resources.logging.file_manager import (
     File,
     FILE_MAP,
     TEMP_FILE_SUFFIX,
+    is_own_dir,
+    private_run_root,
 )
 from macrocosmos.resources.logging.run import Run
 from macrocosmos.resources.logging.upload_worker import UploadWorker
@@ -46,7 +48,10 @@ class AsyncLogger:
         self._client = client
         self._run: Optional[Run] = None
         self._console_capture: Optional[ConsoleCapture] = None
-        self._temp_dir = Path(tempfile.gettempdir())
+        # Runs live in this user's own 0700 directory, never in the shared temp
+        # directory itself, where other users could read or plant files.
+        self._shared_temp = Path(tempfile.gettempdir())
+        self._temp_dir = private_run_root(self._shared_temp)
         self._temp_run_dir: Optional[Path] = None
         self._file_manager: Optional[FileManager] = None
         self._stop_monitoring: Optional[threading.Event] = None
@@ -132,7 +137,7 @@ class AsyncLogger:
 
         # Create temporary run directory
         self._temp_run_dir = self._temp_dir / f"mcl_run_{self._run.run_id}"
-        self._temp_run_dir.mkdir(exist_ok=True)
+        self._temp_run_dir.mkdir(mode=0o700, exist_ok=True)
 
         # Create file manager
         self._file_manager = FileManager(self._temp_run_dir, self._run)
@@ -252,17 +257,28 @@ class AsyncLogger:
     def _setup_signal_handlers(self) -> None:
         """Set up signal handlers for graceful shutdown on keyboard interrupt."""
 
-        def signal_handler(signum, frame):
-            """Handle termination signals by setting stop events."""
-            self._cleanup()
+        # Only the main thread may set handlers; elsewhere, finish() and __del__ clean up.
+        if threading.current_thread() is not threading.main_thread():
+            return
+        signals = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):  # Windows
+            signals.append(signal.SIGBREAK)
+        for signum in signals:
+            previous = signal.getsignal(signum)
 
-        # Register signal handlers for common termination signals
-        signal.signal(signal.SIGINT, signal_handler)  # Ctrl+C
-        signal.signal(signal.SIGTERM, signal_handler)  # Termination signal
+            def signal_handler(signum, frame, previous=previous):
+                """Clean up, then do what was done before: Ctrl-C still raises
+                KeyboardInterrupt and SIGTERM still ends the process."""
+                try:
+                    self._cleanup()
+                finally:  # even if cleaning up fails
+                    if callable(previous):
+                        previous(signum, frame)
+                    elif previous == signal.SIG_DFL:
+                        signal.signal(signum, signal.SIG_DFL)
+                        os.kill(os.getpid(), signum)
 
-        # On Windows, also handle SIGBREAK
-        if hasattr(signal, "SIGBREAK"):
-            signal.signal(signal.SIGBREAK, signal_handler)
+            signal.signal(signum, signal_handler)
 
     def _cleanup(self) -> None:
         """
@@ -356,9 +372,9 @@ class AsyncLogger:
                     chr(87 + remainder) + epoch_base36
                 )  # 87 is ASCII for 'a' - 10
 
-        # Generate 3 random alphanumeric characters
+        # Generate 3 random alphanumeric characters (unpredictable: secrets)
         random_suffix = "".join(
-            random.choices(string.ascii_lowercase + string.digits, k=3)
+            secrets.choice(string.ascii_lowercase + string.digits) for _ in range(3)
         )
 
         return f"{epoch_base36}{random_suffix}"
@@ -408,9 +424,13 @@ class AsyncLogger:
         thread_pool = self._thread_pool
         temp_dir = self._temp_dir
 
-        # Search for any existing mcl_run_* directories
+        # This user's earlier runs: in its own directory, and (from versions that
+        # kept them in the shared temp directory) those there that it owns.
         run_dirs = [
-            run_dir for run_dir in temp_dir.glob("mcl_run_*") if run_dir.is_dir()
+            run_dir
+            for parent in (temp_dir, self._shared_temp)
+            for run_dir in parent.glob("mcl_run_*")
+            if is_own_dir(run_dir)
         ]
         blocking_temp_uploads = dict()
 

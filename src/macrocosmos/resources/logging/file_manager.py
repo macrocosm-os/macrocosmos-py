@@ -1,3 +1,5 @@
+import os
+import stat
 import json
 import threading
 import time
@@ -46,8 +48,19 @@ class File:
 
     def _write(self, content: str, auto_lock: bool = True) -> None:
         """Write content to the file with lock protection (append mode)."""
-        # Transparently create the directory if it disappeared between runs
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Transparently create the directory if it disappeared between runs:
+        # private again, as the logger made it (its parent is the user's own
+        # directory for runs).
+        self.path.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.path.parent.mkdir(mode=0o700, exist_ok=True)
+        # Recreated by someone else meanwhile (a temp cleaner removed ours, another
+        # user made it again): never write into it.
+        for directory in (self.path.parent, self.path.parent.parent):
+            if directory.parent != directory and not _private(directory):
+                raise PermissionError(
+                    f"{directory} isn't this user's own private directory; "
+                    "not writing logs there"
+                )
 
         # If requested, write the header first when the file is missing.
         if self.run is not None and not self.path.exists():
@@ -57,11 +70,11 @@ class File:
             header_dict["type"] = self.file_type.value
             header_line = json.dumps(header_dict) + "\n"
             # Ensure we start with a fresh file for the header
-            with open(self.path, "w") as f:
+            with _open_private(self.path, os.O_TRUNC) as f:
                 f.write(header_line)
 
         # Now write the actual payload in the desired mode
-        with open(self.path, "a") as f:
+        with _open_private(self.path, os.O_APPEND) as f:
             f.write(content)
 
     @property
@@ -72,8 +85,9 @@ class File:
         return time.time() - self.creation_time
 
     def exists(self) -> bool:
-        """Check if the file exists."""
-        return self.path.exists()
+        """Whether the file is there as a regular file of this user's: a symlink,
+        a pipe or another user's file counts as absent, so it is never read."""
+        return is_own_regular_file(self.path)
 
     def read_file_header(self) -> Optional[Dict[str, Any]]:
         """Read the header row from a file to extract run metadata."""
@@ -105,6 +119,65 @@ class File:
                 return bool(second_line)
         except IOError:
             return False
+
+
+# Never follow a symlink when opening a log file (0 where the OS has no such flag).
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _open_private(path: Path, mode_flag: int):
+    """Open `path` for writing, created readable by this user only, never through
+    a symlink."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | mode_flag | _NOFOLLOW, 0o600)
+    return os.fdopen(fd, "a" if mode_flag == os.O_APPEND else "w")
+
+
+def is_own_regular_file(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    getuid = getattr(os, "getuid", None)
+    return getuid is None or st.st_uid == getuid()
+
+
+def _private(path: Path) -> bool:
+    """This user's own directory, not writable by anyone else."""
+    if not is_own_dir(path):
+        return False
+    return getattr(os, "getuid", None) is None or not (os.lstat(path).st_mode & 0o022)
+
+
+def is_own_dir(path: Path) -> bool:
+    """A real directory (not a symlink) owned by this user."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    getuid = getattr(os, "getuid", None)
+    return getuid is None or st.st_uid == getuid()
+
+
+def private_run_root(base: Path) -> Path:
+    """This user's own directory for logger runs under `base` (the temp
+    directory), created 0700. One another user made first is never used: a
+    fresh private directory is made instead."""
+    getuid = getattr(os, "getuid", None)
+    root = base / (f"macrocosmos-logger-{getuid()}" if getuid else "macrocosmos-logger")
+    try:
+        root.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    if is_own_dir(root):
+        os.chmod(root, 0o700)
+        return root
+    import tempfile
+
+    return Path(tempfile.mkdtemp(prefix="macrocosmos-logger-", dir=str(base)))
 
 
 class FileManager:
