@@ -11,9 +11,19 @@ import time
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
-from ._http import Cancelled, Gateway, encode
+from ._http import Gateway, encode
 from .errors import (
     APIStatusError,
     APITimeoutError,
@@ -655,26 +665,27 @@ class TrainingClient:
                     seq = self._seq
                     if job is not None:
                         job["seq"] = seq
+                taken: List[bool] = []
                 try:
-                    handle = self._submit("load_state", body, seq)
-                except NotFoundError as e:
-                    # The gateway's 404 names this model (the route's): say the path.
-                    raise NotFoundError(
-                        f"no saved state at {path} ({e})"
-                        if "state not found" in str(e)
-                        else f"{e} (loading {path})",
-                        status_code=404,
-                        body=e.body,
-                    ) from None
-                except Cancelled:
-                    raise  # an async caller gave up before the gateway took any of it
-                except APIStatusError as e:
-                    if e.status_code >= 500:  # a 4xx is a refusal: nothing was loaded
+                    handle = self._submit(
+                        "load_state", body, seq, lambda: taken.append(True)
+                    )
+                except BaseException as e:
+                    # A send of it may have been carried out (its reply lost, a 5xx
+                    # other than 503): the gateway may have taken the load. Turned
+                    # away every time (a 4xx, a 503, no connection), nothing was
+                    # loaded, and an earlier unsettled load stays as it was.
+                    if taken:
                         self._unsure_of_load(path, body, seq, None)
-                    raise
-                except BaseException:
-                    # The reply was lost: the gateway may have taken the load.
-                    self._unsure_of_load(path, body, seq, None)
+                    if isinstance(e, NotFoundError):
+                        # The gateway's 404 names this model (the route's): say the path.
+                        raise NotFoundError(
+                            f"no saved state at {path} ({e})"
+                            if "state not found" in str(e)
+                            else f"{e} (loading {path})",
+                            status_code=404,
+                            body=e.body,
+                        ) from None
                     raise
                 if job is not None:
                     job["handle"] = handle
@@ -825,13 +836,9 @@ class TrainingClient:
         path, handle = pending["path"], pending["handle"]
         try:
             if handle is None:
-                try:
-                    handle = self._submit("load_state", pending["body"], pending["seq"])
-                except APIStatusError as e:
-                    if e.status_code < 500:  # refused: it wasn't taken
-                        self._unsettled_load = None
-                        return
-                    raise
+                # A refusal of this resend says nothing of the first send, which
+                # may have been taken: the load stays unsettled until a job says.
+                handle = self._submit("load_state", pending["body"], pending["seq"])
                 pending["handle"] = handle
             job = fetch_job(self._gw, handle)
         except Exception as e:  # noqa: BLE001 - not known: say how to recover
@@ -850,7 +857,13 @@ class TrainingClient:
                 "try again shortly, or call load_state again"
             )
 
-    def _submit(self, op: str, body: Dict[str, Any], seq: Optional[int] = None) -> str:
+    def _submit(
+        self,
+        op: str,
+        body: Dict[str, Any],
+        seq: Optional[int] = None,
+        maybe_taken: Optional[Callable[[], None]] = None,
+    ) -> str:
         """Queue one op. Call with the lock held, so `seq_id`s go out in order.
         `seq` resends an op under the `seq_id` it was first sent with: the
         gateway answers with that op's job rather than starting another."""
@@ -862,6 +875,7 @@ class TrainingClient:
             f"/models/{self.model_id}/{op}",
             {"seq_id": seq, **body},
             ride_out=True,  # deduped by seq_id: a resend can't apply twice
+            maybe_taken=maybe_taken,
         )
         return _handle_of(reply, op)
 

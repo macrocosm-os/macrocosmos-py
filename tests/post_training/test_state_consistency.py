@@ -5,6 +5,7 @@ import asyncio
 import json
 import threading
 
+import httpx
 import pytest
 
 from macrocosmos import post_training as pt
@@ -151,6 +152,76 @@ def test_a_load_whose_reply_was_lost_is_settled_from_that_same_load(gw, monkeypa
         step(trainer)
         assert len(gw.loads) == 1  # found again under its seq_id, not loaded twice
         assert (trainer._step, gw.trainer[trainer.model_id]["step"]) == (2, 2)
+
+
+@pytest.mark.parametrize("failure", ["503", "no connection"])
+def test_a_load_turned_away_is_never_sent_again_later(gw, monkeypatch, failure):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        step(trainer)
+        path = trainer.save_state("one").result().path
+        step(trainer)
+        with monkeypatch.context() as patch:
+            patch.setattr(_http, "RIDE_OUT_S", 0.0)
+            if failure == "503":
+                gw.fail_next(503)
+            else:
+                gw.raise_next.append(httpx.ConnectError("could not connect"))
+            with pytest.raises(pt.APIError):
+                trainer.load_state(path)
+        backup = trainer.save_state("backup").result().path
+        assert gw.states[backup] == 2  # not rewound by a load that never happened
+        assert gw.loads == []
+
+
+def test_a_refused_resend_doesnt_disprove_a_load_that_may_have_happened(
+    gw, monkeypatch
+):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        step(trainer)
+        path = trainer.save_state("one").result().path
+        step(trainer)
+        monkeypatch.setattr(_http, "RIDE_OUT_S", 0.0)
+        gw.lose_reply_next.append(("POST", r".*/load_state"))
+        with pytest.raises(pt.APIConnectionError):
+            trainer.load_state(path)
+        assert len(gw.loads) == 1  # it was taken
+
+        before = len(gw.requests)
+        gw.fail_next(429)  # the resend that settles it is turned away
+        with pytest.raises(pt.PostTrainingError, match="load_state"):
+            trainer.save_state("backup")
+        assert not [
+            r for r in gw.requests[before:] if r.url.path.endswith("/save_state")
+        ]
+
+        backup = trainer.save_state("backup").result().path  # settled this time
+        assert gw.states[backup] == 1 and trainer._step == 1
+        assert len(gw.loads) == 1
+
+
+def test_a_lost_reply_then_a_refused_retry_still_invalidates_named_saves(
+    gw, monkeypatch
+):
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        other = service.create_lora_training_client(MODEL).result()
+        step(trainer, 4)
+        step(other, 8)
+        named = trainer.save_weights_for_sampler("before").result().path
+        path = other.save_state("other").result().path
+        monkeypatch.setattr(_http, "_backoff", lambda attempt: 0)
+        gw.lose_reply_next.append(("POST", r".*/load_state"))
+        gw.fail_next(None, 403)  # the first send is taken, its retry refused
+        with pytest.raises(pt.PostTrainingError):
+            trainer.load_state(path)
+        assert len(gw.loads) == 1
+
+        before = len(gw.calls("POST", r".*/save_weights_for_sampler"))
+        with pytest.raises(pt.PostTrainingError):
+            trainer.create_sampling_client(named)
+        assert len(gw.calls("POST", r".*/save_weights_for_sampler")) == before
 
 
 # --- named saves --------------------------------------------------------------------
