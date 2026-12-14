@@ -25,7 +25,15 @@ from .errors import (
     refuse_options,
     unsupported,
 )
-from .futures import _TRANSIENT, _WAITERS, APIFuture, ClientFuture, run_in, wait_for_job
+from .futures import (
+    _TRANSIENT,
+    _WAITERS,
+    APIFuture,
+    ClientFuture,
+    job_phase,
+    run_in,
+    wait_for_job,
+)
 from .rest_client import (
     RestClient,
     fetch_capabilities,
@@ -52,8 +60,9 @@ _TINKER_CLIENT_OPTIONS = frozenset(
     }
 )
 
-# A LoRA create still waiting this long says so, then again every
-# CREATE_NOTICE_EVERY_S: it is usually waiting for a trainer GPU.
+# A LoRA create still waiting this long says so, with its place in the queue when the
+# gateway gives it, then again every CREATE_NOTICE_EVERY_S, or sooner when that place
+# changes (at most every CREATE_NOTICE_AFTER_S): it is usually waiting for a trainer GPU.
 CREATE_NOTICE_AFTER_S = 30.0
 CREATE_NOTICE_EVERY_S = 300.0
 
@@ -208,19 +217,39 @@ class PostTrainingClient:
         # after it is read, so waiting again (to retry the model's info) can't.
         read: Dict[str, Any] = {}
         started = time.monotonic()
-        next_notice = [started + CREATE_NOTICE_AFTER_S]
+        # When the next notice is due, when the last one went out and the place it said.
+        told: Dict[str, Any] = {
+            "next": started + CREATE_NOTICE_AFTER_S,
+            "last": None,
+            "where": None,
+        }
 
-        def tell_waiting() -> None:
+        def tell_waiting(job: Any) -> None:
             now = time.monotonic()
-            if now < next_notice[0]:
+            where = job_phase(job) or told["where"]
+            moved = (
+                told["last"] is not None
+                and where != told["where"]
+                and now - told["last"] >= CREATE_NOTICE_AFTER_S
+            )
+            if now < told["next"] and not moved:
                 return
-            next_notice[0] = now + CREATE_NOTICE_EVERY_S
+            told.update(next=now + CREATE_NOTICE_EVERY_S, last=now, where=where)
+            if where is None:  # a gateway that doesn't say where it is
+                logger.warning(
+                    "session %s: creating the LoRA on %s has waited %.0fs, usually for "
+                    "a trainer GPU to be free or to start. Still waiting.",
+                    session_id,
+                    base_model,
+                    now - started,
+                )
+                return
             logger.warning(
-                "session %s: creating the LoRA on %s has waited %.0fs, usually for "
-                "a trainer GPU to be free or to start. Still waiting.",
+                "session %s: creating the LoRA on %s has waited %.0fs so far: %s.",
                 session_id,
                 base_model,
                 now - started,
+                where,
             )
 
         def resolve(timeout: Optional[float]) -> TrainingClient:
