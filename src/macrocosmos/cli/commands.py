@@ -40,6 +40,58 @@ def version(args: Namespace, out: Output) -> None:
     out.emit({"version": __version__}, lambda: f"mc (macrocosmos) {__version__}")
 
 
+def update(args: Namespace, out: Output) -> None:
+    from macrocosmos import __version__ as current
+
+    from . import update as up
+
+    pre = up.wants_pre(current, args.pre)
+    try:
+        target = up.newest(up.fetch_releases(), pre)
+    except Exception as e:  # noqa: BLE001 - offline, PyPI down: say so in one line
+        raise CliError(f"couldn't check PyPI for a newer version: {e}") from None
+    if target is None or not up.is_newer(target, current):
+        out.emit(
+            {"current": current, "latest": target, "updated": False},
+            lambda: f"mc (macrocosmos) {current} is the newest"
+            + (" (pre-releases included)" if pre else ""),
+        )
+        return
+    install = up.detect(target, pre)
+    result = {
+        "current": current,
+        "latest": target,
+        "install": install.kind,
+        "command": install.command,
+        "updated": False,
+    }
+    if args.check or install.command is None:
+        # Only asked, or not ours to change: say what to run.
+        how = " ".join(install.command) if install.command else install.advice
+        out.emit(
+            {**result, "advice": install.advice},
+            lambda: f"macrocosmos {current} -> {target} is available. To update: {how}",
+        )
+        return
+    command = " ".join(install.command)
+    if not args.yes:
+        if not _interactive():
+            raise CliError(
+                f"{current} -> {target} is available; pass --yes to run: {command}"
+            )
+        answer = input(f"Update {current} -> {target} with: {command}\nProceed? [Y/n] ")
+        if answer.strip().lower() not in ("", "y", "yes"):
+            raise CliError("not updated", code=1)
+    out.note(f"Updating {current} -> {target} ({install.kind})...")
+    code = up.run(install.command, quiet=args.json)
+    if code != 0:
+        raise CliError(f"the update failed (exit {code}): {command}")
+    out.emit(
+        {**result, "updated": True},
+        lambda: f"Updated to macrocosmos {target}. Run mc version to check.",
+    )
+
+
 # --- auth ---------------------------------------------------------------------------
 
 

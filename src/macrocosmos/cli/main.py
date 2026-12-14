@@ -18,6 +18,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the CLI with `argv` (default: the command line); return the exit code."""
     parser = build_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
+    if "--update" in argv:  # `mc --update`: the same as `mc update`
+        argv = ["update"] + [a for a in argv if a != "--update"]
     if not argv:
         parser.print_help()
         return 0
@@ -129,6 +131,21 @@ def build_parser() -> argparse.ArgumentParser:
         return p.add_subparsers(title="commands", metavar="COMMAND")
 
     command(groups, "version", commands.version, "print the version")
+    p = command(
+        groups,
+        "update",
+        commands.update,
+        "update macrocosmos to the newest release (also: mc --update)",
+    )
+    p.add_argument(
+        "--check", action="store_true", help="only say whether a newer one exists"
+    )
+    p.add_argument(
+        "--pre",
+        action="store_true",
+        help="include pre-releases (on already when this copy is one)",
+    )
+    p.add_argument("-y", "--yes", action="store_true", help="don't ask before updating")
 
     auth = group("auth", "log in with an API key, log out, check")
     login = command(
