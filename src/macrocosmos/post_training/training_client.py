@@ -11,7 +11,17 @@ import time
 import weakref
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, Mapping, NoReturn, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Mapping,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from ._http import Gateway, encode
 from .errors import (
@@ -123,7 +133,20 @@ class TrainingClient:
         )
         # Named saves, by path, and the step each was made at: sampled through an
         # unnamed save of the same weights (samplers load unnamed saves only).
-        self._named_saves: Dict[str, int] = {}
+        # Named saves: their path -> (step, generation) when they were sent. A
+        # named save is sampled through a fresh unnamed save of the same weights,
+        # so only while both still match.
+        # The third number is the save's seq_id: of two saves under one name, the
+        # later one's registration stands, whichever resolves last.
+        self._named_saves: Dict[str, Tuple[int, int, int]] = {}
+        # Goes up with every load_state, and with one whose outcome isn't known:
+        # the step number alone can't tell two checkpoints at the same step apart.
+        self._generation = 0
+        # A load_state that may have been applied without the client knowing its
+        # outcome (its wait failed, or its POST's reply was lost): its path, body,
+        # seq_id and job handle (None if the reply was lost). Nothing else is sent
+        # until its outcome is known (`_settle_load`).
+        self._unsettled_load: Optional[Dict[str, Any]] = None
 
     @property
     def model_id(self) -> str:
@@ -224,6 +247,7 @@ class TrainingClient:
             future, functools.partial(_forget_results, weakref.ref(call))
         )
         with self._lock:
+            self._settle_load()
             self._unstepped.append(call)
             try:
                 for batch, size in batches:
@@ -385,6 +409,7 @@ class TrainingClient:
                         resent += [(h, call) for h in handles]
 
         with self._lock:
+            self._settle_load()
             at_step, step_data = self._step, list(self._unstepped)
             handle = self._submit_step(params, at_step, step_data)
             # Only now has the trainer got the step, so only now move on.
@@ -415,13 +440,21 @@ class TrainingClient:
         refuse_options("save_weights_for_sampler", user_metadata=user_metadata)
         _ttl_not_applied(ttl_seconds, adapter=True)
         with self._lock:
+            self._settle_load()
             handle = self._submit("save_weights_for_sampler", {"name": name})
-            at_step = self._step
+            sent_at = (self._step, self._generation, self._seq)
 
         def resolve(timeout: Optional[float]) -> SaveWeightsForSamplerResponse:
             result = self._wait(handle, timeout, "save_weights_for_sampler")
             if name is not None:
-                self._named_saves[result["path"]] = at_step
+                # The weights as sent: a load since then shows in the generation,
+                # so a late result can't vouch for the loaded weights. A later save
+                # under the same name replaced this one on the trainer: its
+                # registration stands.
+                with self._inflight_lock:
+                    kept = self._named_saves.get(result["path"])
+                    if kept is None or kept[2] < sent_at[2]:
+                        self._named_saves[result["path"]] = sent_at
             return SaveWeightsForSamplerResponse(
                 path=result["path"], version=result.get("version")
             )
@@ -479,11 +512,16 @@ class TrainingClient:
             record_stability_info=record_stability_info,
         )
         if model_path in self._named_saves:
-            with self._lock:  # no optim_step between the check and the copy
-                if self._named_saves[model_path] != self._step:
+            with self._lock:  # no optim_step or load between the check and the copy
+                self._settle_load()
+                if self._named_saves.get(model_path, ())[:2] != (
+                    self._step,
+                    self._generation,
+                ):
                     raise NotSupportedError(
                         f"can't sample {model_path!r}: it's a named save, and the "
-                        "weights have changed since; sample an unnamed save instead"
+                        "weights have changed since (a step or a load); sample an "
+                        "unnamed save instead"
                     )
                 handle = self._submit("save_weights_for_sampler", {"name": None})
             model_path = self._wait(handle, None, "save_weights_for_sampler")["path"]
@@ -563,6 +601,7 @@ class TrainingClient:
         refuse_options("save_state", user_metadata=user_metadata)
         _ttl_not_applied(ttl_seconds)
         with self._lock:
+            self._settle_load()
             handle = self._submit("save_state", {"name": name})
 
         def resolve(timeout: Optional[float]) -> SaveWeightsResponse:
@@ -600,7 +639,14 @@ class TrainingClient:
         # it applies at: so the load is waited on here, and the step taken from it.
         previous = self._last_step
         if previous is not None:
-            previous.result()  # a step still settling could replay over the loaded state
+            try:  # a step still settling could replay over the loaded state
+                previous.result()
+            except Exception:
+                # Failed for good, its error is its caller's and loading recovers
+                # from it. Not settled (a timeout, a network error), it could still
+                # replay over the loaded weights: wait for it before loading.
+                if not previous.done():
+                    raise
         with self._lock:
             if self._unstepped:
                 raise ValueError(
@@ -608,29 +654,39 @@ class TrainingClient:
                     "sent since the last optim_step; call optim_step first"
                 )
             handle = (job or {}).get("handle")
+            body = {"path": path, "optimizer": optimizer}
+            seq = (job or {}).get("seq")
             if handle is None:
-                seq = None
-                if job is not None:
-                    # Taken once: if every reply to the POST is lost, a later
-                    # wait resends under it and gets that same load back, not
-                    # a new one of a `latest` that may have moved since.
-                    if "seq" not in job:
-                        self._seq += 1
-                        job["seq"] = self._seq
-                    seq = job["seq"]
+                # Taken once: if every reply to the POST is lost, a resend under
+                # it gets that same load back, not a new one of a `latest` that
+                # may have moved since.
+                if seq is None:
+                    self._seq += 1
+                    seq = self._seq
+                    if job is not None:
+                        job["seq"] = seq
+                taken: List[bool] = []
                 try:
                     handle = self._submit(
-                        "load_state", {"path": path, "optimizer": optimizer}, seq
+                        "load_state", body, seq, lambda: taken.append(True)
                     )
-                except NotFoundError as e:
-                    # The gateway's 404 names this model (the route's): say the path.
-                    raise NotFoundError(
-                        f"no saved state at {path} ({e})"
-                        if "state not found" in str(e)
-                        else f"{e} (loading {path})",
-                        status_code=404,
-                        body=e.body,
-                    ) from None
+                except BaseException as e:
+                    # A send of it may have been carried out (its reply lost, a 5xx
+                    # other than 503): the gateway may have taken the load. Turned
+                    # away every time (a 4xx, a 503, no connection), nothing was
+                    # loaded, and an earlier unsettled load stays as it was.
+                    if taken:
+                        self._unsure_of_load(path, body, seq, None)
+                    if isinstance(e, NotFoundError):
+                        # The gateway's 404 names this model (the route's): say the path.
+                        raise NotFoundError(
+                            f"no saved state at {path} ({e})"
+                            if "state not found" in str(e)
+                            else f"{e} (loading {path})",
+                            status_code=404,
+                            body=e.body,
+                        ) from None
+                    raise
                 if job is not None:
                     job["handle"] = handle
             try:
@@ -639,8 +695,10 @@ class TrainingClient:
                 raise RequestFailedError(
                     f"loading {path}: {e}", handle=e.handle, retryable=e.retryable
                 ) from None
-            self._step = int(result["step"])
-            self._named_saves.clear()  # their step numbers no longer mean these weights
+            except BaseException:
+                self._unsure_of_load(path, body, seq, handle)
+                raise
+            self._loaded(result)
         return APIFuture.completed(
             LoadWeightsResponse(path=path), label=f"load_state({path})"
         )
@@ -744,7 +802,68 @@ class TrainingClient:
 
     # --- plumbing -------------------------------------------------------------------
 
-    def _submit(self, op: str, body: Dict[str, Any], seq: Optional[int] = None) -> str:
+    def _loaded(self, result: Dict[str, Any]) -> None:
+        """A load finished: the trainer's step is the state's. Call with the lock held."""
+        self._step = int(result["step"])
+        self._generation += 1
+        self._named_saves.clear()  # their step numbers no longer mean these weights
+        self._unsettled_load = None
+
+    def _unsure_of_load(
+        self, path: str, body: Dict[str, Any], seq: Any, handle: Optional[str]
+    ) -> None:
+        """A load may have been applied, and its outcome isn't known: the weights
+        may have changed (named saves no longer vouch for them), and nothing else
+        is sent until it's settled. Call with the lock held."""
+        self._unsettled_load = {
+            "path": path,
+            "body": body,
+            "seq": seq,
+            "handle": handle,
+        }
+        self._generation += 1
+
+    def _settle_load(self) -> None:
+        """Before anything is sent: the outcome of a load_state that may have been
+        applied, from one look at its job (found again under its seq_id if its
+        POST's reply was lost: the gateway answers with that same load, never a
+        new one). Loaded, the step is the state's; failed or refused, nothing
+        changed. Still running or unreadable, this raises rather than send a step
+        the trainer would refuse. Call with the lock held."""
+        pending = self._unsettled_load
+        if pending is None:
+            return
+        path, handle = pending["path"], pending["handle"]
+        try:
+            if handle is None:
+                # A refusal of this resend says nothing of the first send, which
+                # may have been taken: the load stays unsettled until a job says.
+                handle = self._submit("load_state", pending["body"], pending["seq"])
+                pending["handle"] = handle
+            job = fetch_job(self._gw, handle)
+        except Exception as e:  # noqa: BLE001 - not known: say how to recover
+            raise PostTrainingError(
+                f"load_state({path}) didn't finish and its job ({handle}) can't be "
+                f"read ({e}); call load_state again before training"
+            ) from None
+        state = job.get("state") if isinstance(job, dict) else None
+        if state == "done":
+            self._loaded(job.get("result") or {})
+        elif state == "failed":
+            self._unsettled_load = None  # the trainer kept the state it had
+        else:
+            raise PostTrainingError(
+                f"load_state({path}) hasn't finished on the trainer yet ({handle}); "
+                "try again shortly, or call load_state again"
+            )
+
+    def _submit(
+        self,
+        op: str,
+        body: Dict[str, Any],
+        seq: Optional[int] = None,
+        maybe_taken: Optional[Callable[[], None]] = None,
+    ) -> str:
         """Queue one op. Call with the lock held, so `seq_id`s go out in order.
         `seq` resends an op under the `seq_id` it was first sent with: the
         gateway answers with that op's job rather than starting another."""
@@ -756,6 +875,7 @@ class TrainingClient:
             f"/models/{self.model_id}/{op}",
             {"seq_id": seq, **body},
             ride_out=True,  # deduped by seq_id: a resend can't apply twice
+            maybe_taken=maybe_taken,
         )
         return _handle_of(reply, op)
 
