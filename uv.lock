@@ -795,7 +795,6 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10.6" },
     { name = "transformers", specifier = ">=4.43" },
 ]
-provides-extras = ["post-training"]
 
 [package.metadata.requires-dev]
 dev = [
