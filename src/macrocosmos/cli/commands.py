@@ -65,7 +65,7 @@ def update(args: Namespace, out: Output) -> None:
             lambda: f"macrocosmos {current} is already installed.",
         )
         return
-    install = up.detect(target, pre)
+    install = up.detect(target, pre, newest=not args.version)
     result = {
         "current": current,
         "latest": target,
@@ -87,13 +87,31 @@ def update(args: Namespace, out: Output) -> None:
             raise CliError(
                 f"{current} -> {target} is available; pass --yes to run: {command}"
             )
-        answer = input(f"Update {current} -> {target} with: {command}\nProceed? [Y/n] ")
+        # The question goes to stderr, as every message does: stdout is data.
+        print(
+            f"Update {current} -> {target} with: {command}\nProceed? [Y/n] ",
+            end="",
+            file=sys.stderr,
+            flush=True,
+        )
+        answer = input()
         if answer.strip().lower() not in ("", "y", "yes"):
             raise CliError("not updated", code=1)
     out.note(f"Updating {current} -> {target} ({install.kind})...")
     code = up.run(install.command, quiet=args.json)
     if code != 0:
         raise CliError(f"the update failed (exit {code}): {command}")
+    now = up.installed_version()
+    if now is not None and not up.same(now, target):
+        # e.g. a uv tool pinned to an exact version: upgrade leaves it there.
+        raise CliError(
+            f"the update ran, but {now} is still installed; to install {target}: "
+            + (
+                f'uv tool install --reinstall "macrocosmos=={target}"'
+                if install.kind == "uv tool"
+                else install.advice
+            )
+        )
     out.emit(
         {**result, "updated": True},
         lambda: f"Updated to macrocosmos {target}. Run mc version to check.",

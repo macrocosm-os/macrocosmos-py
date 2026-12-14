@@ -91,21 +91,39 @@ def test_a_venv_without_pip_is_upgraded_with_uv_pip(tmp_path):
 
 
 def test_uv_tool_and_pipx_installs_use_their_own_tool(tmp_path):
-    uv_tool = detect(venv(tmp_path, "uv-receipt.toml"))
+    # The newest: upgrade, which keeps how the tool was installed (--with, ranges).
+    uv_tool = detect(venv(tmp_path / "u", "uv-receipt.toml"))
     assert uv_tool.kind == "uv tool"
-    assert uv_tool.command == [
+    assert uv_tool.command == ["uv", "tool", "upgrade", "macrocosmos"]
+    pipx = detect(venv(tmp_path / "p", "pipx_metadata.json"))
+    assert pipx.command == ["pipx", "upgrade", "macrocosmos"]
+    no_pipx = detect(venv(tmp_path / "q", "pipx_metadata.json"), which=lambda _: None)
+    assert no_pipx.command is None
+    # A given version is installed over it.
+    given = detect(venv(tmp_path / "g", "uv-receipt.toml"), newest=False)
+    assert given.command == [
         "uv",
         "tool",
         "install",
         "--reinstall",
         "macrocosmos==3.2.0",
     ]
-    pipx = detect(venv(tmp_path / "p", "pipx_metadata.json"))
-    assert pipx.command == ["pipx", "install", "--force", "macrocosmos==3.2.0"]
-    assert (
-        detect(venv(tmp_path / "q", "pipx_metadata.json"), which=lambda _: None).command
-        is None
+    pre = up.detect(
+        "3.3.0b1",
+        True,
+        prefix=venv(tmp_path / "pre", "uv-receipt.toml"),
+        base_prefix=Path("/usr"),
+        editable=False,
+        which=lambda name: name,
     )
+    assert pre.command == [
+        "uv",
+        "tool",
+        "upgrade",
+        "macrocosmos",
+        "--prerelease",
+        "allow",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -136,10 +154,11 @@ def pypi(monkeypatch):
     monkeypatch.setattr(up, "fetch_releases", lambda: PYPI)
     ran = []
     monkeypatch.setattr(up, "run", lambda command, quiet: ran.append(command) or 0)
+    monkeypatch.setattr(up, "installed_version", lambda executable=None: None)
     monkeypatch.setattr(
         up,
         "detect",
-        lambda target, pre: up.Install(
+        lambda target, pre, **kw: up.Install(
             "pip", ["pip", "install", f"macrocosmos=={target}"], "pip ..."
         ),
     )
@@ -169,10 +188,10 @@ def test_without_yes_it_asks_and_respects_no(capsys, pypi, monkeypatch):
     from macrocosmos.cli import commands
 
     monkeypatch.setattr(commands, "_interactive", lambda: True)
-    monkeypatch.setattr("builtins.input", lambda prompt: "n")
+    monkeypatch.setattr("builtins.input", lambda *a: "n")
     assert main(["update"]) == 1
     assert pypi == []
-    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    monkeypatch.setattr("builtins.input", lambda *a: "")
     assert main(["update"]) == 0
     assert len(pypi) == 1
 
@@ -198,7 +217,9 @@ def test_up_to_date_and_stable_copies(capsys, pypi, monkeypatch):
 
 def test_an_install_it_cant_change_gets_advice_not_a_run(capsys, pypi, monkeypatch):
     monkeypatch.setattr(
-        up, "detect", lambda target, pre: up.Install("uv project", None, "uv add ...")
+        up,
+        "detect",
+        lambda target, pre, **kw: up.Install("uv project", None, "uv add ..."),
     )
     assert main(["update", "--yes"]) == 0
     assert "uv add ..." in capsys.readouterr().out
@@ -229,3 +250,36 @@ def test_a_given_version_already_installed_or_missing(capsys, pypi):
     assert main(["update", "9.9.9", "--yes"]) == 1
     assert "isn't on PyPI" in capsys.readouterr().err
     assert pypi == []
+
+
+def test_a_uvx_run_is_never_changed(tmp_path):
+    prefix = tmp_path / ".cache" / "uv" / "archive-v0" / "AbC123"
+    prefix.mkdir(parents=True)
+    got = detect(prefix, has_pip=False)
+    assert (got.kind, got.command) == ("uvx", None)
+    assert "macrocosmos@latest" in got.advice
+
+
+def test_an_update_that_didnt_take_says_so(capsys, pypi, monkeypatch):
+    monkeypatch.setattr(up, "installed_version", lambda executable=None: "3.2.0b8")
+    assert main(["update", "--yes"]) == 1
+    assert "3.2.0b8 is still installed" in capsys.readouterr().err
+
+
+def test_the_question_goes_to_stderr_so_json_stays_clean(capsys, pypi, monkeypatch):
+    from macrocosmos.cli import commands
+
+    monkeypatch.setattr(commands, "_interactive", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda *a: "y")
+    assert main(["update", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert "Proceed?" in captured.err
+    assert json.loads(captured.out)["updated"] is True
+
+
+def test_dash_dash_update_after_a_command_is_not_the_alias(capsys, pypi):
+    with pytest.raises(SystemExit) as e:
+        main(["run", "list", "--update"])
+    assert e.value.code == 2  # bad usage of `run list`, not an update
+    assert pypi == []
+    assert main(["--json", "--update", "--check"]) == 0

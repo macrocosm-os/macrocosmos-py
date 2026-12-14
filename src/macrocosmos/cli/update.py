@@ -119,9 +119,11 @@ def detect(
     which: Callable[[str], Optional[str]] = shutil.which,
     editable: Optional[bool] = None,
     has_pip: Optional[bool] = None,
+    newest: bool = True,
 ) -> Install:
-    """How to upgrade this install to `target`. The keyword arguments default to
-    this interpreter's own (tests pass their own)."""
+    """How to upgrade this install to `target` (`newest`: the newest release,
+    not a version asked for). The keyword arguments default to this
+    interpreter's own (tests pass their own)."""
     prefix = Path(sys.prefix if prefix is None else prefix)
     base_prefix = Path(sys.base_prefix if base_prefix is None else base_prefix)
     executable = executable or sys.executable
@@ -133,11 +135,31 @@ def detect(
             None,
             "installed from a source checkout: update it with git (git pull), not mc update",
         )
+    if any(part.startswith("archive-v") for part in prefix.parts):
+        # A uvx run: a cached environment uv treats as read-only, never changed here.
+        return Install(
+            "uvx",
+            None,
+            f'uvx runs a cached copy: use uvx --from "{PACKAGE}@latest" mc'
+            + (" --prerelease allow" if pre else "")
+            + f', or uvx --from "{pin}" mc',
+        )
     if (prefix / "uv-receipt.toml").exists():
-        command = ["uv", "tool", "install", "--reinstall", pin]
+        # `upgrade` keeps how the tool was installed (its --with packages, its
+        # version range); a given version has to be installed over it.
+        command = (
+            ["uv", "tool", "upgrade", PACKAGE]
+            + (["--prerelease", "allow"] if pre else [])
+            if newest
+            else ["uv", "tool", "install", "--reinstall", pin]
+        )
         return Install("uv tool", command if which("uv") else None, " ".join(command))
     if (prefix / "pipx_metadata.json").exists():
-        command = ["pipx", "install", "--force", pin]
+        command = (
+            ["pipx", "upgrade", PACKAGE] + (["--pip-args=--pre"] if pre else [])
+            if newest
+            else ["pipx", "install", "--force", pin]
+        )
         return Install("pipx", command if which("pipx") else None, " ".join(command))
     if (prefix / "conda-meta").exists():
         return Install(
@@ -189,6 +211,21 @@ def run(command: List[str], quiet: bool) -> int:
     else:
         done = subprocess.run(command)
     return done.returncode
+
+
+def installed_version(executable: Optional[str] = None) -> Optional[str]:
+    """The version this environment has now, read by a new process (this one
+    still has the old version loaded); None if it can't be read."""
+    done = subprocess.run(
+        [
+            executable or sys.executable,
+            "-c",
+            f"import importlib.metadata as m; print(m.version({PACKAGE!r}))",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    return done.stdout.strip() or None if done.returncode == 0 else None
 
 
 def wants_pre(current: str, asked: bool) -> bool:

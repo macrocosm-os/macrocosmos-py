@@ -19,7 +19,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--update" in argv:  # `mc --update`: the same as `mc update`
-        argv = ["update"] + [a for a in argv if a != "--update"]
+        i = argv.index("--update")
+        if all(a.startswith("-") for a in argv[:i]):  # before any command
+            argv = ["update"] + argv[:i] + argv[i + 1 :]
     if not argv:
         parser.print_help()
         return 0
