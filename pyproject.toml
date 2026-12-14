@@ -34,6 +34,7 @@ macrocosmos = "macrocosmos.cli.main:run"  # the same command, where another `mc`
 
 [project.urls]
 Homepage = "https://www.macrocosmos.ai"
+Documentation = "https://docs.macrocosmos.ai/"
 Repository = "https://github.com/macrocosm-os/macrocosmos-py"
 Issues = "https://github.com/macrocosm-os/macrocosmos-py/issues"
 
