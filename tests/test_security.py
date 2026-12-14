@@ -60,6 +60,21 @@ def test_log_files_are_private_and_never_written_through_a_symlink(tmp_path):
 
 
 @posix_only
+def test_a_run_directory_someone_else_can_write_is_never_written_into(tmp_path):
+    from macrocosmos.resources.logging.file_manager import File, FileType
+
+    root = tmp_path / "root"
+    run = root / "mcl_run_x"
+    run.mkdir(parents=True, mode=0o700)
+    os.chmod(root, 0o700)
+    File(run / "logs.jsonl", FileType.LOG).write("ok\n")
+    os.chmod(run, 0o777)  # as if recreated by someone else, open to all
+    with pytest.raises(PermissionError, match="private directory"):
+        File(run / "logs.jsonl", FileType.LOG).write("secret\n")
+    assert (run / "logs.jsonl").read_text() == "ok\n"
+
+
+@posix_only
 def test_pipes_and_symlinks_count_as_absent(tmp_path):
     from macrocosmos.resources.logging.file_manager import File, FileType
 

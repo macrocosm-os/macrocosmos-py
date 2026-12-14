@@ -53,6 +53,14 @@ class File:
         # directory for runs).
         self.path.parent.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path.parent.mkdir(mode=0o700, exist_ok=True)
+        # Recreated by someone else meanwhile (a temp cleaner removed ours, another
+        # user made it again): never write into it.
+        for directory in (self.path.parent, self.path.parent.parent):
+            if directory.parent != directory and not _private(directory):
+                raise PermissionError(
+                    f"{directory} isn't this user's own private directory; "
+                    "not writing logs there"
+                )
 
         # If requested, write the header first when the file is missing.
         if self.run is not None and not self.path.exists():
@@ -133,6 +141,13 @@ def is_own_regular_file(path: Path) -> bool:
         return False
     getuid = getattr(os, "getuid", None)
     return getuid is None or st.st_uid == getuid()
+
+
+def _private(path: Path) -> bool:
+    """This user's own directory, not writable by anyone else."""
+    if not is_own_dir(path):
+        return False
+    return getattr(os, "getuid", None) is None or not (os.lstat(path).st_mode & 0o022)
 
 
 def is_own_dir(path: Path) -> bool:
