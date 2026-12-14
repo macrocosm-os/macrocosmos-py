@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -13,8 +12,8 @@ from typing import Dict, Optional
 from .errors import PostTrainingError
 from .service_client import PostTrainingClient
 
-# A file name the gateway may hand back: one path segment, nothing that climbs out.
-_SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# The files of a saved adapter (a PEFT LoRA directory): nothing else is written.
+ADAPTER_FILES = frozenset({"adapter_config.json", "adapter_model.safetensors"})
 
 
 def download(
@@ -48,7 +47,7 @@ def download_files(
         response = client.create_rest_client().get_external_weights_urls(path).result()
         files: Dict[str, bytes] = {}
         for name, url in response.urls.items():
-            if not _SAFE_NAME.fullmatch(name):  # so never "." or ".."
+            if name not in ADAPTER_FILES:  # so never a path, ".." or a .pth
                 raise PostTrainingError(f"refusing to write a file named {name!r}")
             files[name] = client._gw.fetch(url)
     finally:

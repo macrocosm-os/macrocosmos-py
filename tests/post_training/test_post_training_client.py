@@ -226,12 +226,13 @@ def test_get_tokenizer_is_transformers_tokenizer_for_the_models_tokenizer_id(
     monkeypatch.setattr(
         transformers.AutoTokenizer,
         "from_pretrained",
-        lambda name: loaded.append(name) or f"<tokenizer {name}>",
+        lambda name, **kw: loaded.append((name, kw)) or f"<tokenizer {name}>",
     )
     tokenizer.load_tokenizer.cache_clear()
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     assert trainer.get_tokenizer() == f"<tokenizer {MODEL}>"
-    assert loaded == [MODEL]  # the gateway's tokenizer_id
+    # The gateway's tokenizer_id, never running a repository's own code.
+    assert loaded == [(MODEL, {"trust_remote_code": False})]
     tokenizer.load_tokenizer.cache_clear()
 
 

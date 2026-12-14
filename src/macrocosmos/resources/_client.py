@@ -54,8 +54,16 @@ class BaseClient(ABC):
             secure_str = secure_str.strip().lower() if secure_str else ""
             if secure_str == "":
                 secure = DEFAULT_USE_HTTPS
+            elif secure_str in ("true", "1", "yes", "y", "on"):
+                secure = True
+            elif secure_str in ("false", "0", "no", "n", "off"):
+                secure = False
             else:
-                secure = secure_str in ["true", "1", "yes", "y", "on"]
+                # A typo must not quietly send the API key unencrypted.
+                raise ValueError(
+                    f"MACROCOSMOS_USE_HTTPS={secure_str!r} isn't recognised; "
+                    "use true or false"
+                )
 
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")

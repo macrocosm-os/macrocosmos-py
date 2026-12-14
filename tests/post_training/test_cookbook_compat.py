@@ -555,7 +555,7 @@ def test_odd_replies_are_handled():
         rest_client._when("2026-12-02T11:00:00Z"),
     )
     assert max(naive, aware) == aware  # comparable
-    assert download._SAFE_NAME.fullmatch("adapter.bin\n") is None
+    assert "adapter.bin\n" not in download.ADAPTER_FILES
     no_logprobs = tinker.SampleResponse(
         sequences=[tinker.SampledSequence(stop_reason="stop", tokens=[5])]
     )
