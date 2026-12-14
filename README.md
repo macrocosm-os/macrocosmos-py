@@ -270,6 +270,7 @@ Clone the [repository](https://github.com/macrocosm-os/macrocosmos-py) to run th
 | Samples in flight | 2000 per sampler; more wait their turn | |
 | Training request size | 5 MiB today, set by the platform. Bigger batches are split for you | `max_request_bytes=` or `MACROCOSMOS_POST_TRAINING_MAX_REQUEST_BYTES` |
 | Training data in flight | 50 MiB per session today; past it, `forward_backward` waits | `max_inflight_bytes=` or `MACROCOSMOS_POST_TRAINING_MAX_INFLIGHT_BYTES` (`0`: off) |
+| Waiting for a trainer GPU | A new session waits when every trainer for its base model is busy. After 30 s, `create_lora_training_client` logs its place in the queue, again when that place changes, and every 5 minutes; a timeout says where it was | |
 | Waiting on a training call | `.result()` raises `APITimeoutError` after 30 minutes; the call keeps running | `.result(timeout=...)`, then call it again |
 | Retries | Training calls ride out up to 5 minutes of gateway outage, then raise; `.result()` can be called again. Samples turned away (429, 503): up to 30 times. Other calls: up to 4. A sample that failed on the platform's side is resent up to 3 times | |
 | Context | Prompt plus completion must fit the model's max context | Shown by `mc model list` |
