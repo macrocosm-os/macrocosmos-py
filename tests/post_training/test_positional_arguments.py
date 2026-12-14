@@ -25,7 +25,8 @@ def test_a_base_url_that_is_not_a_string_is_refused(base_url):
 
 
 @pytest.mark.parametrize(
-    "base_url", ["gw.test", "ftp://gw.test", "https://", "localhost:8000"]
+    "base_url",
+    ["gw.test", "ftp://gw.test", "https://", "localhost:8000", "https://:443"],
 )
 def test_urls_without_an_http_scheme_and_host_are_refused(base_url):
     with pytest.raises(ValueError, match="base_url must be an http"):

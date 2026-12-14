@@ -740,7 +740,7 @@ def _check_positional(api_key: Any, base_url: Any) -> None:
     if not base_url.strip():
         return  # empty means not given: the environment's or the default gateway
     parsed = urllib.parse.urlsplit(base_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(
             f"base_url must be an http:// or https:// URL, got {base_url!r}. {_TINKER_ORDER}"
         )
