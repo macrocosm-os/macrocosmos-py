@@ -69,11 +69,11 @@ def test_a_closed_session_resumes_from_its_latest_state(gw):
 
 def test_from_state_opens_the_session_on_the_states_base_model_and_rank(gw, service):
     old = service.create_lora_training_client(
-        base_model="Qwen/Qwen3-8B", rank=16
+        base_model="Qwen/Qwen3.5-4B", rank=16
     ).result()
     service.create_training_client_from_state(f"mc://{old.model_id}/latest").result()
     opened = [json.loads(r.content) for r in gw.calls("POST", r"/v1/sessions")]
-    assert opened[-1]["base_model"] == "Qwen/Qwen3-8B"
+    assert opened[-1]["base_model"] == "Qwen/Qwen3.5-4B"
     assert opened[-1]["requirements"]["max_lora_rank"] == 16
 
 
@@ -115,10 +115,10 @@ def test_a_missing_state_is_an_error(gw, service):
 
 
 def test_a_state_of_another_base_model_is_refused(gw, service):
-    old = service.create_lora_training_client(base_model="Qwen/Qwen3-8B").result()
+    old = service.create_lora_training_client(base_model="Qwen/Qwen3.5-4B").result()
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     with pytest.raises(
-        post_training.ConflictError, match="the state is of Qwen/Qwen3-8B"
+        post_training.ConflictError, match="the state is of Qwen/Qwen3.5-4B"
     ):
         trainer.load_state(f"mc://{old.model_id}/latest")
 

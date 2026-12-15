@@ -94,10 +94,10 @@ def test_get_server_capabilities_lists_the_base_models(gw, service):
     gw.retired_models = ["Qwen/Qwen2-7B"]
     caps = service.get_server_capabilities()
     models = {m.model_name: m for m in caps.supported_models}
-    assert set(models) == {"Qwen/Qwen3-4B", "Qwen/Qwen3-8B", "Qwen/Qwen2-7B"}
-    assert models["Qwen/Qwen3-8B"].trainable and models["Qwen/Qwen3-8B"].sampleable
+    assert set(models) == {"Qwen/Qwen3-4B", "Qwen/Qwen3.5-4B", "Qwen/Qwen2-7B"}
+    assert models["Qwen/Qwen3.5-4B"].trainable and models["Qwen/Qwen3.5-4B"].sampleable
     assert not models["Qwen/Qwen2-7B"].trainable  # retired: no new sessions
-    assert models["Qwen/Qwen3-8B"].max_context_length == 5120  # the samplers'
+    assert models["Qwen/Qwen3.5-4B"].max_context_length == 5120  # the samplers'
     rest = service.create_rest_client().get_server_capabilities().result()
     assert rest == caps
     assert asyncio.run(service.get_server_capabilities_async()) == caps
@@ -221,7 +221,7 @@ def test_a_save_from_another_client_or_model_is_refused(service, trainer):
     saved = trainer.save_weights_for_sampler().result()
     with pytest.raises(ValueError, match="trained on"):
         service.create_sampling_client(
-            model_path=saved.path, base_model="Qwen/Qwen3-8B"
+            model_path=saved.path, base_model="Qwen/Qwen3.5-4B"
         )
     with pytest.raises(tinker.NotSupportedError, match="open training sessions"):
         service.create_sampling_client(
@@ -261,4 +261,4 @@ def test_a_rest_client_made_on_its_own_as_the_cookbook_does(gw, monkeypatch):
         models = rest.get_server_capabilities().result().supported_models
     finally:
         rest.close()
-    assert "Qwen/Qwen3-8B" in [m.model_name for m in models]
+    assert "Qwen/Qwen3.5-4B" in [m.model_name for m in models]

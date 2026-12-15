@@ -64,7 +64,7 @@ mc auth login    # paste the key when asked; it is checked, then saved for the S
 
 Or set `MACROCOSMOS_POST_TRAINING_API_KEY`. The SDK uses `api_key=` first, then that variable, then the key `mc auth login` saved.
 
-**2. Pick a base model.** The examples use `Qwen/Qwen3-8B`.
+**2. Pick a base model.** The examples use `Qwen/Qwen3.5-4B`.
 
 ```bash
 mc model list    # the base models you can train, with each one's max context
@@ -80,7 +80,7 @@ from macrocosmos.post_training.utils import contains, mean, render_prompt, score
 # Leaving the block releases the GPUs, even on an error or Ctrl-C.
 with mc.PostTrainingClient() as client:
     training_client = client.create_lora_training_client(
-        base_model="Qwen/Qwen3-8B", rank=32
+        base_model="Qwen/Qwen3.5-4B", rank=32
     ).result()
     tokenizer = training_client.get_tokenizer()
     prompt = render_prompt(tokenizer, "What is 7 * 6? Answer with a number only.")
@@ -121,7 +121,7 @@ from macrocosmos.post_training import types
 
 with mc.PostTrainingClient() as client:
     training_client = client.create_lora_training_client(
-        base_model="Qwen/Qwen3-8B", rank=32
+        base_model="Qwen/Qwen3.5-4B", rank=32
     ).result()
     tokenizer = training_client.get_tokenizer()
 

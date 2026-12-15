@@ -122,7 +122,7 @@ def test_resuming_on_another_base_model_is_an_error(service):
     trainer = service.create_lora_training_client(MODEL).result()
     path = trainer.save_state("s").result().path
     with pytest.raises(ValueError, match="was trained on"):
-        service.create_training_client_from_state(path, base_model="Qwen/Qwen3-8B")
+        service.create_training_client_from_state(path, base_model="Qwen/Qwen3.5-4B")
     resumed = service.create_training_client_from_state(path, base_model=MODEL).result()
     assert resumed.get_info().model_data.model_name == MODEL
 

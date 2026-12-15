@@ -26,7 +26,7 @@ from macrocosmos.post_training import types
 
 @dataclass
 class Config:
-    model_name: str = "Qwen/Qwen3-8B"
+    model_name: str = "Qwen/Qwen3.5-4B"
     lora_rank: int = 32
     steps: int = 10
     questions_per_step: int = 8
