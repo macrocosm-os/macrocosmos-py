@@ -303,3 +303,21 @@ def test_future_keeps_going_while_the_gateway_answers(monkeypatch):
     with pytest.raises(RequestFailedError, match="gave up"):
         future.future().result(timeout=10)
     assert len(waits) == 101  # well past 30 minutes: each wait had replies
+
+
+def test_a_sampling_result_poll_rides_out_500s(gw, service):
+    # A gateway that is down answers 500: the result's GET is asked again.
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next(None, 500, 500, 500)  # the submit lands, three polls fail
+    response = sampler.sample([1, 2, 3], num_samples=1).result()
+    assert response.sequences
+    assert len(gw.calls("POST", r"/v1/sampling$")) == 1  # never sampled twice
+
+
+def test_a_sampling_result_poll_gives_up_after_its_retries(gw, service):
+    sampler = service.create_sampling_client(base_model=MODEL)
+    gw.fail_next(None, *[500] * 40)  # more than the poll's 30 retries
+    with pytest.raises(post_training.InternalServerError):
+        sampler.sample([1, 2, 3], num_samples=1).result()
+    gw._fail_next.clear()  # the rest were for polls never made
+    assert len(gw.calls("POST", r"/v1/sampling$")) == 1

@@ -717,7 +717,15 @@ class Gateway:
                 if status in _NOT_ACCEPTED:
                     retry = again(busy=True)
                 else:
-                    retry = idempotent and status in _MAYBE_DONE and again(busy=False)
+                    # A 500 on a read is retried too: a GET changes nothing, so
+                    # asking again is safe (a gateway that is down answers 500).
+                    retry = (
+                        idempotent
+                        and (
+                            status in _MAYBE_DONE or (status == 500 and method == "GET")
+                        )
+                        and again(busy=False)
+                    )
                 if not retry:
                     return _final(resp)
                 last = resp
