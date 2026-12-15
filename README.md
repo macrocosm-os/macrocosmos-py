@@ -1,3 +1,9 @@
+<picture>
+  <source srcset="https://raw.githubusercontent.com/macrocosm-os/macrocosmos-py/main/docs/macrocosmos-white.png" media="(prefers-color-scheme: dark)">
+  <source srcset="https://raw.githubusercontent.com/macrocosm-os/macrocosmos-py/main/docs/macrocosmos-black.png" media="(prefers-color-scheme: light)">
+  <img alt="Macrocosmos" src="https://raw.githubusercontent.com/macrocosm-os/macrocosmos-py/main/docs/macrocosmos-black.png">
+</picture>
+
 <div align="center">
   
 # Macrocosmos Post-Training
