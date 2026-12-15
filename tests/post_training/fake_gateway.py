@@ -63,6 +63,10 @@ class FakeGateway:
         self.sessions: Dict[str, Dict[str, Any]] = {}
         self.jobs: Dict[str, Dict[str, Any]] = {}
         self.requests: List[httpx.Request] = []
+        # Results the client said it has (`DELETE` on a poll route), as paths. Sent
+        # in the background, so not in `requests`, and no injected failure is theirs.
+        self.released: List[str] = []
+        self.release_status = 204  # 405: a gateway without the route
         self.trainer: Dict[str, Dict[str, Any]] = {}  # model_id -> {step, pending}
         self.states: Dict[str, int] = {}  # save_state's path -> the step it saved
         self.loads: List[Dict[str, Any]] = []  # load_state calls the trainer ran
@@ -148,6 +152,9 @@ class FakeGateway:
     def _handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.host == "storage.test":
             return self._storage(request)
+        if request.method == "DELETE":
+            self.released.append(request.url.path)
+            return httpx.Response(self.release_status)
         if self.raise_next and request.url.path != "/v1/client/config":
             raise self.raise_next.pop(0)  # never reached the gateway: not recorded
         self.requests.append(request)

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -120,6 +121,26 @@ def test_sampling_returns_tokens_and_logprobs(service):
     ).result()
     assert len(response.sequences) == 4
     assert all(len(s.logprobs) == len(s.tokens) for s in response.sequences)
+
+
+@pytest.mark.parametrize("status", [204, 405])  # 405: a gateway without the route
+def test_a_result_that_arrived_is_released_on_the_gateway(gw, service, status):
+    gw.release_status = status
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    trainer.forward_backward([datum(8)], loss_fn="importance_sampling").result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    prompt = types.ModelInput.from_ints([1, 2, 3])
+    params = types.SamplingParams(max_tokens=4)
+    assert sampler.sample(prompt, num_samples=1, sampling_params=params).result()
+
+    want = sorted(  # every result read, once each, whatever the gateway answers
+        f"/v1/{'sampling' if 'results' in job else 'training'}/{handle}"
+        for handle, job in gw.jobs.items()
+    )
+    deadline = time.monotonic() + 5  # they are sent in the background
+    while len(gw.released) < len(want) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert sorted(gw.released) == want
 
 
 def test_futures_can_be_awaited(service):

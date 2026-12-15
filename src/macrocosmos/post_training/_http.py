@@ -201,6 +201,8 @@ _RETRIES = 4
 # retried for this long; a poll for its result keeps polling through failed
 # polls for this long (within the caller's own timeout).
 RIDE_OUT_S = 300.0
+# A release (`Gateway.release`) is given up after this long: it is only a hint.
+RELEASE_TIMEOUT_S = 10.0
 # The most a storage download may be: an adapter of the largest base models at a
 # high LoRA rank is a few GB.
 MAX_FETCH_BYTES = 16 * 1024**3
@@ -415,6 +417,7 @@ class Gateway:
         self._ahttp: Optional[httpx.AsyncClient] = None
         # At most MAX_CONNECTIONS of `arequest`'s sends at once (made with `_ahttp`).
         self._asends: Optional[asyncio.Semaphore] = None
+        self._releases: set = set()  # releases on their way (see `release`)
         # Signed storage URLs carry their own authorisation: never send them the API key.
         # Redirects are followed by `fetch` itself, only to URLs it allows.
         self._storage = httpx.Client(
@@ -530,10 +533,7 @@ class Gateway:
         before anything more is sent. `ready()`, if given, runs just before each
         send, once a send slot is free, and may raise to stop it."""
         content, headers, extra = self._prepare(body, None)
-        if self._ahttp is None:
-            self._ahttp = httpx.AsyncClient(**self._async_args)
-        if self._asends is None:  # made on the SDK's loop, as the client
-            self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
+        self._on_loop()
         steps = self._exchange(
             method,
             path,
@@ -563,6 +563,42 @@ class Gateway:
                     step = steps.send(None)
         except StopIteration as done:
             return done.value
+
+    def _on_loop(self) -> None:
+        """Make the async client and its send slots: on the SDK's loop, when first
+        used there."""
+        if self._ahttp is None:
+            self._ahttp = httpx.AsyncClient(**self._async_args)
+        if self._asends is None:
+            self._asends = asyncio.Semaphore(MAX_CONNECTIONS)
+
+    def release(self, path: str) -> None:
+        """Tell the gateway a finished result has arrived (`DELETE path`), so it
+        removes it now. Otherwise it keeps a result it has sent for a few minutes,
+        for a client whose reply was lost and asks again.
+
+        Only a hint: sent once, in the background on the SDK's loop, and nothing
+        waits for it or hears if it fails (an older gateway has no such route)."""
+        coro = self._release(path)
+        try:
+            sent = _loop.submit(coro)
+        except RuntimeError:  # the interpreter is shutting down
+            coro.close()
+            return
+        self._releases.add(sent)  # kept until done, so the task isn't collected
+        sent.add_done_callback(self._releases.discard)
+
+    async def _release(self, path: str) -> None:
+        try:
+            if self.closed:
+                return
+            self._on_loop()
+            async with self._asends:
+                await self._ahttp.request(
+                    "DELETE", url_path(path), timeout=RELEASE_TIMEOUT_S
+                )
+        except Exception:  # noqa: BLE001 - the gateway removes it later by itself
+            pass
 
     def _prepare(self, body: Any, timeout: Optional[float]) -> Any:
         if self.closed:
