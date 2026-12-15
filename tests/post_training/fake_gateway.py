@@ -27,7 +27,7 @@ class FakeGateway:
     def __init__(
         self,
         *,
-        models=("Qwen/Qwen3-4B", "Qwen/Qwen3-8B"),
+        models=("Qwen/Qwen3-4B", "Qwen/Qwen3.5-4B"),
         polls_until_done: int = 1,
         api_key: str = "test-key",
         max_body: int = MAX_BODY,

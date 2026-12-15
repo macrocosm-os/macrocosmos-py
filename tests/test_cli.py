@@ -339,11 +339,11 @@ def test_model_list(capsys, gw, logged_in):
     assert code == 0 and len(lines) == 4  # the header and 3 models, no title
     assert lines[0].split() == ["MODEL", "MAX", "CONTEXT", "TRAINABLE", "SAMPLEABLE"]
     assert lines[1].split() == ["Qwen/Qwen2-7B", "5120", "no", "no"]  # retired
-    assert lines[3].split() == ["Qwen/Qwen3-8B", "5120", "yes", "yes"]
+    assert lines[3].split() == ["Qwen/Qwen3.5-4B", "5120", "yes", "yes"]
     code, out, _ = cli(capsys, "model", "list", "--json")
     rows = {m["model_name"]: m for m in as_json(out)["models"]}
-    assert rows["Qwen/Qwen3-8B"] == {  # Tinker's SupportedModel fields
-        "model_name": "Qwen/Qwen3-8B",
+    assert rows["Qwen/Qwen3.5-4B"] == {  # Tinker's SupportedModel fields
+        "model_name": "Qwen/Qwen3.5-4B",
         "max_context_length": 5120,
         "trainable": True,
         "sampleable": True,
@@ -352,9 +352,9 @@ def test_model_list(capsys, gw, logged_in):
 
 
 def test_model_list_by_substring(capsys, gw, logged_in):
-    code, out, _ = cli(capsys, "model", "list", "qwen3-8", "--json")
+    code, out, _ = cli(capsys, "model", "list", "qwen3.5", "--json")
     assert code == 0
-    assert [m["model_name"] for m in as_json(out)["models"]] == ["Qwen/Qwen3-8B"]
+    assert [m["model_name"] for m in as_json(out)["models"]] == ["Qwen/Qwen3.5-4B"]
     code, out, err = cli(capsys, "model", "list", "llama")
     assert code == 1 and out == "" and "no model name contains 'llama'" in err
 

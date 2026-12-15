@@ -5,7 +5,7 @@
 
     with mc.PostTrainingClient() as client:       # MACROCOSMOS_POST_TRAINING_API_KEY
         training_client = client.create_lora_training_client(
-            base_model="Qwen/Qwen3-8B", rank=32
+            base_model="Qwen/Qwen3.5-4B", rank=32
         ).result()
         sampler = training_client.save_weights_and_get_sampling_client().result()
         result = sampler.sample(prompt, num_samples=8, sampling_params=params).result()

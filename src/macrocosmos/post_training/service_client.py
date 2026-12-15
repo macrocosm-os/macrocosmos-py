@@ -78,7 +78,7 @@ class PostTrainingClient:
 
         with mc.PostTrainingClient() as client:
             training_client = client.create_lora_training_client(
-                base_model="Qwen/Qwen3-8B", rank=32
+                base_model="Qwen/Qwen3.5-4B", rank=32
             ).result()
             ...
 
