@@ -441,6 +441,7 @@ class SamplingClient:
             attempt["replied_at"] = time.monotonic()  # the gateway answered
             if reply.get("results") is not None:
                 [result] = reply["results"]
+                self._gw.release(f"/sampling/{handle}")  # it's here
                 return result
             await self._sleep_until(time.monotonic() + delay, handle, started)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)

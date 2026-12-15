@@ -274,8 +274,12 @@ class Outage:
 
 
 def fetch_job(gateway: Any, handle: str) -> Dict[str, Any]:
-    """A training job's state now (`GET .../training/{handle}`): pending, done or failed."""
-    return gateway.request("GET", f"/training/{handle}")
+    """A training job's state now (`GET .../training/{handle}`): pending, done or
+    failed. A finished one is here now, so the gateway is told it can remove it."""
+    job = gateway.request("GET", f"/training/{handle}")
+    if isinstance(job, dict) and job.get("state") in ("done", "failed"):
+        gateway.release(f"/training/{handle}")
+    return job
 
 
 def job_phase(job: Any) -> Optional[str]:
