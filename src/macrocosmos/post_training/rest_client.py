@@ -439,13 +439,19 @@ def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
 
 
 def fetch_model_info(
-    gateway: Gateway, model_id: str, ride_out: Union[bool, float] = False
+    gateway: Gateway,
+    model_id: str,
+    ride_out: Union[bool, float] = False,
+    deadline: Optional[float] = None,
 ) -> GetInfoResponse:
     """`GET /v1/models/{model_id}`, as Tinker's `GetInfoResponse`. `ride_out`
     (a create or resume reading it at startup) waits out a busy gateway as a
     training call does; a plain lookup keeps the usual few retries."""
     reply = gateway.request(
-        "GET", f"/models/{quote(model_id, safe='')}", ride_out=ride_out
+        "GET",
+        f"/models/{quote(model_id, safe='')}",
+        ride_out=ride_out,
+        deadline=deadline,
     )
     data = reply.get("model_data") or {}
     return GetInfoResponse(

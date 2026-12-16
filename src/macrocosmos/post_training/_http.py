@@ -438,6 +438,7 @@ class Gateway:
         pause_on_billing: bool = True,
         maybe_taken: Optional[Callable[[], None]] = None,
         ride_out: Union[bool, float] = False,
+        deadline: Optional[float] = None,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -466,6 +467,10 @@ class Gateway:
         to RIDE_OUT_S seconds, as Tinker does. A number is that window instead
         (a caller's remaining time, at most RIDE_OUT_S).
 
+        `deadline` (a `time.monotonic()` value) is a caller's own limit: no wait
+        or send outlasts it, and once it passes nothing more is sent (the last
+        failure is raised).
+
         `maybe_taken()`, if given, runs whenever a send may have been carried out:
         a 2xx (whose reply may still be unreadable), the connection dropped after
         sending, a 5xx other than 503. So the caller can tell a failure that left
@@ -489,19 +494,24 @@ class Gateway:
             pause_on_billing,
             taken,
             _window(ride_out),
+            deadline,
         )
         try:
             step = next(steps)
             while True:
                 if step is None:
                     _check_cancelled(method, path)
+                    send = dict(extra)
+                    if deadline is not None:  # no send outlasts the caller's limit
+                        left = max(deadline - time.monotonic(), 0.001)
+                        send["timeout"] = min(send.get("timeout") or left, left)
                     try:
                         resp = self._http.request(
                             method,
                             url_path(path),
                             content=content,
                             headers=headers,
-                            **extra,
+                            **send,
                         )
                     except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
@@ -622,6 +632,7 @@ class Gateway:
         pause_on_billing: bool,
         maybe_taken: Optional[Callable[[], None]] = None,
         ride_out_s: Optional[float] = None,
+        deadline: Optional[float] = None,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
@@ -733,8 +744,20 @@ class Gateway:
                     return _final(resp)
                 last = resp
                 wait = _retry_after(resp)
-            yield _backoff(spent - 1) if wait is None else max(wait, _MIN_RETRY_WAIT_S)
-            if ride_until is not None and time.monotonic() >= ride_until:
+            pause = (
+                _backoff(spent - 1) if wait is None else max(wait, _MIN_RETRY_WAIT_S)
+            )
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:  # the caller's limit: nothing more is sent
+                    if isinstance(last, httpx.Response):
+                        return _final(last)
+                    raise APIConnectionError(f"{method} {path}: {last}") from last
+                pause = min(pause, left)
+            yield pause
+            if (ride_until is not None and time.monotonic() >= ride_until) or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
                 # The window ended during the wait: don't send once more.
                 if isinstance(last, httpx.Response):
                     return _final(last)

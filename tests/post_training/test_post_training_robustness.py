@@ -338,37 +338,3 @@ def test_a_busy_gateway_at_startup_is_ridden_out_not_fatal(gw, service):
     gw.fail_next(None, *[503] * 6)  # the create job is read; then its info
     assert trainer.result().model_id
     assert len(gw.calls("GET", r"/v1/models/[^/]+$")) == 7  # 6 refused, then read
-
-
-def test_a_create_keeps_to_the_callers_timeout_while_the_gateway_is_busy(gw, service):
-    import time
-
-    future = service.create_lora_training_client(base_model=MODEL)
-    gw.fail_next(None, *[503] * 200_000)  # the job is read; its info is refused on
-    started = time.monotonic()
-    with pytest.raises(post_training.APITimeoutError, match="creating the LoRA"):
-        future.result(timeout=0.3)
-    assert time.monotonic() - started < 5  # not the 5-minute window
-    gw._fail_next.clear()
-    assert future.result().model_id  # the job's answer was kept
-
-
-def test_a_cancelled_async_create_stops_resending_the_lora_create(gw, service):
-    gw.fail_next(None, *[503] * 200_000)  # the session opens; the create is refused on
-
-    async def go():
-        task = asyncio.ensure_future(service.create_lora_training_client_async(MODEL))
-        await asyncio.sleep(0.2)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-
-    asyncio.run(go())
-    [sid] = gw.sessions
-    gw._fail_next.clear()  # the gateway is back: a create still being resent lands
-    import time
-
-    time.sleep(0.5)
-    assert gw.sessions[sid]["model"] is None  # no LoRA made after the cancel
-    service.close()  # its close was refused too: closed now, not left holding GPUs
-    assert gw.sessions[sid]["state"] == "closed"

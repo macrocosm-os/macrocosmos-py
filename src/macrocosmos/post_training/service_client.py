@@ -287,7 +287,8 @@ class PostTrainingClient:
                 info = fetch_model_info(
                     self._gw,
                     created["model_id"],
-                    ride_out=max(deadline - time.monotonic(), 0.0),
+                    ride_out=True,
+                    deadline=deadline,
                 )
             except _TRANSIENT as e:
                 if time.monotonic() >= deadline and not isinstance(e, APITimeoutError):
