@@ -391,3 +391,70 @@ def test_an_async_create_that_succeeds_keeps_its_session(gw):
         trainer = asyncio.run(create(service))
         step(trainer)
         assert gw.sessions[trainer.session_id]["state"] == "open"
+
+
+# --- a busy gateway at startup, in real time (no backoff patched out) -----------------
+
+
+@pytest.mark.parametrize("wait", [0.05, 30.0])  # short waits, and waits past the limit
+def test_a_create_keeps_to_the_callers_timeout_while_the_gateway_is_busy(
+    gw, monkeypatch, wait
+):
+    import time
+
+    monkeypatch.setattr(_http, "_backoff", lambda attempt: wait)
+    with client(gw) as service:
+        future = service.create_lora_training_client(MODEL)
+        gw.fail_next(None, *[503] * 10_000)  # the job is read; its info is refused on
+        started = time.monotonic()
+        with pytest.raises(pt.APITimeoutError, match="creating the LoRA"):
+            future.result(timeout=1.0)
+        assert time.monotonic() - started < 2.5  # the caller's limit, not the window
+        gw._fail_next.clear()
+        assert future.result().model_id  # the job's answer was kept
+
+
+def test_a_cancelled_async_create_stops_resending_the_lora_create(gw, monkeypatch):
+    import time
+
+    monkeypatch.setattr(_http, "_backoff", lambda attempt: 0.01)
+    with client(gw) as service:
+        gw.fail_next(None, *[503] * 10_000)  # the session opens; the create is refused
+
+        async def go():
+            task = asyncio.ensure_future(
+                service.create_lora_training_client_async(MODEL)
+            )
+            await asyncio.sleep(0.2)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        asyncio.run(go())
+        [sid] = gw.sessions
+        gw._fail_next.clear()  # the gateway is back: a create still being resent lands
+        time.sleep(0.5)  # real time: resends every 10 ms would have landed by now
+        assert gw.sessions[sid]["model"] is None  # no LoRA made after the cancel
+        service.close()  # its close was refused too: closed now, not holding GPUs
+        assert gw.sessions[sid]["state"] == "closed"
+
+
+@pytest.mark.parametrize(
+    "request_timeout, wait_timeout", [(30.0, None), (2.0, 60.0), (30.0, 1.0)]
+)
+def test_a_create_keeps_the_shorter_of_the_http_and_caller_timeouts(
+    gw, request_timeout, wait_timeout
+):
+    # The caller's deadline caps each send, but never lengthens the client's own
+    # HTTP timeout (30 s by default) to the whole wait.
+    with client(gw, timeout=request_timeout) as service:
+        future = service.create_lora_training_client(MODEL)
+        assert future.result(timeout=wait_timeout).model_id
+        [req] = gw.calls("GET", r"/v1/models/[^/]+$")
+        limit = req.extensions["timeout"]
+        most = (
+            request_timeout
+            if wait_timeout is None
+            else min(request_timeout, wait_timeout)
+        )
+        assert 0 < limit["read"] <= most and 0 < limit["connect"] <= most

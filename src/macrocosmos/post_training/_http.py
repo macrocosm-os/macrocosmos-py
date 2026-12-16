@@ -23,6 +23,7 @@ from typing import (
     Generator,
     Iterator,
     Optional,
+    Union,
 )
 from urllib.parse import urljoin, urlsplit
 
@@ -436,7 +437,8 @@ class Gateway:
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
         maybe_taken: Optional[Callable[[], None]] = None,
-        ride_out: bool = False,
+        ride_out: Union[bool, float] = False,
+        deadline: Optional[float] = None,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -462,7 +464,12 @@ class Gateway:
 
         `ride_out=True` (training sends, which the gateway dedupes) replaces the
         retry counts with a time limit: the request is retried as above for up
-        to RIDE_OUT_S seconds, as Tinker does.
+        to RIDE_OUT_S seconds, as Tinker does. A number is that window instead
+        (a caller's remaining time, at most RIDE_OUT_S).
+
+        `deadline` (a `time.monotonic()` value) is a caller's own limit: no wait
+        or send outlasts it, and once it passes nothing more is sent (the last
+        failure is raised).
 
         `maybe_taken()`, if given, runs whenever a send may have been carried out:
         a 2xx (whose reply may still be unreadable), the connection dropped after
@@ -486,20 +493,28 @@ class Gateway:
             busy_retries,
             pause_on_billing,
             taken,
-            RIDE_OUT_S if ride_out else None,
+            _window(ride_out),
+            deadline,
         )
         try:
             step = next(steps)
             while True:
                 if step is None:
                     _check_cancelled(method, path)
+                    send = dict(extra)
+                    if deadline is not None:  # no send outlasts the caller's limit
+                        left = max(deadline - time.monotonic(), 0.001)
+                        configured = send.get("timeout", self._http.timeout.read)
+                        send["timeout"] = (
+                            left if configured is None else min(configured, left)
+                        )
                     try:
                         resp = self._http.request(
                             method,
                             url_path(path),
                             content=content,
                             headers=headers,
-                            **extra,
+                            **send,
                         )
                     except (httpx.TransportError, httpx.DecodingError) as e:
                         step = steps.throw(e)
@@ -620,6 +635,7 @@ class Gateway:
         pause_on_billing: bool,
         maybe_taken: Optional[Callable[[], None]] = None,
         ride_out_s: Optional[float] = None,
+        deadline: Optional[float] = None,
     ) -> Generator[Optional[float], Any, Any]:
         """`request`'s retry and pause rules, without the I/O, for both drivers:
         it yields None to have the request sent (the response is sent back in,
@@ -637,7 +653,7 @@ class Gateway:
         # The last failure, raised (or decoded) if the window ends while waiting.
         last: Any = None
 
-        def again(busy: bool) -> bool:
+        def again(busy: bool, why: str = "") -> bool:
             """Whether to retry; if so, counts it."""
             nonlocal spent, ride_until
             if ride_out_s is not None:
@@ -648,10 +664,11 @@ class Gateway:
                     return False
                 if spent == _RETRIES:  # where the count would have given up: say so
                     logger.warning(
-                        "%s %s: the gateway is busy or unreachable; still retrying, "
-                        "for up to %.0f s in all",
+                        "%s %s: the gateway is busy or unreachable (%s); still "
+                        "retrying, for up to %.0f s in all",
                         method,
                         path,
+                        why or "no reply",
                         ride_out_s,
                     )
                 spent += 1
@@ -668,7 +685,7 @@ class Gateway:
             try:
                 resp = yield None
             except _NOT_SENT as e:
-                if not again(busy=True):
+                if not again(busy=True, why=type(e).__name__):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
                 last = e
             except httpx.DecodingError as e:
@@ -682,7 +699,7 @@ class Gateway:
             except httpx.TransportError as e:
                 if maybe_taken is not None:
                     maybe_taken()
-                if not (idempotent and again(busy=False)):
+                if not (idempotent and again(busy=False, why=type(e).__name__)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
                 last = e
             else:
@@ -715,7 +732,7 @@ class Gateway:
                     # and isn't credit-checked, so it says nothing about credit.
                     self._billing.resumed()
                 if status in _NOT_ACCEPTED:
-                    retry = again(busy=True)
+                    retry = again(busy=True, why=str(status))
                 else:
                     # A 500 on a read is retried too: a GET changes nothing, so
                     # asking again is safe (a gateway that is down answers 500).
@@ -724,14 +741,26 @@ class Gateway:
                         and (
                             status in _MAYBE_DONE or (status == 500 and method == "GET")
                         )
-                        and again(busy=False)
+                        and again(busy=False, why=str(status))
                     )
                 if not retry:
                     return _final(resp)
                 last = resp
                 wait = _retry_after(resp)
-            yield _backoff(spent - 1) if wait is None else max(wait, _MIN_RETRY_WAIT_S)
-            if ride_until is not None and time.monotonic() >= ride_until:
+            pause = (
+                _backoff(spent - 1) if wait is None else max(wait, _MIN_RETRY_WAIT_S)
+            )
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:  # the caller's limit: nothing more is sent
+                    if isinstance(last, httpx.Response):
+                        return _final(last)
+                    raise APIConnectionError(f"{method} {path}: {last}") from last
+                pause = min(pause, left)
+            yield pause
+            if (ride_until is not None and time.monotonic() >= ride_until) or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
                 # The window ended during the wait: don't send once more.
                 if isinstance(last, httpx.Response):
                     return _final(last)
@@ -1066,6 +1095,16 @@ def _seconds(value: Any, default: float) -> float:
 def _jittered(seconds: float) -> float:
     """`seconds` plus a random 0 to _JITTER of it: never less than asked."""
     return seconds * (1 + random.uniform(0, _JITTER))
+
+
+def _window(ride_out: Union[bool, float]) -> Optional[float]:
+    """`request`'s `ride_out` as seconds: True is RIDE_OUT_S, a number is itself
+    (at most RIDE_OUT_S, at least 0), False is no window (counted retries)."""
+    if ride_out is True:
+        return RIDE_OUT_S
+    if ride_out is False:
+        return None
+    return min(max(float(ride_out), 0.0), RIDE_OUT_S)
 
 
 def _backoff(attempt: int) -> float:
