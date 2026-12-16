@@ -335,9 +335,16 @@ def _interactive() -> bool:
     return sys.stdin.isatty()
 
 
+# Where a user creates an API key (the Macrocosmos platform, after signing in).
+KEYS_URL = "https://platform.macrocosmos.ai"
+
+
 def _read_key(out: Output) -> str:
     if _interactive():
-        out.note("Paste an API key for your Macrocosmos organization.")
+        out.note(
+            "Paste an API key for your Macrocosmos organization.\n"
+            f"Don't have one? Create it at {KEYS_URL}"
+        )
         key = getpass.getpass("API key: ")
     else:  # piped: printf %s "$KEY" | mc auth login
         key = sys.stdin.readline()

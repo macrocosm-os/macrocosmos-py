@@ -375,7 +375,8 @@ class Gateway:
         if not api_key:
             raise error_for_status(
                 401,
-                f"No API key: run `mc auth login`, set {API_KEY_ENV}, or pass api_key=",
+                f"No API key: run `mc auth login`, set {API_KEY_ENV}, or pass api_key=. "
+                "Create a key at https://platform.macrocosmos.ai",
             )
         check_api_key(api_key)
         headers = {

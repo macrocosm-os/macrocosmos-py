@@ -603,3 +603,13 @@ def test_service_text_with_control_characters_is_shown_escaped(capsys, lc, logge
     state["body"] = {**ME, "orgs": [{**ME["orgs"][0], "name": "Ac\x1b[2Jme"}]}
     code, out, _ = cli(capsys, "auth", "whoami")
     assert code == 0 and "\x1b[2J" not in out and "Ac\\x1b[2Jme" in out
+
+
+def test_login_says_where_to_get_a_key(capsys, gw, monkeypatch):
+    from macrocosmos.cli import commands
+
+    monkeypatch.setattr(commands, "_interactive", lambda: True)
+    monkeypatch.setattr(commands.getpass, "getpass", lambda prompt: "test-key")
+    code, _, err = cli(capsys, "auth", "login")
+    assert code == 0
+    assert "https://platform.macrocosmos.ai" in err
