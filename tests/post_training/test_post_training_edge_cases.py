@@ -206,6 +206,35 @@ def test_compute_logprobs_scores_the_prompt_with_one_sampled_token(gw):
         assert (sent["max_tokens"], sent["prompt_logprobs"]) == (1, True)
 
 
+def test_compute_logprobs_keeps_only_the_last_n_as_tinker_does(gw):
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        last_two = sampler.compute_logprobs([5, 6, 7, 8], prompt_logprobs_last_n=2)
+        assert last_two.result() == [None, None, -0.25, -0.25]
+        assert asyncio.run(
+            sampler.compute_logprobs_async([5, 6, 7], prompt_logprobs_last_n=1)
+        ) == [None, None, -0.25]
+        sent = len(gw.calls("POST", r".+/sampling"))
+        for bad in (0, 4):  # 1 to len(prompt) - 1, as on Tinker
+            with pytest.raises(ValueError, match="prompt_logprobs_last_n"):
+                sampler.compute_logprobs([5, 6, 7, 8], prompt_logprobs_last_n=bad)
+        assert len(gw.calls("POST", r".+/sampling")) == sent  # refused before sending
+
+
+def test_awaiting_compute_logprobs_waits_like_a_sample(gw):
+    from macrocosmos.post_training import sampling_client
+
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        future = sampler.compute_logprobs([5, 6, 7])
+        assert isinstance(future, sampling_client._SampleFuture)
+
+        async def wait():
+            return await future
+
+        assert asyncio.run(wait()) == [None, -0.25, -0.25]
+
+
 def test_create_sampling_client_takes_tinkers_argument_order(gw):
     with client(gw) as service:
         sampler = service.create_sampling_client(None, MODEL)
