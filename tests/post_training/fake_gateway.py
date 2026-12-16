@@ -752,6 +752,7 @@ SAMPLE_PROMPT_FIELDS = {
     "seed",
     "stop",
     "stop_token_ids",
+    "prompt_logprobs",  # iota-post-training#285
 }
 
 
