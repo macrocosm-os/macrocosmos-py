@@ -5,7 +5,17 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, TypeVar
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    NoReturn,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 from urllib.parse import quote
 
 from ._http import Gateway
@@ -428,11 +438,15 @@ def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
     )
 
 
-def fetch_model_info(gateway: Gateway, model_id: str) -> GetInfoResponse:
-    """`GET /v1/models/{model_id}`, as Tinker's `GetInfoResponse`."""
-    # Ridden out like a training call: a create or resume reads it right after the
-    # model is made, and a busy gateway then must not end the run.
-    reply = gateway.request("GET", f"/models/{quote(model_id, safe='')}", ride_out=True)
+def fetch_model_info(
+    gateway: Gateway, model_id: str, ride_out: Union[bool, float] = False
+) -> GetInfoResponse:
+    """`GET /v1/models/{model_id}`, as Tinker's `GetInfoResponse`. `ride_out`
+    (a create or resume reading it at startup) waits out a busy gateway as a
+    training call does; a plain lookup keeps the usual few retries."""
+    reply = gateway.request(
+        "GET", f"/models/{quote(model_id, safe='')}", ride_out=ride_out
+    )
     data = reply.get("model_data") or {}
     return GetInfoResponse(
         model_id=reply["model_id"],

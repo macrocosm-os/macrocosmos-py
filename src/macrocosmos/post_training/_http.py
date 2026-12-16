@@ -23,6 +23,7 @@ from typing import (
     Generator,
     Iterator,
     Optional,
+    Union,
 )
 from urllib.parse import urljoin, urlsplit
 
@@ -436,7 +437,7 @@ class Gateway:
         timeout: Optional[float] = None,
         pause_on_billing: bool = True,
         maybe_taken: Optional[Callable[[], None]] = None,
-        ride_out: bool = False,
+        ride_out: Union[bool, float] = False,
     ) -> Any:
         """Send one request; return the decoded JSON or raise a typed error.
 
@@ -462,7 +463,8 @@ class Gateway:
 
         `ride_out=True` (training sends, which the gateway dedupes) replaces the
         retry counts with a time limit: the request is retried as above for up
-        to RIDE_OUT_S seconds, as Tinker does.
+        to RIDE_OUT_S seconds, as Tinker does. A number is that window instead
+        (a caller's remaining time, at most RIDE_OUT_S).
 
         `maybe_taken()`, if given, runs whenever a send may have been carried out:
         a 2xx (whose reply may still be unreadable), the connection dropped after
@@ -486,7 +488,7 @@ class Gateway:
             busy_retries,
             pause_on_billing,
             taken,
-            RIDE_OUT_S if ride_out else None,
+            _window(ride_out),
         )
         try:
             step = next(steps)
@@ -1067,6 +1069,16 @@ def _seconds(value: Any, default: float) -> float:
 def _jittered(seconds: float) -> float:
     """`seconds` plus a random 0 to _JITTER of it: never less than asked."""
     return seconds * (1 + random.uniform(0, _JITTER))
+
+
+def _window(ride_out: Union[bool, float]) -> Optional[float]:
+    """`request`'s `ride_out` as seconds: True is RIDE_OUT_S, a number is itself
+    (at most RIDE_OUT_S, at least 0), False is no window (counted retries)."""
+    if ride_out is True:
+        return RIDE_OUT_S
+    if ride_out is False:
+        return None
+    return min(max(float(ride_out), 0.0), RIDE_OUT_S)
 
 
 def _backoff(attempt: int) -> float:

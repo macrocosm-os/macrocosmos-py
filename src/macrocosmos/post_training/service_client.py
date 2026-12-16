@@ -3,19 +3,21 @@ from __future__ import annotations
 import asyncio
 import atexit
 import concurrent.futures
+import contextlib
 import logging
 import os
 import secrets
 import threading
 import time
 import urllib.parse
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set
 
 import httpx
 
 from . import _http
 from ._http import Gateway
 from .errors import (
+    APITimeoutError,
     ConflictError,
     NotFoundError,
     NotSupportedError,
@@ -194,13 +196,22 @@ class PostTrainingClient:
         try:
             # The session already has the base model.
             # Out of credit fails here at once, as opening the session does.
-            created = self._gw.request(
-                "POST",
-                f"/sessions/{session_id}/models",
-                {"lora": lora},
-                pause_on_billing=False,
-                ride_out=True,  # a busy gateway at startup pauses, as training does
-            )
+            # Its own cancellation scope: the session's open committed the async
+            # caller's, but until the gateway may have taken the create, a cancel
+            # still stops its resends (and the session is closed below).
+            outer = _http._scope.current
+            inner = None
+            if outer is not None:
+                inner = _http.CancelScope()
+                inner.event = outer.event
+            with _http.cancel_scope(inner) if inner is not None else _no_scope():
+                created = self._gw.request(
+                    "POST",
+                    f"/sessions/{session_id}/models",
+                    {"lora": lora},
+                    pause_on_billing=False,
+                    ride_out=True,  # a busy gateway at startup pauses, as training does
+                )
             if not (
                 isinstance(created, dict)
                 and isinstance(created.get("handle"), str)
@@ -254,12 +265,14 @@ class PostTrainingClient:
             )
 
         def resolve(timeout: Optional[float]) -> TrainingClient:
+            limit = DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout
+            deadline = time.monotonic() + limit
             try:
                 if "result" not in read:
                     read["result"] = wait_for_job(
                         self._gw,
                         created["handle"],
-                        DEFAULT_TRAIN_TIMEOUT_S if timeout is None else timeout,
+                        limit,
                         what=f"creating the LoRA on {base_model}",
                         on_wait=tell_waiting,
                     )
@@ -270,8 +283,19 @@ class PostTrainingClient:
                 self._release(session_id)
                 raise
             try:
-                info = fetch_model_info(self._gw, created["model_id"])
-            except _TRANSIENT:
+                # Ridden out like a training call, but within the caller's time.
+                info = fetch_model_info(
+                    self._gw,
+                    created["model_id"],
+                    ride_out=max(deadline - time.monotonic(), 0.0),
+                )
+            except _TRANSIENT as e:
+                if time.monotonic() >= deadline and not isinstance(e, APITimeoutError):
+                    # The job's answer is kept: waiting again reads only the info.
+                    raise APITimeoutError(
+                        f"creating the LoRA on {base_model}: not finished after "
+                        f"{limit:g}s (the gateway is busy: {e})"
+                    ) from e
                 raise  # wait again to retry
             except BaseException:
                 self._release(session_id)
@@ -405,7 +429,7 @@ class PostTrainingClient:
     ) -> APIFuture[TrainingClient]:
         refuse_options("create_training_client_from_state", weights_access_token=token)
         try:
-            source = fetch_model_info(self._gw, parse_state_path(path))
+            source = fetch_model_info(self._gw, parse_state_path(path), ride_out=True)
         except NotFoundError as e:
             raise NotFoundError(
                 f"{e} (resuming from {path})", status_code=404, body=e.body
@@ -766,6 +790,11 @@ _TINKER_ORDER = (
     "Tinker's ServiceClient takes (user_metadata, project_id). "
     "Pass those by keyword: user_metadata=..., project_id=..."
 )
+
+
+@contextlib.contextmanager
+def _no_scope() -> Iterator[None]:
+    yield
 
 
 def _check_positional(api_key: Any, base_url: Any) -> None:

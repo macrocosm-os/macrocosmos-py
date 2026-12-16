@@ -321,7 +321,7 @@ def test_a_call_turned_down_when_resent_doesnt_stop_the_step(
 def test_a_model_that_cant_be_read_releases_its_session(gw, monkeypatch):
     from macrocosmos.post_training import service_client
 
-    def missing(_gw, _model_id):
+    def missing(_gw, _model_id, **_kw):
         raise tinker.NotFoundError("model not found", status_code=404)
 
     monkeypatch.setattr(service_client, "fetch_model_info", missing)
