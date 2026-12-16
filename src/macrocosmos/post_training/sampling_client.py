@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 import weakref
-from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
+from typing import Any, Awaitable, Callable, Dict, Generator, List, Optional
 
 from . import _loop
 from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
@@ -96,7 +96,9 @@ class SamplingClient:
         the SDK's own event loop. `.result()` waits for it; `await` waits
         without holding a thread, and cancelling the await cancels the sample.
         Takes Tinker's arguments: `sampling_params`, then the prompt-logprob
-        options, which aren't supported yet and raise `NotSupportedError` here.
+        options. `include_prompt_logprobs=True` fills the response's
+        `prompt_logprobs`, one per prompt token (None for the first); the others
+        (top-k, targets, last-n) aren't supported yet and raise `NotSupportedError`.
         Each sequence comes back with its tokens' logprobs, which RL losses need.
         """
         body = self._request_body(prompt, num_samples, *args, **kw)
@@ -119,7 +121,6 @@ class SamplingClient:
         """The /v1/sampling request for `sample`'s arguments, built once: every
         send of this sample sends it, whatever the caller does to `prompt` since."""
         asked = {
-            "include_prompt_logprobs": include_prompt_logprobs,
             "topk_prompt_logprobs": topk_prompt_logprobs,
             "topk_sample_logprobs": topk_sample_logprobs,
             "target_prompt_logprobs": target_prompt_logprobs is not None,
@@ -137,6 +138,8 @@ class SamplingClient:
             "logprobs": True,
             **_sampling_options(sampling_params),
         }
+        if include_prompt_logprobs:
+            entry["prompt_logprobs"] = True
         body: Dict[str, Any] = {"session_id": self.session_id, "prompts": [entry]}
         # A sampler made from a save asks for that save; otherwise the session's
         # newest save answers.
@@ -156,11 +159,21 @@ class SamplingClient:
         """`await sampler.sample(...)`, which Tinker 0.41 recommends instead."""
         return await self.sample(prompt, num_samples, sampling_params, *args, **kw)
 
-    def compute_logprobs(self, *_: Any, **__: Any) -> NoReturn:
-        raise NotSupportedError("compute_logprobs is not supported yet")
+    def compute_logprobs(self, prompt: Any) -> APIFuture[List[Optional[float]]]:
+        """The model's logprob of each token of `prompt` given the ones before it, as
+        on Tinker: one per token, None for the first. What a teacher scores a
+        student's tokens with in distillation. It samples one token to get them."""
+        sample = self.sample(prompt, 1, _ONE_TOKEN, include_prompt_logprobs=True)
+        return APIFuture(
+            lambda timeout: _prompt_logprobs(sample.result(timeout)),
+            label="compute_logprobs",
+        )
 
-    async def compute_logprobs_async(self, *args: Any, **kwargs: Any) -> NoReturn:
-        self.compute_logprobs(*args, **kwargs)
+    async def compute_logprobs_async(self, prompt: Any) -> List[Optional[float]]:
+        """`await sampler.compute_logprobs(prompt)`."""
+        return _prompt_logprobs(
+            await self.sample_async(prompt, 1, _ONE_TOKEN, include_prompt_logprobs=True)
+        )
 
     def get_tokenizer(self) -> Tokenizer:
         """The base model's tokenizer, loaded locally from the Hugging Face Hub."""
@@ -655,7 +668,20 @@ def _response(result: Dict[str, Any]) -> SampleResponse:
         ],
         policy_version=result.get("policy_version"),
         prompt_cache_hit_tokens=(result.get("usage") or {}).get("cached_tokens") or 0,
+        prompt_logprobs=result.get("prompt_logprobs"),
     )
+
+
+# compute_logprobs reads the prompt's logprobs; the one token it samples is thrown away.
+_ONE_TOKEN = SamplingParams(max_tokens=1)
+
+
+def _prompt_logprobs(response: SampleResponse) -> List[Optional[float]]:
+    if response.prompt_logprobs is None:
+        raise RequestFailedError(
+            "the gateway sent no prompt logprobs: it predates include_prompt_logprobs"
+        )
+    return list(response.prompt_logprobs)
 
 
 def _sampling_options(params: Any) -> Dict[str, Any]:

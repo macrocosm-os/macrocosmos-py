@@ -617,6 +617,14 @@ class FakeGateway:
                         ),
                         "completion_tokens": sum(len(x["tokens"]) for x in seqs),
                     },
+                    **(
+                        {
+                            "prompt_logprobs": [None]
+                            + [-0.25] * (len(p["prompt_tokens"]) - 1)
+                        }
+                        if p.get("prompt_logprobs")
+                        else {}
+                    ),
                 }
             )
         self.jobs[handle] = {"polls": 0, "results": results}
