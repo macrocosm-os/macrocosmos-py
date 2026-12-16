@@ -430,7 +430,9 @@ def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
 
 def fetch_model_info(gateway: Gateway, model_id: str) -> GetInfoResponse:
     """`GET /v1/models/{model_id}`, as Tinker's `GetInfoResponse`."""
-    reply = gateway.request("GET", f"/models/{quote(model_id, safe='')}")
+    # Ridden out like a training call: a create or resume reads it right after the
+    # model is made, and a busy gateway then must not end the run.
+    reply = gateway.request("GET", f"/models/{quote(model_id, safe='')}", ride_out=True)
     data = reply.get("model_data") or {}
     return GetInfoResponse(
         model_id=reply["model_id"],

@@ -54,10 +54,14 @@ def test_a_failed_model_create_releases_its_session_at_once(gw, service):
     assert session["state"] == "closed"
 
 
-def test_a_model_create_waited_on_again_doesnt_read_its_job_again(gw, service):
-    # The create job is read, then the model's info fails for now (503s).
+def test_a_model_create_waited_on_again_doesnt_read_its_job_again(
+    gw, service, monkeypatch
+):
+    # The create job is read, then the model's info fails for longer than the
+    # outage window (none here), so the wait raises.
     future = service.create_lora_training_client(base_model=MODEL)
-    gw.fail_next(None, 503, 503, 503, 503, 503)
+    monkeypatch.setattr(_http, "RIDE_OUT_S", 0.0)
+    gw.fail_next(None, 503)
     with pytest.raises(post_training.InternalServerError):
         future.result()
     trainer = future.result()  # the job's answer was kept: it's gone once read
@@ -321,3 +325,15 @@ def test_a_sampling_result_poll_gives_up_after_its_retries(gw, service):
         sampler.sample([1, 2, 3], num_samples=1).result()
     gw._fail_next.clear()  # the rest were for polls never made
     assert len(gw.calls("POST", r"/v1/sampling$")) == 1
+
+
+def test_a_busy_gateway_at_startup_is_ridden_out_not_fatal(gw, service):
+    # 503s on opening the session, creating the LoRA and reading its info (the
+    # calls that ended runs during a gateway restart) are waited out, as a
+    # training call's are, instead of 4 quick retries.
+    gw.fail_next(*[503] * 6)  # opening the session
+    trainer = service.create_lora_training_client(base_model=MODEL)
+    gw.fail_next(None, *[503] * 6)  # the create job is read; then its info
+    assert trainer.result().model_id
+    assert len(gw.calls("POST", r"/v1/sessions$")) == 7  # 6 refused, then opened
+    assert len(gw.calls("GET", r"/v1/models/[^/]+$")) == 7  # 6 refused, then read

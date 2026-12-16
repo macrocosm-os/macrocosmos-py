@@ -199,6 +199,7 @@ class PostTrainingClient:
                 f"/sessions/{session_id}/models",
                 {"lora": lora},
                 pause_on_billing=False,
+                ride_out=True,  # a busy gateway at startup pauses, as training does
             )
             if not (
                 isinstance(created, dict)
@@ -579,6 +580,9 @@ class PostTrainingClient:
                         idempotent=named,
                         pause_on_billing=False,
                         maybe_taken=maybe_taken,
+                        # A busy gateway (503, 429) is waited out as for training;
+                        # resends are safe under the client's session id.
+                        ride_out=True,
                     )
                 except UnprocessableEntityError as e:
                     # Only the gateway's own "unknown field" refusal means an older
@@ -601,6 +605,7 @@ class PostTrainingClient:
                         body,
                         idempotent=False,
                         pause_on_billing=False,
+                        ride_out=True,  # only 503/429 ("not taken") are retried
                     )
                 # A 2xx that isn't the session asked for (unreadable, cut short,
                 # another id) may have opened it all the same: only the id this

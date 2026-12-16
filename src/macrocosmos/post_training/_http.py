@@ -637,7 +637,7 @@ class Gateway:
         # The last failure, raised (or decoded) if the window ends while waiting.
         last: Any = None
 
-        def again(busy: bool) -> bool:
+        def again(busy: bool, why: str = "") -> bool:
             """Whether to retry; if so, counts it."""
             nonlocal spent, ride_until
             if ride_out_s is not None:
@@ -648,10 +648,11 @@ class Gateway:
                     return False
                 if spent == _RETRIES:  # where the count would have given up: say so
                     logger.warning(
-                        "%s %s: the gateway is busy or unreachable; still retrying, "
-                        "for up to %.0f s in all",
+                        "%s %s: the gateway is busy or unreachable (%s); still "
+                        "retrying, for up to %.0f s in all",
                         method,
                         path,
+                        why or "no reply",
                         ride_out_s,
                     )
                 spent += 1
@@ -668,7 +669,7 @@ class Gateway:
             try:
                 resp = yield None
             except _NOT_SENT as e:
-                if not again(busy=True):
+                if not again(busy=True, why=type(e).__name__):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
                 last = e
             except httpx.DecodingError as e:
@@ -682,7 +683,7 @@ class Gateway:
             except httpx.TransportError as e:
                 if maybe_taken is not None:
                     maybe_taken()
-                if not (idempotent and again(busy=False)):
+                if not (idempotent and again(busy=False, why=type(e).__name__)):
                     raise APIConnectionError(f"{method} {path}: {e}") from e
                 last = e
             else:
@@ -715,7 +716,7 @@ class Gateway:
                     # and isn't credit-checked, so it says nothing about credit.
                     self._billing.resumed()
                 if status in _NOT_ACCEPTED:
-                    retry = again(busy=True)
+                    retry = again(busy=True, why=str(status))
                 else:
                     # A 500 on a read is retried too: a GET changes nothing, so
                     # asking again is safe (a gateway that is down answers 500).
@@ -724,7 +725,7 @@ class Gateway:
                         and (
                             status in _MAYBE_DONE or (status == 500 and method == "GET")
                         )
-                        and again(busy=False)
+                        and again(busy=False, why=str(status))
                     )
                 if not retry:
                     return _final(resp)
