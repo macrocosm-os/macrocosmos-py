@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 import weakref
-from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
+from typing import Any, Awaitable, Callable, Dict, Generator, List, Optional
 
 from . import _loop
 from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
@@ -96,7 +96,9 @@ class SamplingClient:
         the SDK's own event loop. `.result()` waits for it; `await` waits
         without holding a thread, and cancelling the await cancels the sample.
         Takes Tinker's arguments: `sampling_params`, then the prompt-logprob
-        options, which aren't supported yet and raise `NotSupportedError` here.
+        options. `include_prompt_logprobs=True` fills the response's
+        `prompt_logprobs`, one per prompt token (None for the first); the others
+        (top-k, targets, last-n) aren't supported yet and raise `NotSupportedError`.
         Each sequence comes back with its tokens' logprobs, which RL losses need.
         """
         body = self._request_body(prompt, num_samples, *args, **kw)
@@ -119,7 +121,6 @@ class SamplingClient:
         """The /v1/sampling request for `sample`'s arguments, built once: every
         send of this sample sends it, whatever the caller does to `prompt` since."""
         asked = {
-            "include_prompt_logprobs": include_prompt_logprobs,
             "topk_prompt_logprobs": topk_prompt_logprobs,
             "topk_sample_logprobs": topk_sample_logprobs,
             "target_prompt_logprobs": target_prompt_logprobs is not None,
@@ -137,6 +138,8 @@ class SamplingClient:
             "logprobs": True,
             **_sampling_options(sampling_params),
         }
+        if include_prompt_logprobs:
+            entry["prompt_logprobs"] = True
         body: Dict[str, Any] = {"session_id": self.session_id, "prompts": [entry]}
         # A sampler made from a save asks for that save; otherwise the session's
         # newest save answers.
@@ -156,11 +159,26 @@ class SamplingClient:
         """`await sampler.sample(...)`, which Tinker 0.41 recommends instead."""
         return await self.sample(prompt, num_samples, sampling_params, *args, **kw)
 
-    def compute_logprobs(self, *_: Any, **__: Any) -> NoReturn:
-        raise NotSupportedError("compute_logprobs is not supported yet")
+    def compute_logprobs(
+        self, prompt: Any, prompt_logprobs_last_n: Optional[int] = None
+    ) -> APIFuture[List[Optional[float]]]:
+        """The model's logprob of each token of `prompt` given the ones before it, as
+        on Tinker: one per token, None for the first. What a teacher scores a
+        student's tokens with in distillation. It samples one token to get them.
 
-    async def compute_logprobs_async(self, *args: Any, **kwargs: Any) -> NoReturn:
-        self.compute_logprobs(*args, **kwargs)
+        `prompt_logprobs_last_n` (1 to `len(prompt) - 1`) keeps only the last N:
+        earlier entries are None, as on Tinker. Unlike Tinker, the whole prompt is
+        still scored, so it saves no compute. Awaiting the future, cancelling the
+        await and asking again after a network error work as for `sample`."""
+        last_n = _last_n(prompt, prompt_logprobs_last_n)
+        body = self._request_body(prompt, 1, _ONE_TOKEN, include_prompt_logprobs=True)
+        return _LogprobsFuture(self, body, last_n, label="compute_logprobs")
+
+    async def compute_logprobs_async(
+        self, prompt: Any, prompt_logprobs_last_n: Optional[int] = None
+    ) -> List[Optional[float]]:
+        """`await sampler.compute_logprobs(prompt, prompt_logprobs_last_n)`."""
+        return await self.compute_logprobs(prompt, prompt_logprobs_last_n)
 
     def get_tokenizer(self) -> Tokenizer:
         """The base model's tokenizer, loaded locally from the Hugging Face Hub."""
@@ -655,7 +673,59 @@ def _response(result: Dict[str, Any]) -> SampleResponse:
         ],
         policy_version=result.get("policy_version"),
         prompt_cache_hit_tokens=(result.get("usage") or {}).get("cached_tokens") or 0,
+        prompt_logprobs=result.get("prompt_logprobs"),
     )
+
+
+# compute_logprobs reads the prompt's logprobs; the one token it samples is thrown away.
+_ONE_TOKEN = SamplingParams(max_tokens=1)
+
+
+def _last_n(prompt: Any, last_n: Optional[int]) -> Optional[int]:
+    """Tinker's bounds on `prompt_logprobs_last_n`, checked before anything is sent."""
+    if last_n is None:
+        return None
+    longest = len(to_ints(prompt)) - 1
+    if not 1 <= last_n <= longest:
+        raise ValueError(
+            f"prompt_logprobs_last_n must be between 1 and {longest} "
+            f"(the prompt's length - 1), got {last_n}"
+        )
+    return last_n
+
+
+def _prompt_logprobs(
+    response: SampleResponse, last_n: Optional[int] = None
+) -> List[Optional[float]]:
+    if response.prompt_logprobs is None:
+        raise RequestFailedError("the sample came back without prompt logprobs")
+    logprobs = list(response.prompt_logprobs)
+    if last_n is not None:
+        # ponytail: masked here, after vLLM scored the whole prompt. Tinker's server
+        # skips the prefix (and reads it from its cache); vLLM 0.34 offers that only
+        # through SamplingParams.prompt_logprob_start, which its HTTP API doesn't expose.
+        logprobs[: len(logprobs) - last_n] = [None] * (len(logprobs) - last_n)
+    return logprobs
+
+
+class _LogprobsFuture(_SampleFuture):
+    """`compute_logprobs`: a sample read as its prompt logprobs. Subclassing the
+    sample's future keeps its waiting: awaiting holds no thread, cancelling the await
+    cancels the sample, and `.future()` recovers as a sample does."""
+
+    def __init__(
+        self,
+        client: SamplingClient,
+        body: Dict[str, Any],
+        last_n: Optional[int],
+        *,
+        label: str,
+    ) -> None:
+        self._last_n = last_n  # before the sample starts: a fast result reads it
+        super().__init__(client, body, label=label)
+
+    def _wait(self, timeout: Optional[float]) -> Any:
+        return _prompt_logprobs(super()._wait(timeout), self._last_n)
 
 
 def _sampling_options(params: Any) -> Dict[str, Any]:

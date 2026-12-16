@@ -243,7 +243,8 @@ class SampleResponse:
     prompt_cache_hit_tokens: int = 0
     """Prompt tokens the sampler served from its prefix cache."""
     prompt_logprobs: Optional[List[Optional[float]]] = None
-    """Always None: `include_prompt_logprobs` isn't supported yet."""
+    """With `include_prompt_logprobs=True`: each prompt token's logprob given the
+    ones before it, None for the first. Otherwise None."""
     topk_prompt_logprobs: Optional[List[Any]] = None
 
 
