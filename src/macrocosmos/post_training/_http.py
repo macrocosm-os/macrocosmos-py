@@ -504,7 +504,10 @@ class Gateway:
                     send = dict(extra)
                     if deadline is not None:  # no send outlasts the caller's limit
                         left = max(deadline - time.monotonic(), 0.001)
-                        send["timeout"] = min(send.get("timeout") or left, left)
+                        configured = send.get("timeout", self._http.timeout.read)
+                        send["timeout"] = (
+                            left if configured is None else min(configured, left)
+                        )
                     try:
                         resp = self._http.request(
                             method,

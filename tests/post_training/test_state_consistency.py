@@ -437,3 +437,24 @@ def test_a_cancelled_async_create_stops_resending_the_lora_create(gw, monkeypatc
         assert gw.sessions[sid]["model"] is None  # no LoRA made after the cancel
         service.close()  # its close was refused too: closed now, not holding GPUs
         assert gw.sessions[sid]["state"] == "closed"
+
+
+@pytest.mark.parametrize(
+    "request_timeout, wait_timeout", [(30.0, None), (2.0, 60.0), (30.0, 1.0)]
+)
+def test_a_create_keeps_the_shorter_of_the_http_and_caller_timeouts(
+    gw, request_timeout, wait_timeout
+):
+    # The caller's deadline caps each send, but never lengthens the client's own
+    # HTTP timeout (30 s by default) to the whole wait.
+    with client(gw, timeout=request_timeout) as service:
+        future = service.create_lora_training_client(MODEL)
+        assert future.result(timeout=wait_timeout).model_id
+        [req] = gw.calls("GET", r"/v1/models/[^/]+$")
+        limit = req.extensions["timeout"]
+        most = (
+            request_timeout
+            if wait_timeout is None
+            else min(request_timeout, wait_timeout)
+        )
+        assert 0 < limit["read"] <= most and 0 < limit["connect"] <= most
