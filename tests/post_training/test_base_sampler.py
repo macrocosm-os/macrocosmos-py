@@ -1,5 +1,6 @@
-"""A base-model sampler shares this client's training session on that base model
-(`adapter_version` -1), so distillation's teacher reserves no GPUs of its own."""
+"""A base-model sampler shares this client's training session (`adapter_version` -1,
+with `base_model`), so distillation's teacher, on the student's model or another,
+needs no session of its own."""
 
 import json
 
@@ -28,9 +29,30 @@ def test_a_base_sampler_shares_the_training_session_on_its_model(takes_base, ser
     assert json.loads(request.content)["adapter_version"] == -1
 
 
-def test_another_base_models_trainer_isnt_shared(takes_base, service):
-    other = next(m for m in takes_base.models if m != MODEL)
-    trainer = service.create_lora_training_client(base_model=other).result()
+def test_a_teacher_on_another_model_shares_the_training_session(takes_base, service):
+    gw = takes_base
+    student = next(m for m in gw.models if m != MODEL)
+    trainer = service.create_lora_training_client(base_model=student).result()
+    teacher = service.create_sampling_client(base_model=MODEL)
+    assert teacher.session_id == trainer.session_id and teacher.version == -1
+    assert len(gw.sessions) == 1
+    teacher.sample([1, 2, 3]).result()
+    [request] = gw.calls("POST", r"/v1/sampling")
+    body = json.loads(request.content)
+    assert (body["adapter_version"], body["base_model"]) == (-1, MODEL)
+
+
+def test_the_teacher_prefers_a_training_session_on_its_own_model(takes_base, service):
+    student = next(m for m in takes_base.models if m != MODEL)
+    same = service.create_lora_training_client(base_model=MODEL).result()
+    service.create_lora_training_client(base_model=student).result()
+    teacher = service.create_sampling_client(base_model=MODEL)
+    assert teacher.session_id == same.session_id
+
+
+def test_a_closed_training_session_isnt_shared(takes_base, service):
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    service._close_session(trainer.session_id)  # the gateway closed it (idle, say)
     sampler = service.create_sampling_client(base_model=MODEL)
     assert sampler.session_id != trainer.session_id and sampler.version is None
 
