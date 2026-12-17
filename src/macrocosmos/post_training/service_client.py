@@ -610,7 +610,11 @@ class PostTrainingClient:
             info = fetch_model_info(self._gw, model_id)
             trained_on = info.model_data.model_name
         except NotFoundError as e:
-            raise NotFoundError(f"{model_path!r}: not one of your runs") from e
+            raise NotFoundError(
+                f"{model_path!r}: not one of your runs",
+                status_code=e.status_code,
+                body=e.body,
+            ) from e
         if base_model is not None and base_model != trained_on:
             raise ValueError(
                 f"{model_path!r} was trained on {trained_on!r}, not {base_model!r}"
@@ -623,7 +627,9 @@ class PostTrainingClient:
             )
         except NotFoundError as e:
             raise NotFoundError(
-                f"{model_path!r}: no such save, or it expired: saves are kept 7 days"
+                f"{model_path!r}: no such save, or it expired: saves are kept 7 days",
+                status_code=e.status_code,
+                body=e.body,
             ) from e
         trainer = self._teacher_session(trained_on)
         session_id = trainer.session_id if trainer else self._open_session(trained_on)
