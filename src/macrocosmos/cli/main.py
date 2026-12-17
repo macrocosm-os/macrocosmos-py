@@ -225,6 +225,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="one training run's (default: your newest runs')",
     )
     p.add_argument(
+        "--type",
+        choices=["sampler", "training"],
+        help="only adapters (sampler: a distillation teacher) or states (default all)",
+    )
+    p.add_argument(
         "--limit", type=_positive, default=20, help="newest first (default 20)"
     )
     p.add_argument(
