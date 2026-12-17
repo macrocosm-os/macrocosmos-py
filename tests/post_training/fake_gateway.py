@@ -540,12 +540,17 @@ class FakeGateway:
         if not self._takes("client_batch_id"):
             # SamplingRequest ignores fields it doesn't know: the id is dropped.
             body = {k: v for k, v in body.items() if k != "batch_id"}
-        if set(body) - {
-            "session_id",
-            "prompts",
-            "adapter_version",
-            "batch_id",
-        } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
+        known = {"session_id", "prompts", "adapter_version", "batch_id"}
+        if self._takes("sample_base_version"):
+            known.add("base_model")  # a teacher: a registered model, with -1 only
+            teacher = body.get("base_model")
+            if teacher is not None and (
+                teacher not in self.models or body.get("adapter_version") != -1
+            ):
+                return _err(422, f"can't sample {teacher} on this session")
+        if set(body) - known or any(
+            set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]
+        ):
             return _err(422, "extra fields")
         s = self._session(body["session_id"])
         if s is None:
@@ -563,8 +568,12 @@ class FakeGateway:
             self.hold_next_sample = False
             self.held_batches.add(handle)
         asked = body.get("adapter_version")
+        # The session's base model, on a gateway that takes it (a real older one passes
+        # -1 on, and its samplers find no save rollout--1, as below).
+        base = asked == -1 and self._takes("sample_base_version")
         if (
-            asked is not None
+            not base
+            and asked is not None
             and f"mc://{s['model']}/adapters/rollout-{asked}" not in self.adapters
         ):
             # As the sampler: it loads unnamed saves only, by their number.
@@ -578,7 +587,7 @@ class FakeGateway:
                 ],
             }
             return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
-        version = asked if self.pin_adapters else None
+        version = -1 if base else asked if self.pin_adapters else None
         if version is None:  # the newest adapter the sampler has, or the base model
             version = (
                 self.trainer.get(s["model"] or "", {}).get("step", -1)
