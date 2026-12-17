@@ -409,14 +409,18 @@ def model_list(args: Namespace, out: Output) -> None:
 def session_list(args: Namespace, out: Output) -> None:
     sessions = _sessions(args, args.state)[: args.limit]
     mixed = _mixed(sessions)
+    named = _named(sessions)
     out.emit(
         {"sessions": sessions},
         lambda: table(
-            ["SESSION", "STATE", "BASE MODEL", "TRAINING RUN", "OPENED"]
+            ["SESSION"]
+            + _name_headers(named)
+            + ["STATE", "BASE MODEL", "TRAINING RUN", "OPENED"]
             + _owner_headers(mixed),
             [
-                [
-                    s["session_id"],
+                [s["session_id"]]
+                + _name_cells(named, s)
+                + [
                     s["state"],
                     s["base_model"],
                     s["training_run_id"],
@@ -426,7 +430,7 @@ def session_list(args: Namespace, out: Output) -> None:
                 for s in sessions
             ],
             "No sessions.",
-            styles=[CYAN, state_style, None, CYAN, ("dim",)],
+            styles=[CYAN] + _name_styles(named) + [state_style, None, CYAN, ("dim",)],
             title=count(len(sessions), "session"),
         ),
     )
@@ -447,14 +451,18 @@ def run_list(args: Namespace, out: Output) -> None:
     runs = [_run_row(s) for s in _sessions(args, args.state) if s["training_run_id"]]
     runs = runs[: args.limit]
     mixed = _mixed(runs)
+    named = _named(runs)
     out.emit(
         {"runs": runs},
         lambda: table(
-            ["TRAINING RUN", "STATE", "BASE MODEL", "RANK", "OPENED"]
+            ["TRAINING RUN"]
+            + _name_headers(named)
+            + ["STATE", "BASE MODEL", "RANK", "OPENED"]
             + _owner_headers(mixed),
             [
-                [
-                    r["training_run_id"],
+                [r["training_run_id"]]
+                + _name_cells(named, r)
+                + [
                     r["state"],
                     r["base_model"],
                     r["lora_rank"],
@@ -464,7 +472,7 @@ def run_list(args: Namespace, out: Output) -> None:
                 for r in runs
             ],
             "No training runs.",
-            styles=[CYAN, state_style, None, None, ("dim",)],
+            styles=[CYAN] + _name_styles(named) + [state_style, None, None, ("dim",)],
             title=count(len(runs), "training run"),
         ),
     )
@@ -521,7 +529,9 @@ def run_info(args: Namespace, out: Output) -> None:
 
 def _sessions(args: Namespace, state: str) -> List[Dict[str, Any]]:
     """The caller's sessions, newest first. The gateway filters `open` or `all`;
-    `closed` is filtered here."""
+    `closed` is filtered here, and so is `--name`, which an older gateway would
+    ignore: each of its words somewhere in the name, ignoring case, as the
+    gateway's own search matches."""
     client = context.make_client(args.base_url)
     try:
         rows = client._gw.request(
@@ -532,6 +542,13 @@ def _sessions(args: Namespace, state: str) -> List[Dict[str, Any]]:
     sessions = [_session_row(r) for r in rows]
     if state != "all":
         sessions = [s for s in sessions if s["state"] == state]
+    words = (getattr(args, "name", None) or "").casefold().split()
+    if words:
+        sessions = [
+            s
+            for s in sessions
+            if all(w in (s["display_name"] or "").casefold() for w in words)
+        ]
     sessions.sort(key=lambda s: s["opened_at"] or _EPOCH, reverse=True)
     return sessions
 
@@ -543,6 +560,7 @@ def _session_row(raw: Dict[str, Any]) -> Dict[str, Any]:
     rank = requirements.get("max_lora_rank")
     return {
         "session_id": raw.get("session_id"),
+        "display_name": raw.get("display_name"),
         "state": raw.get("state"),
         "base_model": raw.get("base_model"),
         "training_run_id": model_id_of(raw["session_id"]) if rank is not None else None,
@@ -569,10 +587,37 @@ def _owner_cells(mixed: bool, row: Dict[str, Any]) -> List[Any]:
     return [row.get("org_id"), row.get("owner_user_id")] if mixed else []
 
 
+# A NAME cell's widest, so one long name doesn't push the table off the screen.
+_NAME_WIDTH = 32
+
+
+def _named(rows: List[Dict[str, Any]]) -> bool:
+    """Whether any row has a display name: only then is there a NAME column."""
+    return any(r.get("display_name") for r in rows)
+
+
+def _name_headers(named: bool) -> List[str]:
+    return ["NAME"] if named else []
+
+
+def _name_cells(named: bool, row: Dict[str, Any]) -> List[Any]:
+    if not named:
+        return []
+    name = row.get("display_name")
+    if name and len(name) > _NAME_WIDTH:
+        name = name[: _NAME_WIDTH - 1] + "…"
+    return [name]
+
+
+def _name_styles(named: bool) -> List[Any]:
+    return [("bold",)] if named else []
+
+
 def _run_row(session: Dict[str, Any]) -> Dict[str, Any]:
     keys = (
         "training_run_id",
         "session_id",
+        "display_name",
         "state",
         "base_model",
         "lora_rank",
@@ -588,6 +633,7 @@ def _session_fields(s: Dict[str, Any]) -> str:
     return fields(
         [
             ("Session", s["session_id"]),
+            ("Name", s["display_name"]),
             ("State", s["state"]),
             ("Base model", s["base_model"]),
             ("Training run", s["training_run_id"]),
