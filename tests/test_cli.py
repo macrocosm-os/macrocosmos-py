@@ -374,11 +374,11 @@ def test_model_list_shows_each_models_prices(capsys, gw, logged_in):
     code, out, _ = cli(capsys, "model", "list")
     lines = out.splitlines()
     assert code == 0
-    assert lines[0].split()[-4:] == ["PREFILL", "CACHED", "SAMPLE", "TRAIN"]
+    assert lines[0].split()[-4:] == ["SAMPLE", "TRAIN", "PREFILL", "CACHED"]
     row = next(line for line in lines if line.startswith("Qwen/Qwen3.5-4B"))
-    assert row.split()[-4:] == ["$0.165", "free", "$0.5025", "$0.3685"]
+    assert row.split()[-4:] == ["$0.5025", "$0.3685", "$0.165", "n/a"]
     other = next(line for line in lines if line.startswith("Qwen/Qwen3-4B"))
-    assert other.split()[-4:] == ["free"] * 4  # nothing billed for it
+    assert other.split()[-4:] == ["n/a"] * 4  # nothing billable for it
     assert len(lines) == 3  # the header and two models: no note under the table
 
     code, out, _ = cli(capsys, "model", "list", "--json")

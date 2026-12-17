@@ -436,10 +436,10 @@ def model_list(args: Namespace, out: Output) -> None:
 
 # The token kinds `mc model list` shows a price for, and their column titles.
 PRICE_KINDS = (
-    ("prefill", "PREFILL"),
-    ("prefill_cached", "CACHED"),
     ("sample", "SAMPLE"),
     ("training", "TRAIN"),
+    ("prefill", "PREFILL"),
+    ("prefill_cached", "CACHED"),
 )
 
 
@@ -457,9 +457,10 @@ def _prices_or_why(pending: Any) -> Any:
 
 def _price(value: Any) -> str:
     """A price as the platform states it ("0.16500000"), shortened: "$0.165"
-    (USD per million tokens); a kind that isn't billed is "free"."""
+    (USD per million tokens). None is "n/a": that kind isn't billable, which
+    isn't the same as a price of $0."""
     if value is None:
-        return "free"
+        return "n/a"
     try:
         text = format(Decimal(str(value)).normalize(), "f")
     except (InvalidOperation, ValueError):

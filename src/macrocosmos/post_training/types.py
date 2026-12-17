@@ -376,7 +376,7 @@ class GetServerCapabilitiesResponse:
 class BaseModelPrice:
     """What each token kind of one base model costs, in `BaseModelPrices.unit`.
     Kinds: `prefill`, `prefill_cached`, `sample`, `training`. A price is a
-    decimal string as the platform states it; None means that kind isn't billed."""
+    decimal string as the platform states it; None means that kind isn't billable."""
 
     model_id: str
     prices: Dict[str, Optional[str]]
