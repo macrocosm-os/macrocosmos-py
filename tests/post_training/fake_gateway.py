@@ -556,13 +556,17 @@ class FakeGateway:
         if not self._takes("client_batch_id"):
             # SamplingRequest ignores fields it doesn't know: the id is dropped.
             body = {k: v for k, v in body.items() if k != "batch_id"}
-        if set(body) - {
-            "session_id",
-            "prompts",
-            "adapter_version",
-            "batch_id",
-        } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
-            extra = {k for p in body["prompts"] for k in p} - SAMPLE_PROMPT_FIELDS
+        known = {"session_id", "prompts", "adapter_version", "batch_id"}
+        if self._takes("sample_base_version"):
+            known.add("base_model")  # a teacher: a registered model, with -1 only
+            teacher = body.get("base_model")
+            if teacher is not None and (
+                teacher not in self.models or body.get("adapter_version") != -1
+            ):
+                return _err(422, f"can't sample {teacher} on this session")
+        prompt_fields = {k for p in body["prompts"] for k in p}
+        extra = (set(body) - known) | (prompt_fields - SAMPLE_PROMPT_FIELDS)
+        if extra:
             return _err(422, "extra fields: " + ", ".join(sorted(extra)))
         s = self._session(body["session_id"])
         if s is None:

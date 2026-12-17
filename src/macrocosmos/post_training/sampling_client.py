@@ -150,6 +150,10 @@ class SamplingClient:
         # `SampleResponse.policy_version` says which one it was.
         if self.version is not None:
             body["adapter_version"] = self.version
+        if self.version == BASE_VERSION:
+            # The model to sample: a training session's teacher may be another one,
+            # billed to the session at that model's price.
+            body["base_model"] = self.base_model
         return body
 
     async def sample_async(
