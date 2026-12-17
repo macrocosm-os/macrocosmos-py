@@ -22,6 +22,8 @@ from ._http import Gateway
 from .errors import APIStatusError, NotSupportedError, unsupported, unsupported_async
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
+    BaseModelPrice,
+    BaseModelPrices,
     Checkpoint,
     CheckpointsListResponse,
     Cursor,
@@ -93,6 +95,12 @@ class RestClient:
             sha256=dict(reply.get("sha256") or {}),
         )
         return APIFuture.completed(response, label="get_external_weights_urls")
+
+    def list_prices(self) -> APIFuture[BaseModelPrices]:
+        """What the base models cost, per token kind (prefill, cached prefill,
+        sampling, training), as `GET /v1/base_models/prices` states it. Not part of
+        Tinker's API: `get_server_capabilities` stays Tinker-shaped."""
+        return APIFuture.completed(fetch_prices(self._gw), label="list_prices")
 
     def list_sessions(
         self, limit: int = 20, offset: int = 0, access_scope: str = "owned"
@@ -235,6 +243,9 @@ class RestClient:
         self, tinker_path: str
     ) -> ExternalWeightsUrlsResponse:
         return await self._off_loop(self.get_external_weights_urls, tinker_path)
+
+    async def list_prices_async(self) -> BaseModelPrices:
+        return await self._off_loop(self.list_prices)
 
     async def list_sessions_async(
         self, limit: int = 20, offset: int = 0, **kw: Any
@@ -420,6 +431,19 @@ def session_id_of(model_id: str) -> Optional[str]:
     if model_id.endswith(MODEL_ID_SUFFIX) and len(model_id) > len(MODEL_ID_SUFFIX):
         return model_id[: -len(MODEL_ID_SUFFIX)]
     return None
+
+
+def fetch_prices(gateway: Gateway) -> BaseModelPrices:
+    """`GET /v1/base_models/prices`, as `BaseModelPrices`."""
+    reply = gateway.request("GET", "/base_models/prices")
+    return BaseModelPrices(
+        unit=reply.get("unit") or "",
+        models=[
+            BaseModelPrice(model_id=m["model_id"], prices=dict(m.get("prices") or {}))
+            for m in reply.get("models") or []
+        ],
+        as_of=_when(reply.get("as_of")),
+    )
 
 
 def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:

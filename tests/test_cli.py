@@ -333,6 +333,7 @@ def test_options_without_a_command_show_help(capsys, gw):
 
 
 def test_model_list(capsys, gw, logged_in):
+    gw.prices = None  # a gateway without the prices route: the table as before
     gw.retired_models = ["Qwen/Qwen2-7B"]
     code, out, _ = cli(capsys, "model", "list")
     lines = out.splitlines()
@@ -349,6 +350,68 @@ def test_model_list(capsys, gw, logged_in):
         "sampleable": True,
     }
     assert rows["Qwen/Qwen2-7B"]["trainable"] is False
+
+
+PRICES = {
+    "as_of": "2026-12-17T12:00:00Z",
+    "unit": "usd_per_million_tokens",
+    "models": [
+        {
+            "model_id": "Qwen/Qwen3.5-4B",
+            "prices": {
+                "prefill": "0.16500000",
+                "prefill_cached": None,
+                "sample": "0.50250000",
+                "training": "0.36850000",
+            },
+        }
+    ],
+}
+
+
+def test_model_list_shows_each_models_prices(capsys, gw, logged_in):
+    gw.prices = PRICES
+    code, out, _ = cli(capsys, "model", "list")
+    lines = out.splitlines()
+    assert code == 0
+    assert lines[0].split()[-4:] == ["PREFILL", "CACHED", "SAMPLE", "TRAIN"]
+    row = next(line for line in lines if line.startswith("Qwen/Qwen3.5-4B"))
+    assert row.split()[-4:] == ["$0.165", "-", "$0.5025", "$0.3685"]  # - not billed
+    other = next(line for line in lines if line.startswith("Qwen/Qwen3-4B"))
+    assert other.split()[-4:] == ["-", "-", "-", "-"]  # not priced
+    assert "USD per million tokens" in out
+
+    code, out, _ = cli(capsys, "model", "list", "--json")
+    body = as_json(out)
+    assert body["prices"]["unit"] == "usd_per_million_tokens"
+    assert body["prices"]["models"][0]["prices"]["sample"] == "0.50250000"
+    assert "prices" not in body["models"][0]  # the models stay Tinker-shaped
+
+
+def test_model_list_still_lists_models_when_prices_fail(capsys, gw, logged_in):
+    gw.prices_status = 400  # e.g. the billing service refused: not retried
+    code, out, _ = cli(capsys, "model", "list")
+    assert code == 0
+    row = next(line for line in out.splitlines() if line.startswith("Qwen/Qwen3.5-4B"))
+    assert row.split()[-4:] == ["---"] * 4
+    assert "couldn't be fetched" in out
+    code, out, _ = cli(capsys, "model", "list", "--json")
+    assert as_json(out)["prices"] is None
+
+
+def test_rest_client_lists_prices(gw):
+    from macrocosmos.post_training import PostTrainingClient
+
+    gw.prices = PRICES
+    with PostTrainingClient(
+        api_key="test-key", base_url=GW, transport=gw.transport
+    ) as client:
+        prices = client.create_rest_client().list_prices().result()
+    assert prices.unit == "usd_per_million_tokens"
+    assert prices.as_of is not None
+    [entry] = prices.models
+    assert entry.model_id == "Qwen/Qwen3.5-4B"
+    assert entry.prices["prefill_cached"] is None
 
 
 def test_model_list_by_substring(capsys, gw, logged_in):

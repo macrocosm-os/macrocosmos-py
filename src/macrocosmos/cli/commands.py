@@ -7,6 +7,7 @@ import os
 import sys
 from argparse import Namespace
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import quote
@@ -364,14 +365,23 @@ def _redact(key: Optional[str]) -> Optional[str]:
 
 
 def model_list(args: Namespace, out: Output) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
     from macrocosmos.post_training.errors import NotFoundError
-    from macrocosmos.post_training.rest_client import fetch_capabilities
+    from macrocosmos.post_training.rest_client import fetch_capabilities, fetch_prices
 
     client = context.make_client(args.base_url)
     try:
-        models = fetch_capabilities(client._gw).supported_models
-    except NotFoundError:
-        raise CliError("this gateway doesn't list its base models yet") from None
+        # The catalog and the prices are two routes: fetched at once, joined here.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(fetch_prices, client._gw)
+            try:
+                models = fetch_capabilities(client._gw).supported_models
+            except NotFoundError:
+                raise CliError(
+                    "this gateway doesn't list its base models yet"
+                ) from None
+            prices = _prices_or_why(pending)
     finally:
         client.close()
     if args.substring is not None:
@@ -384,23 +394,80 @@ def model_list(args: Namespace, out: Output) -> None:
             )
     yes_no = {True: "yes", False: "no"}
     green_red = lambda v: ("green",) if v == "yes" else ("red",)  # noqa: E731
+    headers = ["MODEL", "MAX CONTEXT", "TRAINABLE", "SAMPLEABLE"]
+    styles: List[Any] = [CYAN, None, green_red, green_red]
+    by_model: Dict[str, Dict[str, Any]] = {}
+    shown = prices != "no route"  # a gateway without the prices route: no columns
+    if shown:
+        headers += [title for _, title in PRICE_KINDS]
+        styles += [None] * len(PRICE_KINDS)
+        if not isinstance(prices, str):
+            by_model = {p.model_id: p.prices for p in prices.models}
+
+    def row(m: Any) -> List[Any]:
+        cells = [
+            m.model_name,
+            m.max_context_length,
+            yes_no.get(m.trainable),
+            yes_no.get(m.sampleable),
+        ]
+        if shown:
+            if isinstance(prices, str):  # couldn't be fetched
+                cells += ["---"] * len(PRICE_KINDS)
+            else:
+                kinds = by_model.get(m.model_name or "", {})
+                cells += [_price(kinds.get(kind)) for kind, _ in PRICE_KINDS]
+        return cells
+
+    def human() -> str:
+        text = table(
+            headers, [row(m) for m in models], "No base models.", styles=styles
+        )  # no title, as Tinker's `model list`
+        if shown and not isinstance(prices, str):
+            text += "\nPrices: USD per million tokens; - is not billed."
+        elif shown:
+            text += "\nPrices couldn't be fetched (---); the models are as above."
+        return text
+
     out.emit(
-        {"models": models},
-        lambda: table(
-            ["MODEL", "MAX CONTEXT", "TRAINABLE", "SAMPLEABLE"],
-            [
-                [
-                    m.model_name,
-                    m.max_context_length,
-                    yes_no.get(m.trainable),
-                    yes_no.get(m.sampleable),
-                ]
-                for m in models
-            ],
-            "No base models.",
-            styles=[CYAN, None, green_red, green_red],
-        ),  # no title, as Tinker's `model list`
+        {
+            "models": models,
+            "prices": None if isinstance(prices, str) else prices,
+        },
+        human,
     )
+
+
+# The token kinds `mc model list` shows a price for, and their column titles.
+PRICE_KINDS = (
+    ("prefill", "PREFILL"),
+    ("prefill_cached", "CACHED"),
+    ("sample", "SAMPLE"),
+    ("training", "TRAIN"),
+)
+
+
+def _prices_or_why(pending: Any) -> Any:
+    """The prices, or why not: "no route" (a gateway without it), "failed"."""
+    from macrocosmos.post_training.errors import NotFoundError
+
+    try:
+        return pending.result()
+    except NotFoundError:
+        return "no route"
+    except Exception:  # noqa: BLE001 - the catalog still prints; prices show ---
+        return "failed"
+
+
+def _price(value: Any) -> str:
+    """A price as the platform states it ("0.16500000"), shortened: "$0.165"."""
+    if value is None:
+        return "-"
+    try:
+        text = format(Decimal(str(value)).normalize(), "f")
+    except (InvalidOperation, ValueError):
+        return str(value)
+    return f"${text}"
 
 
 # --- sessions and runs --------------------------------------------------------------

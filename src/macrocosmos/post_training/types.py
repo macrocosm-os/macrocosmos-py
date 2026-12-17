@@ -373,6 +373,25 @@ class GetServerCapabilitiesResponse:
 
 
 @dataclass(frozen=True)
+class BaseModelPrice:
+    """What each token kind of one base model costs, in `BaseModelPrices.unit`.
+    Kinds: `prefill`, `prefill_cached`, `sample`, `training`. A price is a
+    decimal string as the platform states it; None means that kind isn't billed."""
+
+    model_id: str
+    prices: Dict[str, Optional[str]]
+
+
+@dataclass(frozen=True)
+class BaseModelPrices:
+    """The base models' prices at `as_of` (not part of Tinker's API)."""
+
+    unit: str
+    models: List[BaseModelPrice]
+    as_of: Optional[datetime] = None
+
+
+@dataclass(frozen=True)
 class TrainingRun:
     """A model (LoRA) and its newest saves. Tinker's fields, then ours."""
 
