@@ -253,6 +253,17 @@ def test_checkpoint_list_for_one_run_and_for_all(capsys, gw, logged_in, trained)
     assert code == 0 and paths[0] in out
 
 
+def test_checkpoint_list_by_type_shows_the_base_model(capsys, gw, logged_in, trained):
+    code, out, _ = cli(capsys, "checkpoint", "list", "--type", "sampler", "--json")
+    rows = as_json(out)["checkpoints"]
+    assert code == 0 and rows and {c["checkpoint_type"] for c in rows} == {"sampler"}
+    code, out, _ = cli(capsys, "checkpoint", "list", "--type", "training", "--json")
+    assert as_json(out) == {"checkpoints": [], "total": 0}
+    code, out, _ = cli(capsys, "checkpoint", "list", "--type", "sampler")
+    header = out.splitlines()[1]
+    assert "BASE MODEL" in header and MODEL in out
+
+
 def test_checkpoint_info(capsys, gw, logged_in, trained):
     _, paths, _ = trained
     code, out, _ = cli(capsys, "checkpoint", "info", paths[0], "--json")

@@ -692,6 +692,8 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
         ]
     finally:
         client.close()
+    if args.type:
+        checkpoints = [c for c in checkpoints if c.checkpoint_type == args.type]
     # Newest first: an RL run saves an adapter every step, thousands of them.
     checkpoints.sort(key=lambda c: c.time or _EPOCH, reverse=True)
     total = len(checkpoints)
@@ -718,11 +720,13 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
     out.emit(
         {"checkpoints": rows, "total": total},
         lambda: table(
-            ["PATH", "TYPE", "SAVED", "SIZE", "EXPIRES"] + _owner_headers(mixed),
+            ["PATH", "TYPE", "BASE MODEL", "SAVED", "SIZE", "EXPIRES"]
+            + _owner_headers(mixed),
             [
                 [
                     c.tinker_path,
                     c.checkpoint_type,
+                    c.base_model,
                     ago(c.time),
                     size(c.size_bytes),
                     _expires(c, ago),
@@ -731,7 +735,7 @@ def checkpoint_list(args: Namespace, out: Output) -> None:
                 for c, o in zip(checkpoints, owners)
             ],
             "No checkpoints.",
-            styles=[CYAN, None, ("dim",), None, ("dim",)],
+            styles=[CYAN, None, None, ("dim",), None, ("dim",)],
             title=f"{count(total, 'checkpoint')}"
             + (
                 f", newest {len(checkpoints)} shown" if total > len(checkpoints) else ""
