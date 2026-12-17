@@ -728,11 +728,14 @@ class FakeGateway:
         return _err(404, "checkpoint not found")
 
     def _checkpoints(self, _body, model_id):
-        if self._owned_model(model_id) is None:
+        owner = self._owned_model(model_id)
+        if owner is None:
             return _err(404, "model not found")
         prefix = f"mc://{model_id}/"
+        base = {"base_model": owner["base_model"]}  # every save: its session's
         items = [
             {
+                **base,
                 "checkpoint_id": path[len(prefix) :],
                 "checkpoint_type": "sampler",
                 # Saved a minute apart, in the order they were saved.
@@ -751,6 +754,7 @@ class FakeGateway:
                 states.append(f"{prefix}latest")
             items += [
                 {
+                    **base,
                     "checkpoint_id": path[len(prefix) :],
                     "checkpoint_type": "training",
                     "time": f"2026-11-20T11:{n:02d}:00Z",
