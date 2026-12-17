@@ -381,7 +381,7 @@ class FakeGateway:
                 "lora_rank": s["requirements"]["max_lora_rank"],
                 "model_data": {
                     "model_name": s["base_model"],
-                    "tokenizer_id": s["base_model"],
+                    "tokenizer_id": s.get("tokenizer_id", s["base_model"]),
                 },
             }
         )

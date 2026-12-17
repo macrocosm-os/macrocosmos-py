@@ -48,6 +48,23 @@ def test_without_a_training_session_the_teacher_opens_a_sampling_session_on_its_
     assert teacher.sample([1, 2, 3]).result().sequences
 
 
+def test_a_teacher_keeps_its_saves_tokenizer(takes_saved, service):
+    path = _closed_run_with_save(service)
+    [sid] = takes_saved.sessions  # the closed run's own record
+    takes_saved.sessions[sid]["tokenizer_id"] = "the-saves-tokenizer"
+    teacher = service.create_sampling_client(model_path=path)
+    assert teacher._tokenizer_id == "the-saves-tokenizer"
+
+
+@pytest.mark.parametrize("name", ["states/a", "latest"])
+def test_a_state_is_not_a_teacher(takes_saved, service, name):
+    run = service.create_lora_training_client(base_model=MODEL).result()
+    before = len(takes_saved.requests)
+    with pytest.raises(ValueError, match="create_training_client_from_state"):
+        service.create_sampling_client(model_path=f"mc://{run.model_id}/{name}")
+    assert len(takes_saved.requests) == before  # refused before any network call
+
+
 def test_a_save_that_isnt_yours_or_is_gone_fails_when_the_teacher_is_made(
     takes_saved, service
 ):
