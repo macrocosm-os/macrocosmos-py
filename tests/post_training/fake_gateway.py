@@ -52,6 +52,14 @@ class FakeGateway:
         ] = []  # listed by GET /v1/base_models, not openable
         self.max_context_length = 5120  # the samplers' --max-model-len
         self.base_models_route = True  # False: a gateway from before the route (404)
+        # GET /v1/base_models/prices: None is a gateway from before the route (404);
+        # a status (503: the billing service is down) fails it.
+        self.prices: Optional[Dict[str, Any]] = {
+            "as_of": "2026-12-17T12:00:00Z",
+            "unit": "usd_per_million_tokens",
+            "models": [],
+        }
+        self.prices_status: Optional[int] = None
         self.moves_sessions = (
             True  # False: a gateway without PATCH /v1/sessions/{id} (405)
         )
@@ -193,6 +201,7 @@ class FakeGateway:
         return [
             (r"/v1/client/config", "GET", self._client_config),
             (r"/v1/base_models", "GET", self._base_models),
+            (r"/v1/base_models/prices", "GET", self._prices),
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
@@ -227,6 +236,13 @@ class FakeGateway:
         for row in rows:
             row["max_context_length"] = self.max_context_length
         return _ok(sorted(rows, key=lambda r: r["model_id"]))
+
+    def _prices(self, _body):
+        if self.prices is None:
+            return _err(404, "Not Found")
+        if self.prices_status is not None:
+            return _err(self.prices_status, "prices are unavailable; try again")
+        return _ok(self.prices)
 
     def _client_config(self, _body):
         time.sleep(self.config_delay_s)
