@@ -129,7 +129,9 @@ LIMITS = ("max_request_bytes", "max_inflight_bytes")
 # find what the first one made: a sampling batch (`batch_id`), a session
 # (`session_id`). A gateway without them ignores (or refuses) the field, so the
 # client sends it, and retries the call, only when the gateway says it takes it.
-CAPABILITIES = ("client_batch_id", "client_session_id")
+# `sample_base_version`: a sampling call's `adapter_version` may be -1, the session's
+# base model, so a training session also samples its base model.
+CAPABILITIES = ("client_batch_id", "client_session_id", "sample_base_version")
 # After the config couldn't be read, the capabilities count as absent this long
 # before it is asked for again, so a gateway that can't answer it isn't asked
 # (with its retries and backoff) on every open and every sample.

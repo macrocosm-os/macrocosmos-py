@@ -563,8 +563,12 @@ class FakeGateway:
             self.hold_next_sample = False
             self.held_batches.add(handle)
         asked = body.get("adapter_version")
+        # The session's base model, on a gateway that takes it (a real older one passes
+        # -1 on, and its samplers find no save rollout--1, as below).
+        base = asked == -1 and self._takes("sample_base_version")
         if (
-            asked is not None
+            not base
+            and asked is not None
             and f"mc://{s['model']}/adapters/rollout-{asked}" not in self.adapters
         ):
             # As the sampler: it loads unnamed saves only, by their number.
@@ -578,7 +582,7 @@ class FakeGateway:
                 ],
             }
             return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
-        version = asked if self.pin_adapters else None
+        version = -1 if base else asked if self.pin_adapters else None
         if version is None:  # the newest adapter the sampler has, or the base model
             version = (
                 self.trainer.get(s["model"] or "", {}).get("step", -1)
