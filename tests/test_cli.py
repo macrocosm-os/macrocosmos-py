@@ -376,10 +376,10 @@ def test_model_list_shows_each_models_prices(capsys, gw, logged_in):
     assert code == 0
     assert lines[0].split()[-4:] == ["PREFILL", "CACHED", "SAMPLE", "TRAIN"]
     row = next(line for line in lines if line.startswith("Qwen/Qwen3.5-4B"))
-    assert row.split()[-4:] == ["$0.165", "-", "$0.5025", "$0.3685"]  # - not billed
+    assert row.split()[-4:] == ["$0.165", "free", "$0.5025", "$0.3685"]
     other = next(line for line in lines if line.startswith("Qwen/Qwen3-4B"))
-    assert other.split()[-4:] == ["-", "-", "-", "-"]  # not priced
-    assert "USD per million tokens" in out
+    assert other.split()[-4:] == ["free"] * 4  # nothing billed for it
+    assert len(lines) == 3  # the header and two models: no note under the table
 
     code, out, _ = cli(capsys, "model", "list", "--json")
     body = as_json(out)
@@ -394,7 +394,6 @@ def test_model_list_still_lists_models_when_prices_fail(capsys, gw, logged_in):
     assert code == 0
     row = next(line for line in out.splitlines() if line.startswith("Qwen/Qwen3.5-4B"))
     assert row.split()[-4:] == ["---"] * 4
-    assert "couldn't be fetched" in out
     code, out, _ = cli(capsys, "model", "list", "--json")
     assert as_json(out)["prices"] is None
 

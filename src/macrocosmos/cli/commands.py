@@ -420,14 +420,10 @@ def model_list(args: Namespace, out: Output) -> None:
         return cells
 
     def human() -> str:
-        text = table(
+        # no title, as Tinker's `model list`
+        return table(
             headers, [row(m) for m in models], "No base models.", styles=styles
-        )  # no title, as Tinker's `model list`
-        if shown and not isinstance(prices, str):
-            text += "\nPrices: USD per million tokens; - is not billed."
-        elif shown:
-            text += "\nPrices couldn't be fetched (---); the models are as above."
-        return text
+        )
 
     out.emit(
         {
@@ -460,9 +456,10 @@ def _prices_or_why(pending: Any) -> Any:
 
 
 def _price(value: Any) -> str:
-    """A price as the platform states it ("0.16500000"), shortened: "$0.165"."""
+    """A price as the platform states it ("0.16500000"), shortened: "$0.165"
+    (USD per million tokens); a kind that isn't billed is "free"."""
     if value is None:
-        return "-"
+        return "free"
     try:
         text = format(Decimal(str(value)).normalize(), "f")
     except (InvalidOperation, ValueError):
