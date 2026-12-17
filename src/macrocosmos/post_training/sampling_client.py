@@ -75,8 +75,12 @@ class SamplingClient:
         model_path: Optional[str] = None,
         version: Optional[int] = None,
         tokenizer_id: Optional[str] = None,
+        saved_adapter: Optional[str] = None,
     ) -> None:
         self._gw = gateway
+        # A save of the caller's (any run's), sent as `model_path` in place of
+        # `adapter_version`, which the gateway refuses beside it.
+        self.saved_adapter = saved_adapter
         self.session_id = session_id
         self.base_model = base_model
         self.model_path = model_path
@@ -148,7 +152,9 @@ class SamplingClient:
         # A sampler made from a save asks for that save; otherwise the session's
         # newest save answers.
         # `SampleResponse.policy_version` says which one it was.
-        if self.version is not None:
+        if self.saved_adapter is not None:
+            body["model_path"] = self.saved_adapter
+        elif self.version is not None:
             body["adapter_version"] = self.version
         return body
 

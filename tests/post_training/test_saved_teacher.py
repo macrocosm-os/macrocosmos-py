@@ -1,0 +1,75 @@
+"""A sampler for any of the caller's saves (`model_path`, Tinker's
+`load_checkpoint_path`): a teacher from another run, open or closed."""
+
+import json
+
+import pytest
+
+from macrocosmos.post_training.errors import NotFoundError, NotSupportedError
+
+from .helpers import MODEL
+
+
+@pytest.fixture
+def takes_saved(gw):
+    gw.client_config["sample_base_version"] = True
+    gw.client_config["sample_saved_adapter"] = True
+    return gw
+
+
+def _closed_run_with_save(service):
+    run1 = service.create_lora_training_client(base_model=MODEL).result()
+    path = run1.save_weights_for_sampler("final").result().path
+    service._close_session(run1.session_id)
+    return path
+
+
+def test_a_save_of_a_closed_run_is_a_teacher_on_the_open_training_session(
+    takes_saved, service
+):
+    gw = takes_saved
+    path = _closed_run_with_save(service)
+    run2 = service.create_lora_training_client(base_model=MODEL).result()
+    teacher = service.create_sampling_client(model_path=path)
+    assert teacher.session_id == run2.session_id
+    teacher.sample([1, 2, 3]).result()
+    [request] = gw.calls("POST", r"/v1/sampling")
+    body = json.loads(request.content)
+    assert body["model_path"] == path and "adapter_version" not in body
+
+
+def test_without_a_training_session_the_teacher_opens_a_sampling_session_on_its_model(
+    takes_saved, service
+):
+    gw = takes_saved
+    path = _closed_run_with_save(service)
+    teacher = service.create_sampling_client(model_path=path)
+    assert gw.sessions[teacher.session_id]["base_model"] == MODEL
+    assert teacher.sample([1, 2, 3]).result().sequences
+
+
+def test_a_save_that_isnt_yours_or_is_gone_fails_when_the_teacher_is_made(
+    takes_saved, service
+):
+    gw = takes_saved
+    gw.adapters["mc://someone-elses-m0/adapters/named/x"] = {"f": b"x"}
+    with pytest.raises(NotFoundError, match="not one of your runs"):
+        service.create_sampling_client(
+            model_path="mc://someone-elses-m0/adapters/named/x"
+        )
+    path = _closed_run_with_save(service)
+    with pytest.raises(NotFoundError, match="kept 7 days"):
+        service.create_sampling_client(model_path=path.replace("final", "gone"))
+
+
+def test_a_base_model_that_isnt_the_saves_is_refused(takes_saved, service):
+    path = _closed_run_with_save(service)
+    other = next(m for m in takes_saved.models if m != MODEL)
+    with pytest.raises(ValueError, match="was trained on"):
+        service.create_sampling_client(model_path=path, base_model=other)
+
+
+def test_an_older_gateway_still_refuses_another_runs_save(gw, service):
+    path = _closed_run_with_save(service)
+    with pytest.raises(NotSupportedError):
+        service.create_sampling_client(model_path=path)
