@@ -250,6 +250,31 @@ def test_checkpoint_list_for_one_run_and_for_all(capsys, gw, logged_in, trained)
     assert code == 0 and paths[0] in out
 
 
+def test_checkpoint_list_by_type_shows_the_base_model(capsys, gw, logged_in):
+    gw.lists_states = True
+    with client(gw) as service:
+        trainer = service.create_lora_training_client(MODEL).result()
+        adapter = trainer.save_weights_for_sampler().result().path
+        state = trainer.save_state("before-rl").result().path
+    run = ["checkpoint", "list", "--run", trainer.model_id]
+
+    def listed(kind):
+        code, out, _ = cli(capsys, *run, "--type", kind, "--json")
+        assert code == 0
+        return [
+            (c["tinker_path"], c["checkpoint_type"])
+            for c in as_json(out)["checkpoints"]
+        ]
+
+    assert listed("sampler") == [(adapter, "sampler")]
+    training = listed("training")
+    assert (state, "training") in training and {t for _, t in training} == {"training"}
+
+    code, out, _ = cli(capsys, *run, "--type", "sampler")
+    header = out.splitlines()[1]
+    assert "BASE MODEL" in header and MODEL in out.splitlines()[2]
+
+
 def test_checkpoint_info(capsys, gw, logged_in, trained):
     _, paths, _ = trained
     code, out, _ = cli(capsys, "checkpoint", "info", paths[0], "--json")
