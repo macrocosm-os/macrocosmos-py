@@ -39,6 +39,9 @@ SLOW_SAMPLE_REPEAT_S = 300.0
 SAMPLE_MAX_IN_FLIGHT = 2000
 #: How many times a sample that failed with a retryable error is sent again.
 SAMPLE_RETRIES = 3
+# `version` for a session's base model: a training session's sampler of the model it
+# trains on, without its adapter (distillation's teacher).
+BASE_VERSION = -1
 _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 #: How many times a sampling send or result check is retried, up from the 4 other
 #: calls get, so a busy gateway (429, 503) is waited out: with a 10 s

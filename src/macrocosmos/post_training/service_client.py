@@ -43,7 +43,7 @@ from .rest_client import (
     parse_path,
     parse_state_path,
 )
-from .sampling_client import SamplingClient
+from .sampling_client import BASE_VERSION, SamplingClient
 from .types import GetServerCapabilitiesResponse
 from .training_client import DEFAULT_TRAIN_TIMEOUT_S, TrainingClient, adam_settings
 
@@ -333,8 +333,14 @@ class PostTrainingClient:
     ) -> SamplingClient:
         """A sampler for a save from one of this client's open training sessions
         (`model_path`, as `save_weights_for_sampler()` returns it), or for a base
-        model in a session of its own (`base_model`). `retry_config` and
-        `record_stability_info` aren't supported yet.
+        model (`base_model`). `retry_config` and `record_stability_info` aren't
+        supported yet.
+
+        A base-model sampler shares this client's open training session on the
+        same base model, if it has one (the newest), rather than open a session,
+        and reserve GPUs, of its own: a teacher for that student, say. It samples
+        the base model, never the session's adapter, and stops working when that
+        session closes.
 
         As on Tinker, `.result()` and `await` on it give the sampler itself."""
         refuse_options(
@@ -346,6 +352,15 @@ class PostTrainingClient:
             return self._sampler_for_save(model_path, base_model)
         if base_model is None:
             raise ValueError("pass model_path= or base_model=")
+        trainer = self._trainer_on(base_model)
+        if trainer is not None:
+            return SamplingClient(
+                self._gw,
+                trainer.session_id,
+                base_model=base_model,
+                version=BASE_VERSION,
+                tokenizer_id=trainer.get_info().model_data.tokenizer_id,
+            )
         session_id = self._open_session(base_model)
         return SamplingClient(
             self._gw, session_id, base_model=base_model, model_path=model_path
@@ -536,6 +551,19 @@ class PostTrainingClient:
 
     def __repr__(self) -> str:
         return f"PostTrainingClient({self._gw.base_url!r}, sessions={self._sessions})"
+
+    def _trainer_on(self, base_model: str) -> Optional[TrainingClient]:
+        """This client's newest open training session on `base_model`, if the
+        gateway samples a session's base model on it."""
+        with self._lock:
+            trainers = list(self._trainers.values())
+        for trainer in reversed(trainers):
+            if (
+                trainer.session_id not in self._closed
+                and trainer.get_info().model_data.model_name == base_model
+            ):
+                return trainer if self._gw.supports("sample_base_version") else None
+        return None
 
     def _sampler_for_save(
         self, model_path: str, base_model: Optional[str]
