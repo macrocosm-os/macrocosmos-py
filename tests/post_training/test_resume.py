@@ -5,6 +5,7 @@ keeps one after every step and at close, `mc://{model_id}/latest`."""
 
 import asyncio
 import json
+import warnings
 
 import pytest
 
@@ -58,13 +59,24 @@ def test_a_closed_session_resumes_from_its_latest_state(gw):
     with client(gw) as first:
         old = first.create_lora_training_client(base_model=MODEL).result()
         train(old, 2)
-    with client(gw) as second:  # a new client, after the old one closed its session
+    with client(gw) as second, warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # a closed session: no warning
         trainer = second.create_training_client_from_state(
             f"mc://{old.model_id}/latest"
         ).result()
         assert gw.loads[-1]["optimizer"] is False
         train(trainer, 1)
         assert sent(gw, "optim_step")[-1]["at_step"] == 2
+
+
+def test_resuming_from_a_session_still_open_warns(gw, service):
+    old = service.create_lora_training_client(base_model=MODEL).result()
+    train(old, 1)
+    with pytest.warns(UserWarning, match=f"session {old.session_id} is still open"):
+        trainer = service.create_training_client_from_state(
+            f"mc://{old.model_id}/latest"
+        )
+    assert trainer.result().model_id != old.model_id  # a warning, not a refusal
 
 
 def test_from_state_opens_the_session_on_the_states_base_model_and_rank(gw, service):
