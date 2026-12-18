@@ -708,6 +708,44 @@ def checkpoint_info(args: Namespace, out: Output) -> None:
     )
 
 
+def checkpoint_push_hf(args: Namespace, out: Output) -> None:
+    from .hub import push_to_hub
+
+    out.note(f"Uploading {args.path} to the Hugging Face Hub ...")
+    client = context.make_client(args.base_url)
+    try:
+        repo_id, revision = push_to_hub(
+            client,
+            args.path,
+            args.repo,
+            private=not args.public,
+            revision=args.revision,
+            commit_message=args.commit_message,
+            create_pr=args.create_pr,
+            allow_patterns=args.allow_patterns,
+            ignore_patterns=args.ignore_patterns,
+            add_model_card=not args.no_model_card,
+        )
+    finally:
+        client.close()
+    result: Dict[str, Any] = {"checkpoint_path": args.path, "repo_id": repo_id}
+    if revision is not None:
+        result["revision"] = revision
+    result["public"] = args.public
+    out.emit(
+        result,
+        lambda: fields(
+            [
+                ("Checkpoint path", args.path),
+                ("Repo ID", repo_id),
+                ("Revision", revision),
+                ("Public", "yes" if args.public else "no"),
+                ("URL", f"https://huggingface.co/{repo_id}"),
+            ]
+        ),
+    )
+
+
 def _expires(checkpoint: Any, show: Callable[[Optional[datetime]], str]) -> str:
     """When a save expires: a state (`training`) is kept until its model is deleted."""
     if checkpoint.expires_at is None and checkpoint.checkpoint_type == "training":

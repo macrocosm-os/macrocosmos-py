@@ -6,6 +6,8 @@ import os
 import stat
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import httpx
 import pytest
@@ -613,3 +615,123 @@ def test_login_says_where_to_get_a_key(capsys, gw, monkeypatch):
     code, _, err = cli(capsys, "auth", "login")
     assert code == 0
     assert "https://platform.macrocosmos.ai" in err
+
+
+# --- checkpoint push-hf ------------------------------------------------------------
+
+
+class FakeHub:
+    """huggingface_hub's HfApi and hf_hub_download, in memory: each repo's files,
+    by branch, and every call made."""
+
+    def __init__(self, logged_in=True):
+        self.logged_in = logged_in
+        self.repos = {}  # repo_id -> {"private": bool, "branches": {name: {file: bytes}}}
+        self.calls = []
+
+    def install(self, monkeypatch):
+        import huggingface_hub
+
+        hub = self
+
+        class HfApi:
+            def whoami(self):
+                if not hub.logged_in:
+                    raise RuntimeError("401")
+                return {"name": "me"}
+
+            def create_repo(self, repo_id, private, exist_ok):
+                hub.calls.append(("create_repo", repo_id, private))
+                hub.repos.setdefault(
+                    repo_id, {"private": private, "branches": {"main": {}}}
+                )
+
+            def create_branch(self, repo_id, branch, exist_ok):
+                hub.calls.append(("create_branch", repo_id, branch))
+                hub.repos[repo_id]["branches"].setdefault(branch, {})
+
+            def upload_folder(self, folder_path, repo_id, revision, **kw):
+                hub.calls.append(("upload_folder", repo_id, revision, kw))
+                files = {p.name: p.read_bytes() for p in Path(folder_path).iterdir()}
+                hub.repos[repo_id]["branches"][revision or "main"].update(files)
+
+        def hf_hub_download(repo_id, filename, revision=None):
+            files = hub.repos[repo_id]["branches"].get(revision or "main", {})
+            if filename not in files:
+                raise FileNotFoundError(filename)
+            path = Path(tempfile.mkdtemp()) / filename
+            path.write_bytes(files[filename])
+            return str(path)
+
+        monkeypatch.setattr(huggingface_hub, "HfApi", HfApi)
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", hf_hub_download)
+        return self
+
+
+def test_push_hf_uploads_the_adapter_with_a_model_card(
+    capsys, gw, logged_in, trained, monkeypatch
+):
+    trainer, paths, _ = trained
+    hub = FakeHub().install(monkeypatch)
+    code, out, err = cli(
+        capsys, "checkpoint", "push-hf", paths[0], "--repo", "me/my-adapter", "--json"
+    )
+    assert code == 0, err
+    assert as_json(out) == {
+        "checkpoint_path": paths[0],
+        "repo_id": "me/my-adapter",
+        "public": False,
+    }
+    repo = hub.repos["me/my-adapter"]
+    assert repo["private"] is True
+    files = repo["branches"]["main"]
+    assert set(files) == {
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "README.md",
+    }
+    card = files["README.md"].decode()
+    assert f"macrocosmos_path: {paths[0]}" in card and "library_name: peft" in card
+    assert f"base_model: {MODEL}" in card
+    config = json.loads(files["adapter_config.json"])
+    assert config["base_model_name_or_path"]  # filled in when the save lacks it
+
+    # Again: the same checkpoint goes to the same repo. Another one is refused.
+    code, _, _ = cli(capsys, "checkpoint", "push-hf", paths[0], "-r", "me/my-adapter")
+    assert code == 0
+    code, _, err = cli(capsys, "checkpoint", "push-hf", paths[1], "-r", "me/my-adapter")
+    assert code == 1 and "holds another checkpoint" in err
+
+
+def test_push_hf_without_a_repo_names_it_after_the_run(
+    capsys, gw, logged_in, trained, monkeypatch
+):
+    trainer, paths, _ = trained
+    hub = FakeHub().install(monkeypatch)
+    code, out, _ = cli(
+        capsys,
+        "checkpoint",
+        "push-hf",
+        paths[0],
+        "--public",
+        "--no-model-card",
+        "--json",
+    )
+    result = as_json(out)
+    short = MODEL.split("/")[-1]
+    checkpoint_id = paths[0].split("/", 3)[3]
+    assert code == 0 and result["public"] is True
+    assert result["repo_id"] == f"macrocosmos-{short}-{trainer.model_id}"
+    assert result["revision"] == checkpoint_id.replace("/", "-")
+    branch = hub.repos[result["repo_id"]]["branches"][result["revision"]]
+    assert "README.md" not in branch and "adapter_model.safetensors" in branch
+    assert hub.repos[result["repo_id"]]["private"] is False
+
+
+def test_push_hf_needs_a_hugging_face_login(
+    capsys, gw, logged_in, trained, monkeypatch
+):
+    _, paths, _ = trained
+    hub = FakeHub(logged_in=False).install(monkeypatch)
+    code, _, err = cli(capsys, "checkpoint", "push-hf", paths[0], "-r", "me/x")
+    assert code == 1 and "hf auth login" in err and hub.calls == []
