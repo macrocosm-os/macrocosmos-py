@@ -10,6 +10,7 @@ import secrets
 import threading
 import time
 import urllib.parse
+import warnings
 from typing import Any, Dict, Iterator, List, Optional, Set
 
 import httpx
@@ -42,6 +43,7 @@ from .rest_client import (
     fetch_model_info,
     parse_path,
     parse_state_path,
+    session_id_of,
 )
 from .sampling_client import SamplingClient
 from .types import GetServerCapabilitiesResponse
@@ -435,6 +437,7 @@ class PostTrainingClient:
             raise NotFoundError(
                 f"{e} (resuming from {path})", status_code=404, body=e.body
             ) from None
+        _warn_if_still_open(self._gw, source.model_id, path)
         trained_on = source.model_data.model_name or source.model_name or ""
         if base_model is not None and base_model != trained_on:
             raise ValueError(
@@ -856,3 +859,23 @@ def _refused_field(e: Any, field: str) -> bool:
         and list(d.get("loc") or [])[-1:] == [field]
         for d in detail
     )
+
+
+def _warn_if_still_open(gateway: Gateway, model_id: str, path: str) -> None:
+    """Resuming from a session that is still open usually means its script is
+    still running, or died and left it open, so two runs may train from one
+    state (IOTA-547). Best effort: a failed lookup never stops the resume."""
+    session_id = session_id_of(model_id)
+    if session_id is None:
+        return
+    try:
+        quoted = urllib.parse.quote(session_id, safe="")
+        reply = gateway.request("GET", f"/sessions/{quoted}")
+    except Exception:  # noqa: BLE001
+        return
+    if reply.get("state") == "open":
+        warnings.warn(
+            f"resuming from {path}, whose session {session_id} is still open: if "
+            "another script still trains it, two runs now train from this state",
+            stacklevel=4,  # the caller's create_training_client_from_state line
+        )
