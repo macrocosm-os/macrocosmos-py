@@ -253,6 +253,51 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--force", action="store_true", help="write into a directory that has files"
     )
+    p = command(
+        checkpoint,
+        "push-hf",
+        commands.checkpoint_push_hf,
+        "upload a saved adapter to the Hugging Face Hub as a PEFT adapter",
+    )
+    p.add_argument("path", metavar="MC_PATH", help="an adapter's mc:// path")
+    p.add_argument(
+        "-r",
+        "--repo",
+        metavar="REPO_ID",
+        help="Hugging Face repo id (e.g. username/my-lora-adapter); "
+        "default: derived from the run",
+    )
+    p.add_argument(
+        "--public",
+        action="store_true",
+        help="create or upload to a public repo (default: private)",
+    )
+    p.add_argument("--revision", help="the branch to upload to (optional)")
+    p.add_argument("--commit-message", help="the upload's commit message (optional)")
+    p.add_argument(
+        "--create-pr",
+        action="store_true",
+        help="open a pull request instead of pushing to the branch",
+    )
+    p.add_argument(
+        "--allow-pattern",
+        dest="allow_patterns",
+        action="append",
+        metavar="PATTERN",
+        help="only upload files matching it (repeatable)",
+    )
+    p.add_argument(
+        "--ignore-pattern",
+        dest="ignore_patterns",
+        action="append",
+        metavar="PATTERN",
+        help="skip files matching it (repeatable)",
+    )
+    p.add_argument(
+        "--no-model-card",
+        action="store_true",
+        help="don't write a README.md model card",
+    )
     return parser
 
 
