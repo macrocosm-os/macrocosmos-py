@@ -588,8 +588,11 @@ class FakeGateway:
         results = []
         for i, p in enumerate(body["prompts"]):
             seqs = []
+            budget = p.get("max_tokens") or 8
+            if p.get("max_context_length") is not None:  # as the gateway does
+                budget = min(budget, p["max_context_length"] - len(p["prompt_tokens"]))
             for _ in range(p.get("n", 1)):
-                n = self._rng.randint(1, p.get("max_tokens") or 8)
+                n = self._rng.randint(1, budget)
                 seq = {
                     "tokens": [self._rng.randint(10, 1000) for _ in range(n)],
                     "stop_reason": self._rng.choice(["stop", "length"]),
@@ -738,6 +741,7 @@ SAMPLE_PROMPT_FIELDS = {
     "n",
     "logprobs",
     "max_tokens",
+    "max_context_length",
     "temperature",
     "top_p",
     "top_k",

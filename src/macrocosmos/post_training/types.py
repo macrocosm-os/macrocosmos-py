@@ -216,12 +216,21 @@ OptimizerConfig = Union[AdamOptimizerConfig, DimuonOptimizerConfig]
 
 @dataclass(frozen=True)
 class SamplingParams:
+    """How a prompt is sampled.
+
+    `max_context_length` bounds prompt plus completion, in tokens: the gateway lets
+    the completion take `max_context_length - len(prompt)` tokens at most, or
+    `max_tokens` if that is fewer. It must leave room after the prompt, and be no
+    longer than the model's own (`get_server_capabilities()`'s
+    `max_context_length`), else the sample fails with a 422."""
+
     max_tokens: Optional[int] = None
     seed: Optional[int] = None
     stop: Union[str, Sequence[str], Sequence[int], None] = None
     temperature: float = 1.0
     top_k: int = -1
     top_p: float = 1.0
+    max_context_length: Optional[int] = None
 
 
 # --- results ------------------------------------------------------------------

@@ -123,6 +123,18 @@ def test_sampling_returns_tokens_and_logprobs(service):
     assert all(len(s.logprobs) == len(s.tokens) for s in response.sequences)
 
 
+def test_max_context_length_is_sent_with_the_prompt(gw, service):
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    params = types.SamplingParams(max_context_length=5)
+    response = sampler.sample([1, 2, 3], num_samples=4, sampling_params=params).result()
+    [call] = gw.calls("POST", r"/v1/sampling")
+    [prompt] = json.loads(call.content)["prompts"]
+    assert prompt["max_context_length"] == 5 and "max_tokens" not in prompt
+    # The completion gets what the context leaves after the 3-token prompt.
+    assert all(len(s.tokens) <= 2 for s in response.sequences)
+
+
 @pytest.mark.parametrize("status", [204, 405])  # 405: a gateway without the route
 def test_a_result_that_arrived_is_released_on_the_gateway(gw, service, status):
     gw.release_status = status
