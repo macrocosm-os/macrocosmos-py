@@ -644,9 +644,12 @@ class FakeHub:
 
             def create_repo(self, repo_id, private, exist_ok):
                 hub.calls.append(("create_repo", repo_id, private))
+                if "/" not in repo_id:  # the Hub puts it in the caller's namespace
+                    repo_id = f"me/{repo_id}"
                 hub.repos.setdefault(
                     repo_id, {"private": private, "branches": {"main": {}}}
                 )
+                return types.SimpleNamespace(repo_id=repo_id)
 
             def repo_info(self, repo_id):
                 return types.SimpleNamespace(private=hub.repos[repo_id]["private"])
@@ -667,7 +670,8 @@ class FakeHub:
             Exception.__init__(error, "404")
             return error
 
-        def hf_hub_download(repo_id, filename, revision=None):
+        def hf_hub_download(repo_id, filename, revision=None, force_download=False):
+            assert force_download  # never a cached card
             from huggingface_hub.errors import (
                 RemoteEntryNotFoundError,
                 RevisionNotFoundError,
@@ -743,7 +747,8 @@ def test_push_hf_without_a_repo_names_it_after_the_run(
     short = MODEL.split("/")[-1]
     checkpoint_id = paths[0].split("/", 3)[3]
     assert code == 0 and result["public"] is True
-    assert result["repo_id"] == f"macrocosmos-{short}-{trainer.model_id}"
+    # The full id the Hub gave it: the user's namespace, not a top-level repo.
+    assert result["repo_id"] == f"me/macrocosmos-{short}-{trainer.model_id}"
     assert result["revision"] == checkpoint_id.replace("/", "-")
     branch = hub.repos[result["repo_id"]]["branches"][result["revision"]]
     assert "README.md" not in branch and "adapter_model.safetensors" in branch
@@ -759,6 +764,7 @@ def test_push_hf_card_names_the_branch_it_was_uploaded_to(
     result = as_json(out)
     card = hub.repos[result["repo_id"]]["branches"][result["revision"]]["README.md"]
     assert f'revision="{result["revision"]}"' in card.decode()
+    assert f'adapter_id = "{result["repo_id"]}"' in card.decode()  # me/...
 
 
 def test_push_hf_never_uploads_to_a_public_repo_unless_asked(

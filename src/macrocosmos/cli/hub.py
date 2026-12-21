@@ -86,14 +86,16 @@ def push_to_hub(
             if revision is None and not create_pr:
                 revision = _repo_name(checkpoint_id.replace("/", "-"))
 
-        readme = folder / "README.md"
+        # The repo's full id (`user/name`): a name with no namespace means a
+        # top-level repo on the Hub, not the user's, in every call after this one.
+        repo_id = api.create_repo(
+            repo_id=repo_id, private=private, exist_ok=True
+        ).repo_id
         if add_model_card:
-            readme.write_text(
+            (folder / "README.md").write_text(
                 _model_card(path, repo_id, base_model, lora_rank, revision),
                 encoding="utf-8",
             )
-
-        api.create_repo(repo_id=repo_id, private=private, exist_ok=True)
         public = api.repo_info(repo_id=repo_id).private is False
         if private and public:
             raise CliError(
@@ -148,7 +150,13 @@ def _card_path(download: Any, repo_id: str, revision: Optional[str]) -> Optional
         if c is not None
     )
     try:
-        card = download(repo_id=repo_id, filename="README.md", revision=revision)
+        # Fresh from the Hub: a failed request must not fall back to a cached copy.
+        card = download(
+            repo_id=repo_id,
+            filename="README.md",
+            revision=revision,
+            force_download=True,
+        )
         text = Path(card).read_text(encoding="utf-8", errors="ignore")
     except missing:
         return None
