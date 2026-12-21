@@ -752,12 +752,13 @@ class Gateway:
                 _backoff(spent - 1) if wait is None else max(wait, _MIN_RETRY_WAIT_S)
             )
             if deadline is not None:
-                left = deadline - time.monotonic()
-                if left <= 0:  # the caller's limit: nothing more is sent
+                # Not `left`: that's the retry counts `again` reads.
+                time_left = deadline - time.monotonic()
+                if time_left <= 0:  # the caller's limit: nothing more is sent
                     if isinstance(last, httpx.Response):
                         return _final(last)
                     raise APIConnectionError(f"{method} {path}: {last}") from last
-                pause = min(pause, left)
+                pause = min(pause, time_left)
             yield pause
             if (ride_until is not None and time.monotonic() >= ride_until) or (
                 deadline is not None and time.monotonic() >= deadline

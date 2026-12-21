@@ -254,7 +254,8 @@ class SampleResponse:
     prompt_cache_hit_tokens: int = 0
     """Prompt tokens the sampler served from its prefix cache."""
     prompt_logprobs: Optional[List[Optional[float]]] = None
-    """Always None: `include_prompt_logprobs` isn't supported yet."""
+    """With `include_prompt_logprobs=True`: each prompt token's logprob given the
+    ones before it, None for the first. Otherwise None."""
     topk_prompt_logprobs: Optional[List[Any]] = None
 
 
@@ -381,6 +382,25 @@ class SupportedModel:
 @dataclass(frozen=True)
 class GetServerCapabilitiesResponse:
     supported_models: List[SupportedModel]
+
+
+@dataclass(frozen=True)
+class BaseModelPrice:
+    """What each token kind of one base model costs, in `BaseModelPrices.unit`.
+    Kinds: `prefill`, `prefill_cached`, `sample`, `training`. A price is a
+    decimal string as the platform states it; None means that kind isn't billable."""
+
+    model_id: str
+    prices: Dict[str, Optional[str]]
+
+
+@dataclass(frozen=True)
+class BaseModelPrices:
+    """The base models' prices at `as_of` (not part of Tinker's API)."""
+
+    unit: str
+    models: List[BaseModelPrice]
+    as_of: Optional[datetime] = None
 
 
 @dataclass(frozen=True)

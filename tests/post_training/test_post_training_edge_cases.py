@@ -1,5 +1,6 @@
 """Failure paths: what happens when a request, the trainer or the caller misbehaves."""
 
+import asyncio
 import gc
 import json
 import math
@@ -161,19 +162,95 @@ def test_a_sampler_never_returns_samples_from_another_save(gw, monkeypatch):
         assert len(gw.calls("POST", r".+/sampling")) == 1
 
 
-def test_prompt_logprobs_are_refused_rather_than_silently_dropped(gw):
+def test_prompt_logprobs_come_back_one_per_prompt_token(gw):
     with client(gw) as service:
         sampler = service.create_sampling_client(base_model=MODEL)
         for call in (
-            lambda: sampler.sample([1, 2], num_samples=1, include_prompt_logprobs=True),
             lambda: sampler.sample(
-                [1, 2], 1, types.SamplingParams(), True
+                [1, 2, 3], num_samples=1, include_prompt_logprobs=True
+            ),
+            lambda: sampler.sample(
+                [1, 2, 3], 1, types.SamplingParams(), True
             ),  # positional
         ):
-            with pytest.raises(
-                post_training.NotSupportedError, match="include_prompt_logprobs"
-            ):
-                call()
+            assert call().result().prompt_logprobs == [None, -0.25, -0.25]
+        assert all(
+            body["prompts"][0]["prompt_logprobs"] is True
+            for body in (
+                json.loads(r.content) for r in gw.calls("POST", r".+/sampling")
+            )
+        )
+        assert sampler.sample([1, 2], num_samples=1).result().prompt_logprobs is None
+
+
+def test_the_other_prompt_logprob_options_are_refused_rather_than_silently_dropped(gw):
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        with pytest.raises(
+            post_training.NotSupportedError, match="topk_prompt_logprobs"
+        ):
+            sampler.sample([1, 2], num_samples=1, topk_prompt_logprobs=5)
+
+
+def test_compute_logprobs_scores_the_prompt_with_one_sampled_token(gw):
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        assert sampler.compute_logprobs([5, 6, 7, 8]).result() == [
+            None,
+            -0.25,
+            -0.25,
+            -0.25,
+        ]
+        assert asyncio.run(sampler.compute_logprobs_async([5, 6])) == [None, -0.25]
+        sent = json.loads(gw.calls("POST", r".+/sampling")[-1].content)["prompts"][0]
+        assert (sent["max_tokens"], sent["prompt_logprobs"]) == (1, True)
+
+
+def test_a_gateway_without_prompt_logprobs_says_it_isnt_supported(gw, monkeypatch):
+    from . import fake_gateway
+
+    # A gateway before iota-post-training#285 refuses the field with a 422.
+    monkeypatch.setattr(
+        fake_gateway,
+        "SAMPLE_PROMPT_FIELDS",
+        fake_gateway.SAMPLE_PROMPT_FIELDS - {"prompt_logprobs"},
+    )
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        with pytest.raises(post_training.NotSupportedError, match="newer gateway"):
+            sampler.compute_logprobs([5, 6, 7]).result()
+        with pytest.raises(post_training.NotSupportedError, match="newer gateway"):
+            sampler.sample([1, 2], 1, include_prompt_logprobs=True).result()
+        assert sampler.sample([1, 2], num_samples=1).result().prompt_logprobs is None
+
+
+def test_compute_logprobs_keeps_only_the_last_n_as_tinker_does(gw):
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        last_two = sampler.compute_logprobs([5, 6, 7, 8], prompt_logprobs_last_n=2)
+        assert last_two.result() == [None, None, -0.25, -0.25]
+        assert asyncio.run(
+            sampler.compute_logprobs_async([5, 6, 7], prompt_logprobs_last_n=1)
+        ) == [None, None, -0.25]
+        sent = len(gw.calls("POST", r".+/sampling"))
+        for bad in (0, 4):  # 1 to len(prompt) - 1, as on Tinker
+            with pytest.raises(ValueError, match="prompt_logprobs_last_n"):
+                sampler.compute_logprobs([5, 6, 7, 8], prompt_logprobs_last_n=bad)
+        assert len(gw.calls("POST", r".+/sampling")) == sent  # refused before sending
+
+
+def test_awaiting_compute_logprobs_waits_like_a_sample(gw):
+    from macrocosmos.post_training import sampling_client
+
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        future = sampler.compute_logprobs([5, 6, 7])
+        assert isinstance(future, sampling_client._SampleFuture)
+
+        async def wait():
+            return await future
+
+        assert asyncio.run(wait()) == [None, -0.25, -0.25]
 
 
 def test_create_sampling_client_takes_tinkers_argument_order(gw):

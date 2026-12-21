@@ -165,6 +165,7 @@ mc run list                         # your training runs, newest first
 mc run info RUN_ID                  # one run, and its newest checkpoint
 mc checkpoint list --run RUN_ID     # a run's saved adapters and states
 mc checkpoint download MC_PATH -o ./adapter   # an adapter's files, sha256 checked
+mc checkpoint push-hf MC_PATH -r you/my-adapter  # an adapter to the Hugging Face Hub (hf auth login first)
 mc session list --state open        # sessions still holding GPUs
 ```
 
