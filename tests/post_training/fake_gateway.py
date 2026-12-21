@@ -546,7 +546,8 @@ class FakeGateway:
             "adapter_version",
             "batch_id",
         } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
-            return _err(422, "extra fields")
+            extra = {k for p in body["prompts"] for k in p} - SAMPLE_PROMPT_FIELDS
+            return _err(422, "extra fields: " + ", ".join(sorted(extra)))
         s = self._session(body["session_id"])
         if s is None:
             return _err(404, "session not found")

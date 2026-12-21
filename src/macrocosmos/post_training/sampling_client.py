@@ -24,6 +24,7 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
+    UnprocessableEntityError,
     unsupported,
 )
 from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
@@ -255,8 +256,10 @@ class SamplingClient:
                     attempt["handle"] = await self._send(body, attempt)
                 except Exception as e:
                     # Never sent again: it may have been taken, or was refused for good.
-                    attempt["error"] = e
-                    raise
+                    attempt["error"] = refused = _unsupported_field(e)
+                    if refused is e:
+                        raise
+                    raise refused from e
                 attempt["replied_at"] = time.monotonic()
             while True:
                 retry_at = attempt.get("retry_at")
@@ -694,6 +697,17 @@ def _last_n(prompt: Any, last_n: Optional[int]) -> Optional[int]:
     return last_n
 
 
+def _unsupported_field(error: Exception) -> Exception:
+    """A gateway older than iota-post-training#285 refuses `prompt_logprobs` with a
+    422 naming the field: a feature it lacks, so `NotSupportedError`."""
+    if isinstance(error, UnprocessableEntityError) and "prompt_logprobs" in str(error):
+        return NotSupportedError(
+            "prompt logprobs (include_prompt_logprobs, compute_logprobs) need a newer "
+            f"gateway: {error}"
+        )
+    return error
+
+
 def _prompt_logprobs(
     response: SampleResponse, last_n: Optional[int] = None
 ) -> List[Optional[float]]:
@@ -701,7 +715,7 @@ def _prompt_logprobs(
         raise RequestFailedError("the sample came back without prompt logprobs")
     logprobs = list(response.prompt_logprobs)
     if last_n is not None:
-        # ponytail: masked here, after vLLM scored the whole prompt. Tinker's server
+        # Masked here, after vLLM scored the whole prompt. Tinker's server
         # skips the prefix (and reads it from its cache); vLLM 0.34 offers that only
         # through SamplingParams.prompt_logprob_start, which its HTTP API doesn't expose.
         logprobs[: len(logprobs) - last_n] = [None] * (len(logprobs) - last_n)

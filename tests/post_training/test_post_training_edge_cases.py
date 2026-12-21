@@ -206,6 +206,24 @@ def test_compute_logprobs_scores_the_prompt_with_one_sampled_token(gw):
         assert (sent["max_tokens"], sent["prompt_logprobs"]) == (1, True)
 
 
+def test_a_gateway_without_prompt_logprobs_says_it_isnt_supported(gw, monkeypatch):
+    from . import fake_gateway
+
+    # A gateway before iota-post-training#285 refuses the field with a 422.
+    monkeypatch.setattr(
+        fake_gateway,
+        "SAMPLE_PROMPT_FIELDS",
+        fake_gateway.SAMPLE_PROMPT_FIELDS - {"prompt_logprobs"},
+    )
+    with client(gw) as service:
+        sampler = service.create_sampling_client(base_model=MODEL)
+        with pytest.raises(post_training.NotSupportedError, match="newer gateway"):
+            sampler.compute_logprobs([5, 6, 7]).result()
+        with pytest.raises(post_training.NotSupportedError, match="newer gateway"):
+            sampler.sample([1, 2], 1, include_prompt_logprobs=True).result()
+        assert sampler.sample([1, 2], num_samples=1).result().prompt_logprobs is None
+
+
 def test_compute_logprobs_keeps_only_the_last_n_as_tinker_does(gw):
     with client(gw) as service:
         sampler = service.create_sampling_client(base_model=MODEL)
