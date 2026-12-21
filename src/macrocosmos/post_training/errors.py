@@ -88,6 +88,19 @@ class NotSupportedError(PostTrainingError, NotImplementedError):
     """A Tinker feature Macrocosmos doesn't offer yet."""
 
 
+def refused_field(e: Any, field: str) -> bool:
+    """Whether a 422 is the gateway refusing `field` as unknown (an older build):
+    FastAPI's structured `extra_forbidden` for exactly that field."""
+    body = getattr(e, "body", None)
+    detail = body.get("detail") if isinstance(body, dict) else None
+    return isinstance(detail, list) and any(
+        isinstance(d, dict)
+        and d.get("type") == "extra_forbidden"
+        and list(d.get("loc") or [])[-1:] == [field]
+        for d in detail
+    )
+
+
 def refuse_options(where: str, **options: Any) -> None:
     """Refuse Tinker options this SDK doesn't support yet, rather than ignore
     them. An option left at its default (None, False, an empty dict) asks for

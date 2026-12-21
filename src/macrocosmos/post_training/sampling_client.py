@@ -24,6 +24,8 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
+    UnprocessableEntityError,
+    refused_field,
     unsupported,
 )
 from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
@@ -137,6 +139,12 @@ class SamplingClient:
             "logprobs": True,
             **_sampling_options(sampling_params),
         }
+        context = entry.get("max_context_length")
+        if context is not None and context <= len(entry["prompt_tokens"]):
+            raise ValueError(
+                f"max_context_length {context} leaves no room for a completion "
+                f"after the {len(entry['prompt_tokens'])}-token prompt"
+            )
         body: Dict[str, Any] = {"session_id": self.session_id, "prompts": [entry]}
         # A sampler made from a save asks for that save; otherwise the session's
         # newest save answers.
@@ -329,19 +337,27 @@ class SamplingClient:
         if named:
             batch_id = attempt.setdefault("batch_id", secrets.token_hex(16))
             body = {**body, "batch_id": batch_id}
-        reply = await self._gw.arequest(
-            "POST",
-            "/sampling",
-            body,
-            idempotent=named,
-            # Only turned away: the gateway spots a resent batch only on the
-            # replica that took it, so after a 502, 504 or a lost reply a resend
-            # landing on another one samples it again (billed once). Those get
-            # the usual few retries.
-            busy_retries=SAMPLE_BUSY_RETRIES,
-            wait=wait,
-            ready=ready,
-        )
+        try:
+            reply = await self._gw.arequest(
+                "POST",
+                "/sampling",
+                body,
+                idempotent=named,
+                # Only turned away: the gateway spots a resent batch only on the
+                # replica that took it, so after a 502, 504 or a lost reply a
+                # resend landing on another one samples it again (billed once).
+                # Those get the usual few retries.
+                busy_retries=SAMPLE_BUSY_RETRIES,
+                wait=wait,
+                ready=ready,
+            )
+        except UnprocessableEntityError as e:
+            if refused_field(e, "max_context_length"):  # a gateway from before it
+                raise NotSupportedError(
+                    "this gateway doesn't take SamplingParams.max_context_length "
+                    "yet; leave it unset and bound the completion with max_tokens"
+                ) from e
+            raise
         if isinstance(reply, dict) and isinstance(reply.get("handle"), str):
             attempt.pop("batch_id", None)  # sent: the next send is a new batch
             if named and f".{body['batch_id']}." not in reply["handle"]:
@@ -389,11 +405,13 @@ class SamplingClient:
         except APITimeoutError:
             raise  # the limit, while turned away: not a failure of the sample
         except Exception as e:
-            # A typed refusal (402 past the pause, 422...) is kept as is; anything
-            # that would otherwise be retried (5xx, 429 after its retries) ends as
-            # a RequestFailedError, so nothing asks again.
-            definite = isinstance(e, APIStatusError) and not isinstance(
-                e, (InternalServerError, RateLimitError)
+            # A typed refusal (402 past the pause, 422, an option this replica
+            # doesn't take) is kept as is; anything that would otherwise be
+            # retried (5xx, 429 after its retries) ends as a RequestFailedError,
+            # so nothing asks again.
+            definite = isinstance(e, NotSupportedError) or (
+                isinstance(e, APIStatusError)
+                and not isinstance(e, (InternalServerError, RateLimitError))
             )
             failed = (
                 e

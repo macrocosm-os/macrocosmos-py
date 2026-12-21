@@ -119,6 +119,8 @@ class FakeGateway:
         # True: the replica that answers is an older build than the config said
         # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
         self.old_build = False
+        # False: a gateway from before `max_context_length`, which refuses it.
+        self.takes_context_length = True
         # The org's projects, name -> id; None: a gateway from before projects.
         self.projects: Optional[Dict[str, str]] = None
         self.transport = httpx.MockTransport(self._handle)
@@ -540,6 +542,15 @@ class FakeGateway:
         if not self._takes("client_batch_id"):
             # SamplingRequest ignores fields it doesn't know: the id is dropped.
             body = {k: v for k, v in body.items() if k != "batch_id"}
+        for i, p in enumerate(body["prompts"]):
+            if "max_context_length" not in p:
+                continue
+            if not self.takes_context_length:  # SamplePrompt forbids extra fields
+                loc = ["body", "prompts", i, "max_context_length"]
+                msg = "Extra inputs are not permitted"
+                return _err(422, [{"type": "extra_forbidden", "loc": loc, "msg": msg}])
+            if p["max_context_length"] <= len(p["prompt_tokens"]):  # as the gateway
+                return _err(422, "max_context_length leaves no room for a completion")
         if set(body) - {
             "session_id",
             "prompts",

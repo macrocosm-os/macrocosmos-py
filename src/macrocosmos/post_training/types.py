@@ -222,7 +222,9 @@ class SamplingParams:
     the completion take `max_context_length - len(prompt)` tokens at most, or
     `max_tokens` if that is fewer. It must leave room after the prompt, and be no
     longer than the model's own (`get_server_capabilities()`'s
-    `max_context_length`), else the sample fails with a 422."""
+    `max_context_length`): one with no room raises `ValueError` before it is
+    sent, one too long fails with a 422, and a gateway that doesn't take the
+    field yet raises `NotSupportedError`."""
 
     max_tokens: Optional[int] = None
     seed: Optional[int] = None
