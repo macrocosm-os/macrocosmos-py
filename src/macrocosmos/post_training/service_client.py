@@ -6,6 +6,7 @@ import concurrent.futures
 import contextlib
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -331,8 +332,10 @@ class PostTrainingClient:
         retry_config: Any = None,
         record_stability_info: bool = False,
     ) -> SamplingClient:
-        """A sampler for a save from one of this client's open training sessions
-        (`model_path`, as `save_weights_for_sampler()` returns it), or for a base
+        """A sampler for one of your saved adapters (`model_path`, as
+        `save_weights_for_sampler()` returns it: any of your runs', open or
+        closed, kept 7 days), sampled on this client's open training session on
+        the save's base model, or a sampling session of its own; or for a base
         model (`base_model`). `retry_config` and `record_stability_info` aren't
         supported yet.
 
@@ -568,8 +571,20 @@ class PostTrainingClient:
     def _sampler_for_save(
         self, model_path: str, base_model: Optional[str]
     ) -> SamplingClient:
-        model_id, _ = parse_path(model_path)
+        model_id, checkpoint_id = parse_path(model_path)
+        if not re.fullmatch(r"adapters/(rollout-\d+|named/[^/]+)", checkpoint_id):
+            raise ValueError(
+                f"{model_path!r} is not a sampler save: a teacher must be one. Make "
+                "one from a state with create_training_client_from_state(...), then "
+                "save_weights_for_sampler()"
+            )
         trainer = self._trainers.get(model_id)
+        if (trainer is None or trainer.session_id in self._closed) and (
+            self._gw.supports("sample_saved_adapter")
+        ):
+            return self._sampler_for_other_save(
+                model_path, model_id, checkpoint_id, base_model
+            )
         if trainer is None or trainer.session_id in self._closed:
             raise NotSupportedError(
                 f"can't sample {model_path!r}: samplers load saves from this client's "
@@ -581,6 +596,57 @@ class PostTrainingClient:
                 f"{model_path!r} was trained on {trained_on!r}, not {base_model!r}"
             )
         return trainer.create_sampling_client(model_path)
+
+    def _sampler_for_other_save(
+        self,
+        model_path: str,
+        model_id: str,
+        checkpoint_id: str,
+        base_model: Optional[str],
+    ) -> SamplingClient:
+        """A sampler of one of the caller's saves outside this client's open
+        training sessions (a closed run's, another client's): the gateway loads
+        it by `model_path`, on the save's own base model."""
+        try:
+            info = fetch_model_info(self._gw, model_id, ride_out=True)
+            trained_on = info.model_data.model_name
+        except NotFoundError as e:
+            raise NotFoundError(
+                f"{model_path!r}: not one of your runs",
+                status_code=e.status_code,
+                body=e.body,
+            ) from e
+        if base_model is not None and base_model != trained_on:
+            raise ValueError(
+                f"{model_path!r} was trained on {trained_on!r}, not {base_model!r}"
+            )
+        # The list, not the save's own route: that one is the save poll, and counts
+        # as activity of the run's session, keeping it open if it still is.
+        saves = self._gw.request(
+            "GET",
+            f"/models/{urllib.parse.quote(model_id, safe='')}/checkpoints",
+            ride_out=True,
+        )
+        if not any(
+            c.get("checkpoint_id") == checkpoint_id
+            for c in saves.get("checkpoints", [])
+        ):
+            raise NotFoundError(
+                f"{model_path!r}: no such save, or it expired: saves are kept 7 days",
+                status_code=404,
+            )
+        # A training session on the save's own model; else a session of its own,
+        # whose open waits for a sampler of that model.
+        trainer = self._teacher_session(trained_on)
+        session_id = trainer.session_id if trainer else self._open_session(trained_on)
+        return SamplingClient(
+            self._gw,
+            session_id,
+            base_model=trained_on,
+            model_path=model_path,
+            tokenizer_id=info.model_data.tokenizer_id,
+            saved_adapter=model_path,
+        )
 
     def _open_session(
         self,

@@ -381,7 +381,7 @@ class FakeGateway:
                 "lora_rank": s["requirements"]["max_lora_rank"],
                 "model_data": {
                     "model_name": s["base_model"],
-                    "tokenizer_id": s["base_model"],
+                    "tokenizer_id": s.get("tokenizer_id", s["base_model"]),
                 },
             }
         )
@@ -564,6 +564,14 @@ class FakeGateway:
                 teacher not in self.models or body.get("adapter_version") != -1
             ):
                 return _err(422, f"can't sample {teacher} on this session")
+        if self._takes("sample_saved_adapter"):
+            known.add("model_path")
+            if "model_path" in body and (
+                "adapter_version" in body or "base_model" in body
+            ):
+                return _err(
+                    422, "model_path can't go with adapter_version or base_model"
+                )
         prompt_fields = {k for p in body["prompts"] for k in p}
         extra = (set(body) - known) | (prompt_fields - SAMPLE_PROMPT_FIELDS)
         if extra:
@@ -583,6 +591,25 @@ class FakeGateway:
         if self.hold_next_sample or first in self.hold_prompts:
             self.hold_next_sample = False
             self.held_batches.add(handle)
+        path = body.get("model_path")
+        if path is not None:  # a save of the caller's, any of their runs
+            model_id = path.split("/")[2]
+            if self._owned_model(model_id) is None or path not in self.adapters:
+                return _err(404, "no such saved adapter")
+            handle = f"batch{next(self._ids)}.{len(body['prompts'])}"
+            self.jobs[handle] = {
+                "polls": 0,
+                "results": [
+                    {
+                        "index": i,
+                        "state": "done",
+                        "sequences": [{"tokens": [1, 2], "stop_reason": "stop"}],
+                        "policy_version": None,
+                    }
+                    for i in range(len(body["prompts"]))
+                ],
+            }
+            return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
         asked = body.get("adapter_version")
         # The session's base model, on a gateway that takes it (a real older one passes
         # -1 on, and its samplers find no save rollout--1, as below).
@@ -701,11 +728,14 @@ class FakeGateway:
         return _err(404, "checkpoint not found")
 
     def _checkpoints(self, _body, model_id):
-        if self._owned_model(model_id) is None:
+        owner = self._owned_model(model_id)
+        if owner is None:
             return _err(404, "model not found")
         prefix = f"mc://{model_id}/"
+        base = {"base_model": owner["base_model"]}  # every save: its session's
         items = [
             {
+                **base,
                 "checkpoint_id": path[len(prefix) :],
                 "checkpoint_type": "sampler",
                 # Saved a minute apart, in the order they were saved.
@@ -724,6 +754,7 @@ class FakeGateway:
                 states.append(f"{prefix}latest")
             items += [
                 {
+                    **base,
                     "checkpoint_id": path[len(prefix) :],
                     "checkpoint_type": "training",
                     "time": f"2026-11-20T11:{n:02d}:00Z",
