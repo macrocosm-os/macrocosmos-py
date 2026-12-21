@@ -227,6 +227,44 @@ def test_session_and_run_info(capsys, gw, logged_in, trained):
         assert run["last_sampler_checkpoint"]["tinker_path"] == paths[-1]
 
 
+def test_named_sessions_show_their_name_and_are_found_by_it(capsys, gw, logged_in):
+    gw.client_config["session_display_name"] = True
+    for name in ("Qwen nightly run", "weekly", None):
+        with client(gw, display_name=name) as service:
+            service.create_lora_training_client(MODEL).result()
+    nightly, weekly, unnamed = gw.sessions
+
+    code, out, _ = cli(capsys, "session", "list")
+    header = out.splitlines()[1]
+    assert code == 0 and header.split()[:2] == ["SESSION", "NAME"]
+    assert "Qwen nightly run" in out and "weekly" in out
+
+    code, out, _ = cli(capsys, "session", "list", "--name", "NIGHTLY qwen", "--json")
+    assert [s["session_id"] for s in as_json(out)["sessions"]] == [nightly]
+    assert as_json(out)["sessions"][0]["display_name"] == "Qwen nightly run"
+    code, out, _ = cli(capsys, "run", "list", "--name", "week")
+    assert code == 0 and "weekly" in out and "nightly" not in out
+    code, out, _ = cli(capsys, "session", "list", "--name", "monthly")
+    assert code == 0 and out.strip() == "No sessions."
+
+    code, out, _ = cli(capsys, "session", "info", weekly)
+    assert code == 0 and "Name:" in out and "weekly" in out
+    code, out, _ = cli(capsys, "session", "info", unnamed, "--json")
+    assert as_json(out)["display_name"] is None
+
+
+def test_unnamed_lists_have_no_name_column_and_a_long_name_is_cut(
+    capsys, gw, logged_in, trained
+):
+    code, out, _ = cli(capsys, "session", "list")
+    assert code == 0 and "NAME" not in out
+    next(iter(gw.sessions.values()))["display_name"] = "x" * 100
+    code, out, _ = cli(capsys, "run", "list")
+    assert code == 0 and "x" * 31 + "…" in out and "x" * 32 not in out
+    code, out, _ = cli(capsys, "run", "list", "--json")
+    assert "x" * 100 in out  # whole in JSON
+
+
 def test_an_unknown_session_is_an_error(capsys, gw, logged_in):
     code, out, err = cli(capsys, "session", "info", "pts-nope")
     assert code == 1 and out == "" and err.startswith("Error:")

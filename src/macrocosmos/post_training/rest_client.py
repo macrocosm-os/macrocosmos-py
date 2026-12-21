@@ -184,6 +184,7 @@ class RestClient:
         trains = (raw.get("requirements") or {}).get("max_lora_rank") is not None
         response = GetSessionResponse(
             training_run_ids=[model_id_of(session_id)] if trains else [],
+            display_name=raw.get("display_name"),
             state=raw.get("state"),
             base_model=raw.get("base_model"),
             opened_at=_when(raw.get("opened_at")),

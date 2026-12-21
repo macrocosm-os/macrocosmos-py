@@ -53,7 +53,6 @@ logger = logging.getLogger(__name__)
 _TINKER_CLIENT_OPTIONS = frozenset(
     {
         "user_metadata",
-        "display_name",
         "default_headers_overrides",
         "default_headers",
         "default_query",
@@ -107,6 +106,10 @@ class PostTrainingClient:
     Sessions open in your organization's project `project_id=` (as on Tinker) or
     `project_name=`, not both; else `MACROCOSMOS_POST_TRAINING_PROJECT_ID` or
     `..._PROJECT_NAME`; else its Default project.
+
+    `display_name=` names every session this client opens, as on Tinker: a label
+    to find them by (`mc session list --name`), not unique. At most 64
+    characters, without line breaks or other control characters.
     """
 
     def __init__(
@@ -122,6 +125,7 @@ class PostTrainingClient:
         sample_timeout: Optional[float] = None,
         project_id: Optional[str] = None,
         project_name: Optional[str] = None,
+        display_name: Optional[str] = None,
         **tinker_options: Any,
     ) -> None:
         unknown = sorted(set(tinker_options) - _TINKER_CLIENT_OPTIONS)
@@ -131,6 +135,12 @@ class PostTrainingClient:
             )
         _check_positional(api_key, base_url)
         self._project = _project(project_id, project_name)
+        if display_name is not None and not isinstance(display_name, str):
+            raise TypeError(
+                f"display_name must be a str, not {type(display_name).__name__}"
+            )
+        self._display_name = display_name
+        self._warned_unnamed = False
         self._gw = Gateway(
             api_key,
             base_url,
@@ -577,6 +587,11 @@ class PostTrainingClient:
         named_id: Optional[str] = None
         if named:
             named_id = body["session_id"] = f"pts-{secrets.token_hex(12)}"
+        if self._display_name is not None:
+            if self._gw.supports("session_display_name"):
+                body["display_name"] = self._display_name
+            else:
+                self._warn_unnamed()
         # The id a send may have opened a session under without its reply
         # arriving; only then is there anything to clean up after a failure.
         candidate: Optional[str] = None
@@ -618,19 +633,28 @@ class PostTrainingClient:
                             "project_id/project_name (and their environment variables) "
                             "unset to use the Default project"
                         ) from e
-                    if not (named and _refused_field(e, "session_id")):
+                    refused = [
+                        f for f in _OPEN_FIELDS if f in body and _refused_field(e, f)
+                    ]
+                    if not refused:
                         raise
-                    # A replica on an older build refuses the field: open without
-                    # it, as before (not retried blindly), and stop sending it.
-                    self._gw.turn_off("client_session_id", str(e)[:200])
-                    del body["session_id"]
+                    # A replica on an older build refuses fields it doesn't know:
+                    # open without them, as before, and stop sending them. Without
+                    # the session id the open isn't retried blindly.
+                    for f in refused:
+                        self._gw.turn_off(_OPEN_FIELDS[f], str(e)[:200])
+                        del body[f]
+                    if "display_name" in refused:
+                        self._warn_unnamed()
+                    named = "session_id" in body
                     reply = self._gw.request(
                         "POST",
                         "/sessions",
                         body,
-                        idempotent=False,
+                        idempotent=named,
                         pause_on_billing=False,
-                        ride_out=True,  # only 503/429 ("not taken") are retried
+                        maybe_taken=maybe_taken if named else None,
+                        ride_out=True,  # unnamed: only 503/429 ("not taken")
                     )
                 # A 2xx that isn't the session asked for (unreadable, cut short,
                 # another id) may have opened it all the same: only the id this
@@ -673,6 +697,15 @@ class PostTrainingClient:
                     _OPEN_CLIENTS.discard(self)  # nothing of this client to close
                 self._opened.notify_all()
         return session["session_id"]
+
+    def _warn_unnamed(self) -> None:
+        if not self._warned_unnamed:
+            self._warned_unnamed = True
+            logger.warning(
+                "this gateway can't name sessions yet: opening them without "
+                "display_name %r",
+                self._display_name,
+            )
 
     def _close_session(self, session_id: str) -> None:
         # Short and retried once: this runs on Ctrl-C and at exit, where waiting
@@ -843,6 +876,14 @@ def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str
 def _is_session(reply: Any) -> bool:
     session_id = reply.get("session_id") if isinstance(reply, dict) else None
     return isinstance(session_id, str) and bool(session_id.strip())
+
+
+# The optional fields of a session open, and the capability each needs: a replica
+# on an older build than the config said refuses them (`_refused_field`).
+_OPEN_FIELDS = {
+    "session_id": "client_session_id",
+    "display_name": "session_display_name",
+}
 
 
 def _refused_field(e: Any, field: str) -> bool:

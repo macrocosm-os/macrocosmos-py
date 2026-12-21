@@ -124,12 +124,13 @@ def url_path(path: str) -> str:
 # server's config. The `max_request_bytes=` / `max_inflight_bytes=` client options
 # or the environment variables above override them; 0 turns the in-flight limit off.
 LIMITS = ("max_request_bytes", "max_inflight_bytes")
-# Optional fields a gateway says it takes, in the same config. Each lets the client
-# name what a call creates, so a call whose reply was lost can be sent again and
-# find what the first one made: a sampling batch (`batch_id`), a session
-# (`session_id`). A gateway without them ignores (or refuses) the field, so the
-# client sends it, and retries the call, only when the gateway says it takes it.
-CAPABILITIES = ("client_batch_id", "client_session_id")
+# Optional fields a gateway says it takes, in the same config. The first two let the
+# client name what a call creates, so a call whose reply was lost can be sent again
+# and find what the first one made: a sampling batch (`batch_id`), a session
+# (`session_id`); the last, a session's `display_name`. A gateway without them
+# ignores (or refuses) the field, so the client sends it, and retries the call,
+# only when the gateway says it takes it.
+CAPABILITIES = ("client_batch_id", "client_session_id", "session_display_name")
 # After the config couldn't be read, the capabilities count as absent this long
 # before it is asked for again, so a gateway that can't answer it isn't asked
 # (with its retries and backoff) on every open and every sample.

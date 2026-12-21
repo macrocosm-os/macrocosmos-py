@@ -125,7 +125,8 @@ class FakeGateway:
         # has released results whose first answer never arrived.
         self.results_gone_next = 0
         # True: the replica that answers is an older build than the config said
-        # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
+        # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`
+        # and `display_name`.
         self.old_build = False
         # The org's projects, name -> id; None: a gateway from before projects.
         self.projects: Optional[Dict[str, str]] = None
@@ -254,16 +255,27 @@ class FakeGateway:
         return bool(self.client_config.get(capability)) and not self.old_build
 
     def _open(self, body):
-        if "session_id" in body and not self._takes("client_session_id"):
-            # SessionOpen refuses unknown fields, as FastAPI words it.
+        # SessionOpen refuses unknown fields, every one at once, as FastAPI words it.
+        unknown = [
+            field
+            for field, capability in (
+                ("session_id", "client_session_id"),
+                ("display_name", "session_display_name"),
+            )
+            if field in body and not self._takes(capability)
+        ]
+        if unknown:
             detail = [
                 {
                     "type": "extra_forbidden",
-                    "loc": ["body", "session_id"],
+                    "loc": ["body", field],
                     "msg": "Extra inputs are not permitted",
                 }
+                for field in unknown
             ]
             return httpx.Response(422, json={"detail": detail})
+        # Trimmed, and a blank one is no name, as the gateway stores it.
+        display_name = (body.get("display_name") or "").strip() or None
         project = None
         if "project_id" in body or "project_name" in body:
             if self.projects is None:  # a gateway from before projects
@@ -314,6 +326,7 @@ class FakeGateway:
             "closed_at": None,
             "org_id": "org-test",
             "project_id": project,
+            "display_name": display_name,
             "model": None,
         }
         return _ok(self.sessions[sid], 201)

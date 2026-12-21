@@ -201,6 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--limit", type=_positive, default=20, help="newest first (default 20)"
     )
+    p.add_argument("--name", help=_NAME_HELP)
     p = command(session, "info", commands.session_info, "show one session")
     p.add_argument("session_id", help="a session id (pts-...)")
 
@@ -212,6 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--limit", type=_positive, default=20, help="newest first (default 20)"
     )
+    p.add_argument("--name", help=_NAME_HELP)
     p = command(run, "info", commands.run_info, "show one training run")
     p.add_argument("run_id", help="a training run id, or its session id")
 
@@ -299,6 +301,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="don't write a README.md model card",
     )
     return parser
+
+
+# `--name` of `session list` and `run list`: the session's display_name, as the
+# client that opened it set it (`PostTrainingClient(display_name=...)`).
+_NAME_HELP = "only those whose name (display_name) has each of its words, ignoring case"
 
 
 def _positive(text: str) -> int:

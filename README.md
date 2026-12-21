@@ -167,6 +167,7 @@ mc checkpoint list --run RUN_ID     # a run's saved adapters and states
 mc checkpoint download MC_PATH -o ./adapter   # an adapter's files, sha256 checked
 mc checkpoint push-hf MC_PATH -r you/my-adapter  # an adapter to the Hugging Face Hub (hf auth login first)
 mc session list --state open        # sessions still holding GPUs
+mc session list --name nightly      # sessions named so (PostTrainingClient(display_name=...))
 ```
 
 - Every command takes `--json`. The result goes to stdout as JSON; messages and errors go to stderr, an error as `{"error": {"type": ..., "status": ..., "message": ...}}`.
