@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 import httpx
@@ -628,6 +629,7 @@ class FakeHub:
         self.logged_in = logged_in
         self.repos = {}  # repo_id -> {"private": bool, "branches": {name: {file: bytes}}}
         self.calls = []
+        self.card_error = None  # raised when the model card is read (a network failure)
 
     def install(self, monkeypatch):
         import huggingface_hub
@@ -646,19 +648,39 @@ class FakeHub:
                     repo_id, {"private": private, "branches": {"main": {}}}
                 )
 
+            def repo_info(self, repo_id):
+                return types.SimpleNamespace(private=hub.repos[repo_id]["private"])
+
             def create_branch(self, repo_id, branch, exist_ok):
                 hub.calls.append(("create_branch", repo_id, branch))
                 hub.repos[repo_id]["branches"].setdefault(branch, {})
 
             def upload_folder(self, folder_path, repo_id, revision, **kw):
+                if kw.get("create_pr") and revision not in (None, "main"):
+                    raise ValueError("Cannot use `create_pr=True` with `revision`")
                 hub.calls.append(("upload_folder", repo_id, revision, kw))
                 files = {p.name: p.read_bytes() for p in Path(folder_path).iterdir()}
                 hub.repos[repo_id]["branches"][revision or "main"].update(files)
 
+        def not_found(cls):  # the Hub's own 404s, without an HTTP response
+            error = cls.__new__(cls)
+            Exception.__init__(error, "404")
+            return error
+
         def hf_hub_download(repo_id, filename, revision=None):
-            files = hub.repos[repo_id]["branches"].get(revision or "main", {})
+            from huggingface_hub.errors import (
+                RemoteEntryNotFoundError,
+                RevisionNotFoundError,
+            )
+
+            if hub.card_error is not None:
+                raise hub.card_error
+            branches = hub.repos[repo_id]["branches"]
+            if (revision or "main") not in branches:
+                raise not_found(RevisionNotFoundError)
+            files = branches[revision or "main"]
             if filename not in files:
-                raise FileNotFoundError(filename)
+                raise not_found(RemoteEntryNotFoundError)
             path = Path(tempfile.mkdtemp()) / filename
             path.write_bytes(files[filename])
             return str(path)
@@ -726,6 +748,77 @@ def test_push_hf_without_a_repo_names_it_after_the_run(
     branch = hub.repos[result["repo_id"]]["branches"][result["revision"]]
     assert "README.md" not in branch and "adapter_model.safetensors" in branch
     assert hub.repos[result["repo_id"]]["private"] is False
+
+
+def test_push_hf_card_names_the_branch_it_was_uploaded_to(
+    capsys, gw, logged_in, trained, monkeypatch
+):
+    _, paths, _ = trained
+    hub = FakeHub().install(monkeypatch)
+    code, out, _ = cli(capsys, "checkpoint", "push-hf", paths[0], "--json")
+    result = as_json(out)
+    card = hub.repos[result["repo_id"]]["branches"][result["revision"]]["README.md"]
+    assert f'revision="{result["revision"]}"' in card.decode()
+
+
+def test_push_hf_never_uploads_to_a_public_repo_unless_asked(
+    capsys, gw, logged_in, trained, monkeypatch
+):
+    _, paths, _ = trained
+    hub = FakeHub().install(monkeypatch)
+    hub.repos["me/open"] = {"private": False, "branches": {"main": {}}}
+    code, _, err = cli(capsys, "checkpoint", "push-hf", paths[0], "-r", "me/open")
+    assert code == 1 and "public repo" in err and "--public" in err
+    assert hub.repos["me/open"]["branches"]["main"] == {}  # nothing uploaded
+    code, out, _ = cli(
+        capsys, "checkpoint", "push-hf", paths[0], "-r", "me/open", "--public", "--json"
+    )
+    assert code == 0 and as_json(out)["public"] is True
+    # Asked for public, but the repo is private: it stays so, and says so.
+    hub.repos["me/closed"] = {"private": True, "branches": {"main": {}}}
+    code, out, _ = cli(
+        capsys,
+        "checkpoint",
+        "push-hf",
+        paths[0],
+        "-r",
+        "me/closed",
+        "--public",
+        "--json",
+    )
+    assert code == 0 and as_json(out)["public"] is False
+
+
+def test_push_hf_create_pr_opens_one_to_main(
+    capsys, gw, logged_in, trained, monkeypatch
+):
+    _, paths, _ = trained
+    hub = FakeHub().install(monkeypatch)
+    code, out, err = cli(
+        capsys, "checkpoint", "push-hf", paths[0], "--create-pr", "--json"
+    )
+    assert code == 0, err
+    assert "revision" not in as_json(out)  # no derived branch: the PR goes to main
+    [upload] = [c for c in hub.calls if c[0] == "upload_folder"]
+    assert upload[2] is None and upload[3]["create_pr"] is True
+    assert not [c for c in hub.calls if c[0] == "create_branch"]
+    code, _, err = cli(
+        capsys, "checkpoint", "push-hf", paths[0], "--create-pr", "--revision", "dev"
+    )
+    assert code == 1 and "pull request to main" in err
+
+
+def test_push_hf_stops_when_the_card_cant_be_read(
+    capsys, gw, logged_in, trained, monkeypatch
+):
+    """Only a missing card counts as none: a failed read could hide another
+    checkpoint's card, so nothing is uploaded."""
+    _, paths, _ = trained
+    hub = FakeHub().install(monkeypatch)
+    hub.card_error = ConnectionError("connection reset")
+    code, _, err = cli(capsys, "checkpoint", "push-hf", paths[0], "-r", "me/x")
+    assert code == 1 and "couldn't read me/x's model card" in err
+    assert not [c for c in hub.calls if c[0] == "upload_folder"]
 
 
 def test_push_hf_needs_a_hugging_face_login(

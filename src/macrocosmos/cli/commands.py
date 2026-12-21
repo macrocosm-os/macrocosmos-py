@@ -714,7 +714,7 @@ def checkpoint_push_hf(args: Namespace, out: Output) -> None:
     out.note(f"Uploading {args.path} to the Hugging Face Hub ...")
     client = context.make_client(args.base_url)
     try:
-        repo_id, revision = push_to_hub(
+        repo_id, revision, public = push_to_hub(
             client,
             args.path,
             args.repo,
@@ -731,7 +731,7 @@ def checkpoint_push_hf(args: Namespace, out: Output) -> None:
     result: Dict[str, Any] = {"checkpoint_path": args.path, "repo_id": repo_id}
     if revision is not None:
         result["revision"] = revision
-    result["public"] = args.public
+    result["public"] = public  # the repo's, which an existing one keeps
     out.emit(
         result,
         lambda: fields(
@@ -739,7 +739,7 @@ def checkpoint_push_hf(args: Namespace, out: Output) -> None:
                 ("Checkpoint path", args.path),
                 ("Repo ID", repo_id),
                 ("Revision", revision),
-                ("Public", "yes" if args.public else "no"),
+                ("Public", "yes" if public else "no"),
                 ("URL", f"https://huggingface.co/{repo_id}"),
             ]
         ),
