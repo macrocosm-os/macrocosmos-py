@@ -16,7 +16,7 @@ STUBS = {
         "get_console_url",
     ],
     "trainer": ["get_console_url", "forward", "forward_backward_custom"],
-    "sampler": ["get_sampler_handle", "compute_logprobs"],
+    "sampler": ["get_sampler_handle"],
     "rest": [
         "delete_checkpoint",
         "set_checkpoint_ttl_from_tinker_path",

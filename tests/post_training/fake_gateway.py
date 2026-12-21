@@ -562,7 +562,8 @@ class FakeGateway:
             "adapter_version",
             "batch_id",
         } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
-            return _err(422, "extra fields")
+            extra = {k for p in body["prompts"] for k in p} - SAMPLE_PROMPT_FIELDS
+            return _err(422, "extra fields: " + ", ".join(sorted(extra)))
         s = self._session(body["session_id"])
         if s is None:
             return _err(404, "session not found")
@@ -633,6 +634,14 @@ class FakeGateway:
                         ),
                         "completion_tokens": sum(len(x["tokens"]) for x in seqs),
                     },
+                    **(
+                        {
+                            "prompt_logprobs": [None]
+                            + [-0.25] * (len(p["prompt_tokens"]) - 1)
+                        }
+                        if p.get("prompt_logprobs")
+                        else {}
+                    ),
                 }
             )
         self.jobs[handle] = {"polls": 0, "results": results}
@@ -760,6 +769,7 @@ SAMPLE_PROMPT_FIELDS = {
     "seed",
     "stop",
     "stop_token_ids",
+    "prompt_logprobs",  # iota-post-training#285
 }
 
 

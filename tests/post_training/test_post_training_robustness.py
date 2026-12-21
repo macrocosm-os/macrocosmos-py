@@ -128,7 +128,6 @@ def test_async_variants_follow_tinkers_shapes(service):
     [
         lambda s, t: t.forward([], "cross_entropy"),
         lambda s, t: t.forward_backward_custom([], None),
-        lambda s, t: t.create_sampling_client().compute_logprobs([1]),
         lambda s, t: s.create_rest_client().list_user_checkpoints(),
         lambda s, t: s.create_rest_client().delete_checkpoint_from_tinker_path(
             "mc://x/y"
