@@ -320,7 +320,9 @@ def test_a_sampling_result_poll_rides_out_500s(gw, service):
 
 def test_a_sampling_result_poll_gives_up_after_its_retries(gw, service):
     sampler = service.create_sampling_client(base_model=MODEL)
-    gw.fail_next(None, *[500] * 40)  # more than the poll's 30 retries
+    # More than two polls' 30 retries each: a `.result()` that arrives after the
+    # run has already given up (no backoff here, so it can) polls once more.
+    gw.fail_next(None, *[500] * 80)
     with pytest.raises(post_training.InternalServerError):
         sampler.sample([1, 2, 3], num_samples=1).result()
     gw._fail_next.clear()  # the rest were for polls never made
