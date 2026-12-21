@@ -334,8 +334,9 @@ class PostTrainingClient:
     ) -> SamplingClient:
         """A sampler for one of your saved adapters (`model_path`, as
         `save_weights_for_sampler()` returns it: any of your runs', open or
-        closed, kept 7 days), sampled on this client's open training session or
-        a sampling session of its own; or for a base model (`base_model`). `retry_config` and `record_stability_info` aren't
+        closed, kept 7 days), sampled on this client's open training session on
+        the save's base model, or a sampling session of its own; or for a base
+        model (`base_model`). `retry_config` and `record_stability_info` aren't
         supported yet.
 
         A base-model sampler shares this client's newest open training session on
@@ -607,7 +608,7 @@ class PostTrainingClient:
         training sessions (a closed run's, another client's): the gateway loads
         it by `model_path`, on the save's own base model."""
         try:
-            info = fetch_model_info(self._gw, model_id)
+            info = fetch_model_info(self._gw, model_id, ride_out=True)
             trained_on = info.model_data.model_name
         except NotFoundError as e:
             raise NotFoundError(
@@ -619,18 +620,23 @@ class PostTrainingClient:
             raise ValueError(
                 f"{model_path!r} was trained on {trained_on!r}, not {base_model!r}"
             )
-        try:
-            self._gw.request(
-                "GET",
-                f"/models/{urllib.parse.quote(model_id, safe='')}/checkpoints/"
-                f"{urllib.parse.quote(checkpoint_id, safe='/')}",
-            )
-        except NotFoundError as e:
+        # The list, not the save's own route: that one is the save poll, and counts
+        # as activity of the run's session, keeping it open if it still is.
+        saves = self._gw.request(
+            "GET",
+            f"/models/{urllib.parse.quote(model_id, safe='')}/checkpoints",
+            ride_out=True,
+        )
+        if not any(
+            c.get("checkpoint_id") == checkpoint_id
+            for c in saves.get("checkpoints", [])
+        ):
             raise NotFoundError(
                 f"{model_path!r}: no such save, or it expired: saves are kept 7 days",
-                status_code=e.status_code,
-                body=e.body,
-            ) from e
+                status_code=404,
+            )
+        # A training session on the save's own model; else a session of its own,
+        # whose open waits for a sampler of that model.
         trainer = self._teacher_session(trained_on)
         session_id = trainer.session_id if trainer else self._open_session(trained_on)
         return SamplingClient(

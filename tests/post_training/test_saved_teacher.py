@@ -30,8 +30,11 @@ def test_a_save_of_a_closed_run_is_a_teacher_on_the_open_training_session(
     gw = takes_saved
     path = _closed_run_with_save(service)
     run2 = service.create_lora_training_client(base_model=MODEL).result()
+    before = len(gw.calls("GET", r".+/checkpoints/.+"))
     teacher = service.create_sampling_client(model_path=path)
     assert teacher.session_id == run2.session_id
+    # Not the save's own route: the save poll, which keeps its session active.
+    assert len(gw.calls("GET", r".+/checkpoints/.+")) == before
     teacher.sample([1, 2, 3]).result()
     [request] = gw.calls("POST", r"/v1/sampling")
     body = json.loads(request.content)
@@ -46,6 +49,18 @@ def test_without_a_training_session_the_teacher_opens_a_sampling_session_on_its_
     teacher = service.create_sampling_client(model_path=path)
     assert gw.sessions[teacher.session_id]["base_model"] == MODEL
     assert teacher.sample([1, 2, 3]).result().sequences
+
+
+def test_a_save_on_another_model_opens_a_session_on_its_own(takes_saved, service):
+    # On the training session of another model, the save would wait for a
+    # sampler of its model; and be billed to that session.
+    gw = takes_saved
+    path = _closed_run_with_save(service)
+    other = next(m for m in gw.models if m != MODEL)
+    run2 = service.create_lora_training_client(base_model=other).result()
+    teacher = service.create_sampling_client(model_path=path)
+    assert teacher.session_id != run2.session_id
+    assert gw.sessions[teacher.session_id]["base_model"] == MODEL
 
 
 def test_a_teacher_keeps_its_saves_tokenizer(takes_saved, service):
