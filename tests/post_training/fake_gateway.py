@@ -132,6 +132,8 @@ class FakeGateway:
         # True: the replica that answers is an older build than the config said
         # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
         self.old_build = False
+        # False: a gateway from before `max_context_length`, which refuses it.
+        self.takes_context_length = True
         # The org's projects, name -> id; None: a gateway from before projects.
         self.projects: Optional[Dict[str, str]] = None
         self.transport = httpx.MockTransport(self._handle)
@@ -561,6 +563,15 @@ class FakeGateway:
         if not self._takes("client_batch_id"):
             # SamplingRequest ignores fields it doesn't know: the id is dropped.
             body = {k: v for k, v in body.items() if k != "batch_id"}
+        for i, p in enumerate(body["prompts"]):
+            if "max_context_length" not in p:
+                continue
+            if not self.takes_context_length:  # SamplePrompt forbids extra fields
+                loc = ["body", "prompts", i, "max_context_length"]
+                msg = "Extra inputs are not permitted"
+                return _err(422, [{"type": "extra_forbidden", "loc": loc, "msg": msg}])
+            if p["max_context_length"] <= len(p["prompt_tokens"]):  # as the gateway
+                return _err(422, "max_context_length leaves no room for a completion")
         if set(body) - {
             "session_id",
             "prompts",
@@ -610,8 +621,11 @@ class FakeGateway:
         results = []
         for i, p in enumerate(body["prompts"]):
             seqs = []
+            budget = p.get("max_tokens") or 8
+            if p.get("max_context_length") is not None:  # as the gateway does
+                budget = min(budget, p["max_context_length"] - len(p["prompt_tokens"]))
             for _ in range(p.get("n", 1)):
-                n = self._rng.randint(1, p.get("max_tokens") or 8)
+                n = self._rng.randint(1, budget)
                 seq = {
                     "tokens": [self._rng.randint(10, 1000) for _ in range(n)],
                     "stop_reason": self._rng.choice(["stop", "length"]),
@@ -783,6 +797,7 @@ SAMPLE_PROMPT_FIELDS = {
     "n",
     "logprobs",
     "max_tokens",
+    "max_context_length",
     "temperature",
     "top_p",
     "top_k",

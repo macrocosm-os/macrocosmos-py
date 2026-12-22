@@ -25,6 +25,7 @@ from .errors import (
     RequestFailedError,
     UnprocessableEntityError,
     refuse_options,
+    refused_field as _refused_field,
     unsupported,
 )
 from .futures import (
@@ -843,16 +844,3 @@ def _project(project_id: Optional[str], project_name: Optional[str]) -> Dict[str
 def _is_session(reply: Any) -> bool:
     session_id = reply.get("session_id") if isinstance(reply, dict) else None
     return isinstance(session_id, str) and bool(session_id.strip())
-
-
-def _refused_field(e: Any, field: str) -> bool:
-    """Whether a 422 is the gateway refusing `field` as unknown (an older build):
-    FastAPI's structured `extra_forbidden` for exactly that field."""
-    body = getattr(e, "body", None)
-    detail = body.get("detail") if isinstance(body, dict) else None
-    return isinstance(detail, list) and any(
-        isinstance(d, dict)
-        and d.get("type") == "extra_forbidden"
-        and list(d.get("loc") or [])[-1:] == [field]
-        for d in detail
-    )

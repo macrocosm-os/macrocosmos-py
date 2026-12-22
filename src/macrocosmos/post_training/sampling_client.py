@@ -29,6 +29,7 @@ from .errors import (
     PostTrainingError,
     RequestFailedError,
     UnprocessableEntityError,
+    refused_field,
     unsupported,
 )
 from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
@@ -146,6 +147,12 @@ class SamplingClient:
             "logprobs": True,
             **_sampling_options(sampling_params),
         }
+        context = entry.get("max_context_length")
+        if context is not None and context <= len(entry["prompt_tokens"]):
+            raise ValueError(
+                f"max_context_length {context} leaves no room for a completion "
+                f"after the {len(entry['prompt_tokens'])}-token prompt"
+            )
         if include_prompt_logprobs:
             entry["prompt_logprobs"] = True
         body: Dict[str, Any] = {"session_id": self.session_id, "prompts": [entry]}
@@ -744,7 +751,13 @@ def _last_n(prompt: Any, last_n: Optional[int]) -> Optional[int]:
 
 def _unsupported_field(error: Exception) -> Exception:
     """A gateway older than iota-post-training#285 refuses `prompt_logprobs` with a
-    422 naming the field: a feature it lacks, so `NotSupportedError`."""
+    422 naming the field: a feature it lacks, so `NotSupportedError`. So does one
+    older than #303 for `max_context_length`, matched as an unknown field only, as
+    the newer gateway's own refusals of it name the field too."""
+    if refused_field(error, "max_context_length"):
+        return NotSupportedError(
+            f"SamplingParams.max_context_length needs a newer gateway: {error}"
+        )
     if isinstance(error, UnprocessableEntityError) and "prompt_logprobs" in str(error):
         return NotSupportedError(
             "prompt logprobs (include_prompt_logprobs, compute_logprobs) need a newer "

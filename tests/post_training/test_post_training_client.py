@@ -2,10 +2,12 @@ import asyncio
 import json
 import time
 
+import httpx
 import pytest
 
 from macrocosmos import post_training
 from macrocosmos.post_training import types
+from macrocosmos.post_training.errors import NotSupportedError
 
 from .helpers import MODEL, client, datum
 
@@ -121,6 +123,63 @@ def test_sampling_returns_tokens_and_logprobs(service):
     ).result()
     assert len(response.sequences) == 4
     assert all(len(s.logprobs) == len(s.tokens) for s in response.sequences)
+
+
+def test_max_context_length_is_sent_with_the_prompt(gw, service):
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    params = types.SamplingParams(max_context_length=5)
+    response = sampler.sample([1, 2, 3], num_samples=4, sampling_params=params).result()
+    [call] = gw.calls("POST", r"/v1/sampling")
+    [prompt] = json.loads(call.content)["prompts"]
+    assert prompt["max_context_length"] == 5 and "max_tokens" not in prompt
+    # The completion gets what the context leaves after the 3-token prompt.
+    assert all(len(s.tokens) <= 2 for s in response.sequences)
+
+
+@pytest.mark.parametrize("context", [2, 3])
+def test_a_context_with_no_room_is_refused_before_it_is_sent(gw, service, context):
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    params = types.SamplingParams(max_context_length=context)
+    with pytest.raises(ValueError, match="no room"):
+        sampler.sample([1, 2, 3], sampling_params=params)
+    assert gw.calls("POST", r"/v1/sampling") == []
+
+
+def test_a_gateway_without_max_context_length_says_so(gw, service):
+    gw.takes_context_length = False
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    params = types.SamplingParams(max_context_length=8)
+    with pytest.raises(NotSupportedError, match="max_context_length"):
+        sampler.sample([1, 2, 3], sampling_params=params).result()
+    # Without the field, the same gateway samples as before.
+    sampler.sample(
+        [1, 2, 3], sampling_params=types.SamplingParams(max_tokens=4)
+    ).result()
+
+
+def test_a_newer_gateways_context_refusal_is_not_read_as_an_older_gateway():
+    from macrocosmos.post_training.errors import UnprocessableEntityError
+    from macrocosmos.post_training.sampling_client import _unsupported_field
+
+    detail = "prompts[0].max_context_length 40000 is longer than m serves: 32768"
+    error = UnprocessableEntityError(detail, status_code=422, body={"detail": detail})
+    assert _unsupported_field(error) is error
+
+
+def test_the_fake_gateway_refuses_a_context_with_no_room(gw):
+    prompt = {"prompt_tokens": [1, 2, 3], "max_context_length": 3}
+    request = httpx.Request(
+        "POST",
+        "http://gw.test/v1/sampling",
+        json={"session_id": "s", "prompts": [prompt]},
+        headers={"x-api-key": gw.api_key},
+    )
+    response = gw.transport.handle_request(request)
+    assert response.status_code == 422
+    assert "no room" in response.json()["detail"]
 
 
 @pytest.mark.parametrize("status", [204, 405])  # 405: a gateway without the route
