@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import io
+import json
 import logging
 import re
 import secrets
@@ -10,12 +12,14 @@ import threading
 import time
 import uuid
 import weakref
+import zlib
 from typing import Any, Awaitable, Callable, Dict, Generator, List, Optional
 
 from . import _loop
 from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
 from ._http import SAMPLE_TIMEOUT_ENV, Gateway, encode
 from .errors import (
+    APIConnectionError,
     APIStatusError,
     APITimeoutError,
     InternalServerError,
@@ -45,6 +49,9 @@ _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 #: `Retry-After` and its jitter, 5 to 7.5 minutes. A result check, a read, also
 #: retries 502, 504 and dropped connections this often; a send doesn't.
 SAMPLE_BUSY_RETRIES = 30
+# The most a stored result may unpack to: bounds memory on a corrupt or hostile file.
+# A 262k-token sample is about 5 MiB of JSON.
+MAX_STORED_RESULT_JSON_BYTES = 2 << 30
 # When the gateway doesn't say whether a failure is `retryable`, these errors from a
 # sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
@@ -462,10 +469,37 @@ class SamplingClient:
             attempt["replied_at"] = time.monotonic()  # the gateway answered
             if reply.get("results") is not None:
                 [result] = reply["results"]
+                # Downloaded before the release, so a retry still gets the link.
+                if result.get("result_url"):
+                    result = await asyncio.to_thread(self._stored, result)
                 self._gw.release(f"/sampling/{handle}")  # it's here
                 return result
             await self._sleep_until(time.monotonic() + delay, handle, started)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+    def _stored(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """A result too big for the gateway to hand back inline: gzipped JSON at
+        `result_url`, a signed link valid for an hour, checked against
+        `result_bytes` and `result_sha256`. A download that doesn't match is a
+        bad transfer, so transient: the batch isn't released yet, and the next
+        `.result()` polls again for a fresh link and downloads it again."""
+        size = result.get("result_bytes")
+        sized = isinstance(size, int) and size > 0  # an older gateway gives none
+        buffer = io.BytesIO()
+        url = result["result_url"]
+        digest = self._gw.fetch_into(url, buffer, **({"limit": size} if sized else {}))
+        where, data = url.split("?")[0], buffer.getvalue()
+        got = len(data)
+        if sized and got != size:
+            raise APIConnectionError(f"downloading {where}: {got} of {size} bytes")
+        if digest != result.get("result_sha256"):
+            raise APIConnectionError(f"downloading {where}: doesn't match its sha256")
+        try:
+            body = json.loads(_gunzip(data, MAX_STORED_RESULT_JSON_BYTES))
+            return {"index": result.get("index"), "state": "done", **body}
+        except (zlib.error, ValueError, TypeError) as e:
+            # It was stored like this, so not the transfer's fault: final.
+            raise PostTrainingError(f"{where} isn't a sampling result: {e}") from e
 
     async def _get_result(self, handle: str, started: float) -> Dict[str, Any]:
         """One GET of the result, with its own retries, given up only at the
@@ -661,6 +695,17 @@ def _stop_run(run_ref: "list[weakref.ref[concurrent.futures.Future[Any]]]") -> N
 def _read_outcome(waiting: "asyncio.Future[Any]") -> None:
     if not waiting.cancelled():
         waiting.exception()
+
+
+def _gunzip(data: bytes, limit: int) -> bytes:
+    """`gzip.decompress`, refusing more than `limit` bytes out."""
+    unpacker = zlib.decompressobj(wbits=31)  # 31: a gzip header and trailer
+    out = unpacker.decompress(data, limit + 1)
+    if len(out) > limit:
+        raise PostTrainingError(f"a stored sampling result unpacks to > {limit} bytes")
+    if not unpacker.eof:
+        raise ValueError("truncated gzip")
+    return out
 
 
 def _response(result: Dict[str, Any]) -> SampleResponse:
