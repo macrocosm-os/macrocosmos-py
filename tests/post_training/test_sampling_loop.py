@@ -694,3 +694,23 @@ def test_a_handled_sample_failure_can_be_collected(gw, sampler, wait):
         del future
     gc.collect()
     assert [r for r in refs if r() is not None] == []
+
+
+def test_a_result_too_big_for_the_gateway_is_downloaded_from_its_link(gw, sampler):
+    gw.store_results = True
+    out = sampler.sample([1, 2, 3], num_samples=2).result()
+    assert len(out.sequences) == 2 and all(seq.tokens for seq in out.sequences)
+    [fetched] = gw.storage_requests
+    assert "x-api-key" not in fetched.headers  # signed links never get the API key
+
+    stored = gw._stored
+
+    def tampered(result):  # serves bytes that aren't what its sha256 says
+        link = stored(result)
+        key = link["result_url"].split("storage.test/")[1].split("?")[0]
+        gw.task_data[key] += b"x"
+        return link
+
+    gw._stored = tampered
+    with pytest.raises(post_training.PostTrainingError, match="sha256"):
+        sampler.sample([1, 2, 3], num_samples=1).result()

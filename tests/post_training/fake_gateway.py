@@ -7,6 +7,8 @@ optim_step ask for a replay, as a restarted trainer does.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import itertools
 import json
 import random
@@ -41,6 +43,9 @@ class FakeGateway:
         # Log-probs bigger than this come back as `logprobs_url`, as the trainer does.
         self.inline_logprobs_bytes = inline_logprobs_bytes
         self.task_data: Dict[str, bytes] = {}
+        # True: finished samples come back as `result_url`, as a result too big for
+        # the pool does.
+        self.store_results = False
         self.max_body = max_body  # bigger requests get the ingress's HTML 413
         # Prompt tokens each sample reports from the prefix cache.
         self.cached_tokens = 0
@@ -644,8 +649,22 @@ class FakeGateway:
                     ),
                 }
             )
+        if self.store_results:
+            results = [self._stored(r) if r["state"] == "done" else r for r in results]
         self.jobs[handle] = {"polls": 0, "results": results}
         return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
+
+    def _stored(self, result):
+        body = {k: v for k, v in result.items() if k not in ("index", "state")}
+        data = gzip.compress(json.dumps(body).encode())
+        key = f"sampling_results/{len(self.task_data)}.json.gz"
+        self.task_data[key] = data
+        return {
+            "index": result["index"],
+            "state": "done",
+            "result_url": f"https://storage.test/{key}?sig=fake",
+            "result_sha256": hashlib.sha256(data).hexdigest(),
+        }
 
     def release_samples(self) -> None:
         self.held_batches.clear()

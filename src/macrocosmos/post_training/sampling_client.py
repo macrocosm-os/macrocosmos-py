@@ -3,6 +3,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import gzip
+import io
+import json
 import logging
 import re
 import secrets
@@ -462,10 +465,26 @@ class SamplingClient:
             attempt["replied_at"] = time.monotonic()  # the gateway answered
             if reply.get("results") is not None:
                 [result] = reply["results"]
+                # Downloaded before the release, so a retry still gets the link.
+                if result.get("result_url"):
+                    result = await asyncio.to_thread(self._stored, result)
                 self._gw.release(f"/sampling/{handle}")  # it's here
                 return result
             await self._sleep_until(time.monotonic() + delay, handle, started)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+    def _stored(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """A result too big for the gateway to hand back inline: gzipped JSON at
+        `result_url`, a signed link valid for an hour, checked against
+        `result_sha256`."""
+        buffer = io.BytesIO()
+        digest = self._gw.fetch_into(result["result_url"], buffer)
+        if digest != result.get("result_sha256"):
+            raise PostTrainingError(
+                "a sampling result doesn't match its sha256; sample again"
+            )
+        body = json.loads(gzip.decompress(buffer.getvalue()))
+        return {"index": result.get("index"), "state": "done", **body}
 
     async def _get_result(self, handle: str, started: float) -> Dict[str, Any]:
         """One GET of the result, with its own retries, given up only at the
