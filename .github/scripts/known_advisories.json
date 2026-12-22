@@ -1,5 +1,5 @@
 {
-  "_note": "Advisories with no fix for that Python, reviewed and accepted. On 3.10 filelock's fixes start at 4.2.1, which needs Python 3.11; they need another local user with write access to the lock directory, and the SDK uses filelock only through huggingface-hub's cache. Anything not listed here fails the audit.",
+  "_note": "Advisories with no fix for that Python, reviewed and accepted. On 3.10 filelock's fixes start at 4.2.1, which needs Python 3.11; they need another local user with write access to the lock directory, and the SDK uses filelock only through huggingface-hub's cache. transformers' fix (5.25.0) also needs Python 3.11; its advisory is in the `transformers serve` HTTP server, which the SDK never runs (it uses the tokenizers only). Anything not listed here fails the audit.",
   "3.10": {
     "filelock": [
       "CVE-2026-112906",
@@ -46,6 +46,9 @@
       "CVE-2026-144403",
       "CVE-2026-144404",
       "CVE-2026-144405"
+    ],
+    "transformers": [
+      "CVE-2026-145808"
     ]
   }
 }
