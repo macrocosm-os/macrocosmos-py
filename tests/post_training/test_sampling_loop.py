@@ -696,21 +696,32 @@ def test_a_handled_sample_failure_can_be_collected(gw, sampler, wait):
     assert [r for r in refs if r() is not None] == []
 
 
-def test_a_result_too_big_for_the_gateway_is_downloaded_from_its_link(gw, sampler):
+def test_a_result_too_big_for_the_gateway_is_downloaded_from_its_link(
+    gw, sampler, monkeypatch
+):
     gw.store_results = True
     out = sampler.sample([1, 2, 3], num_samples=2).result()
     assert len(out.sequences) == 2 and all(seq.tokens for seq in out.sequences)
     [fetched] = gw.storage_requests
     assert "x-api-key" not in fetched.headers  # signed links never get the API key
 
-    stored = gw._stored
+    stored, good = gw._stored, {}
 
     def tampered(result):  # serves bytes that aren't what its sha256 says
         link = stored(result)
         key = link["result_url"].split("storage.test/")[1].split("?")[0]
-        gw.task_data[key] += b"x"
+        good[key] = gw.task_data[key]
+        gw.task_data[key] = bytes([good[key][0] ^ 1]) + good[key][1:]
         return link
 
     gw._stored = tampered
-    with pytest.raises(post_training.PostTrainingError, match="sha256"):
+    future = sampler.sample([1, 2, 3], num_samples=1)
+    with pytest.raises(post_training.APIConnectionError, match="sha256"):
+        future.result()  # a bad transfer: not final
+    gw.task_data.update(good)
+    assert len(future.result().sequences) == 1  # polled again, downloaded again
+
+    gw._stored = stored
+    monkeypatch.setattr(sampling_client, "MAX_STORED_RESULT_JSON_BYTES", 10)
+    with pytest.raises(post_training.PostTrainingError, match="unpacks to"):
         sampler.sample([1, 2, 3], num_samples=1).result()

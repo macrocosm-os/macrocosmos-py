@@ -664,6 +664,7 @@ class FakeGateway:
             "state": "done",
             "result_url": f"https://storage.test/{key}?sig=fake",
             "result_sha256": hashlib.sha256(data).hexdigest(),
+            "result_bytes": len(data),
         }
 
     def release_samples(self) -> None:
