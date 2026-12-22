@@ -160,6 +160,15 @@ def test_a_gateway_without_max_context_length_says_so(gw, service):
     ).result()
 
 
+def test_a_newer_gateways_context_refusal_is_not_read_as_an_older_gateway():
+    from macrocosmos.post_training.errors import UnprocessableEntityError
+    from macrocosmos.post_training.sampling_client import _unsupported_field
+
+    detail = "prompts[0].max_context_length 40000 is longer than m serves: 32768"
+    error = UnprocessableEntityError(detail, status_code=422, body={"detail": detail})
+    assert _unsupported_field(error) is error
+
+
 def test_the_fake_gateway_refuses_a_context_with_no_room(gw):
     prompt = {"prompt_tokens": [1, 2, 3], "max_context_length": 3}
     request = httpx.Request(
