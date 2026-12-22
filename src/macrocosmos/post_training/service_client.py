@@ -870,7 +870,10 @@ def _warn_if_still_open(gateway: Gateway, model_id: str, path: str) -> None:
         return
     try:
         quoted = urllib.parse.quote(session_id, safe="")
-        reply = gateway.request("GET", f"/sessions/{quoted}")
+        # Kept cheap, as it runs before every resume: one retry, a short timeout.
+        reply = gateway.request("GET", f"/sessions/{quoted}", retries=1, timeout=5.0)
+    except _http.Cancelled:  # a cancelled async resume stops here, opens nothing
+        raise
     except Exception:  # noqa: BLE001
         return
     if reply.get("state") == "open":

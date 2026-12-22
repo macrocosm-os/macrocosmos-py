@@ -79,6 +79,30 @@ def test_resuming_from_a_session_still_open_warns(gw, service):
     assert trainer.result().model_id != old.model_id  # a warning, not a refusal
 
 
+def test_the_open_session_check_is_cheap_and_lets_a_cancel_through():
+    from macrocosmos.post_training import service_client
+
+    class Gateway:
+        def __init__(self, error=None):
+            self.error, self.calls = error, []
+
+        def request(self, method, path, **kw):
+            self.calls.append(kw)
+            if self.error is not None:
+                raise self.error
+            return {"state": "closed"}
+
+    cheap = Gateway()
+    service_client._warn_if_still_open(cheap, "pts-abc-m0", "mc://pts-abc-m0/latest")
+    assert cheap.calls == [{"retries": 1, "timeout": 5.0}]
+    down = Gateway(_http.APIConnectionError("down"))
+    service_client._warn_if_still_open(down, "pts-abc-m0", "mc://pts-abc-m0/latest")
+    with pytest.raises(_http.Cancelled):  # best effort, but never past a cancel
+        service_client._warn_if_still_open(
+            Gateway(_http.Cancelled("gave up")), "pts-abc-m0", "mc://pts-abc-m0/latest"
+        )
+
+
 def test_from_state_opens_the_session_on_the_states_base_model_and_rank(gw, service):
     old = service.create_lora_training_client(
         base_model="Qwen/Qwen3.5-4B", rank=16
