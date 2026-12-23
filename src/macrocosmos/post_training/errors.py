@@ -88,6 +88,12 @@ class NotSupportedError(PostTrainingError, NotImplementedError):
     """A Tinker feature Macrocosmos doesn't offer yet."""
 
 
+def no_tokenizer(base_model: str) -> PostTrainingError:
+    """The gateway named no tokenizer for `base_model`: raised rather than guessing
+    one from the model's name, which could load one that doesn't match the model."""
+    return PostTrainingError(f"the gateway names no tokenizer for {base_model!r}")
+
+
 def refused_field(e: Any, field: str) -> bool:
     """Whether a 422 is the gateway refusing `field` as unknown (an older build):
     FastAPI's structured `extra_forbidden` for exactly that field."""

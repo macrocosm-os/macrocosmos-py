@@ -19,7 +19,13 @@ from typing import (
 from urllib.parse import quote
 
 from ._http import Gateway
-from .errors import APIStatusError, NotSupportedError, unsupported, unsupported_async
+from .errors import (
+    APIStatusError,
+    NotSupportedError,
+    no_tokenizer,
+    unsupported,
+    unsupported_async,
+)
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
     BaseModelPrice,
@@ -462,6 +468,18 @@ def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
     )
 
 
+def fetch_tokenizer_source(
+    gateway: Gateway, base_model: str
+) -> Tuple[str, Optional[str]]:
+    """The Hub repo and revision `base_model`'s tokenizer loads from, as
+    `GET /v1/base_models` names them. Not on `SupportedModel`, which keeps to
+    Tinker's fields."""
+    for m in gateway.request("GET", "/base_models"):
+        if m["model_id"] == base_model and m.get("tokenizer_id"):
+            return m["tokenizer_id"], m.get("tokenizer_revision")
+    raise no_tokenizer(base_model)
+
+
 def fetch_model_info(
     gateway: Gateway,
     model_id: str,
@@ -483,6 +501,7 @@ def fetch_model_info(
         model_data=ModelData(
             model_name=data.get("model_name") or reply.get("model_name"),
             tokenizer_id=data.get("tokenizer_id"),
+            tokenizer_revision=data.get("tokenizer_revision"),
         ),
         is_lora=reply.get("is_lora", True),
         lora_rank=reply.get("lora_rank"),
