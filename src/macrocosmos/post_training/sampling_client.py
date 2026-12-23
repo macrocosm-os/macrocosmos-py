@@ -13,7 +13,7 @@ import time
 import uuid
 import weakref
 import zlib
-from typing import Any, Awaitable, Callable, Dict, Generator, List, Optional
+from typing import Any, Awaitable, Callable, Dict, Generator, List, Optional, Tuple
 
 from . import _loop
 from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
@@ -33,6 +33,7 @@ from .errors import (
     unsupported,
 )
 from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
+from .rest_client import fetch_tokenizer_source
 from .tokenizer import Tokenizer, load_tokenizer
 from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
 
@@ -80,6 +81,7 @@ class SamplingClient:
         model_path: Optional[str] = None,
         version: Optional[int] = None,
         tokenizer_id: Optional[str] = None,
+        tokenizer_revision: Optional[str] = None,
     ) -> None:
         self._gw = gateway
         self.session_id = session_id
@@ -88,7 +90,11 @@ class SamplingClient:
         self.version = version
         """Which save this sampler samples (`adapters/rollout-{version}`), or None for
         the session's newest; `SampleResponse.policy_version` says which answered."""
-        self._tokenizer_id = tokenizer_id or base_model
+        # The tokenizer's Hub repo and revision. None (a base model's sampler):
+        # the first `get_tokenizer()` asks the gateway.
+        self._tokenizer_source: Optional[Tuple[str, Optional[str]]] = (
+            (tokenizer_id, tokenizer_revision) if tokenizer_id else None
+        )
         # When the next "sampling has waited" notice may be logged (monotonic).
         self._next_slow_notice = 0.0
         self._limit: Optional[asyncio.Semaphore] = None
@@ -196,8 +202,13 @@ class SamplingClient:
         return await self.compute_logprobs(prompt, prompt_logprobs_last_n)
 
     def get_tokenizer(self) -> Tokenizer:
-        """The base model's tokenizer, loaded locally from the Hugging Face Hub."""
-        return load_tokenizer(self._tokenizer_id)
+        """The base model's tokenizer, loaded locally from the Hugging Face Hub:
+        the repo and revision the gateway names for the model. A base model's
+        sampler asks the gateway on the first call, so make it before the client
+        is closed."""
+        if self._tokenizer_source is None:
+            self._tokenizer_source = fetch_tokenizer_source(self._gw, self.base_model)
+        return load_tokenizer(*self._tokenizer_source)
 
     def get_base_model(self) -> str:
         return self.base_model
