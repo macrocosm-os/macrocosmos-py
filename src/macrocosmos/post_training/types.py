@@ -7,9 +7,21 @@ so code built for Tinker, the cookbook included, can pass what it already has.
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from .errors import NotSupportedError
 
@@ -45,30 +57,43 @@ class EncodedTextChunk:
         return len(self.tokens)
 
 
-class _ImageNotSupported:
-    """Tinker's image chunks, by name only: the cookbook refers to them, and
-    making one says images aren't supported."""
+@dataclass(frozen=True)
+class ImageChunk:
+    """An image in a prompt: a PNG or JPEG file (`data`), which the model reads as
+    `expected_tokens` tokens. The clients' `image_chunk()` makes one with the count
+    filled in. A wrong count fails the call; none raises before anything is sent."""
+
+    data: bytes = field(repr=False)
+    format: Literal["png", "jpeg"]
+    expected_tokens: Optional[int] = None
+    type: Literal["image"] = "image"
+
+    def __post_init__(self) -> None:
+        if self.format not in ("png", "jpeg"):
+            raise ValueError(
+                f"an image's format is 'png' or 'jpeg', not {self.format!r}"
+            )
+
+    @property
+    def length(self) -> int:
+        return _image_length(self)
+
+
+class ImageAssetPointerChunk:
+    """Tinker's pointer to a stored image, by name only: the cookbook refers to it."""
 
     def __init__(self, *_: Any, **__: Any) -> None:
         raise NotSupportedError(
-            f"{type(self).__name__}: macrocosmos.post_training supports text inputs only"
+            "ImageAssetPointerChunk is not supported: send the file in an ImageChunk"
         )
 
 
-class ImageChunk(_ImageNotSupported):
-    pass
-
-
-class ImageAssetPointerChunk(_ImageNotSupported):
-    pass
-
-
-ModelInputChunk = EncodedTextChunk  # text only for now
+ModelInputChunk = Union[EncodedTextChunk, ImageChunk]
 
 
 @dataclass(frozen=True)
 class ModelInput:
-    """A prompt: a list of token chunks."""
+    """A prompt: a list of chunks, token ids and images."""
 
     chunks: List[ModelInputChunk] = field(default_factory=list)
 
@@ -81,6 +106,10 @@ class ModelInput:
         return cls([])
 
     def to_ints(self) -> List[int]:
+        """The token ids of a text prompt. An image has none, so a prompt with one
+        raises `ValueError`, as on Tinker."""
+        if any(is_image(chunk) for chunk in self.chunks):
+            raise ValueError("to_ints() is for text only: this ModelInput has an image")
         return [t for chunk in self.chunks for t in chunk.tokens]
 
     def append(self, chunk: ModelInputChunk) -> "ModelInput":
@@ -467,6 +496,52 @@ def token_ids(tokens: Any) -> Any:
     return tokens
 
 
+def is_image(chunk: Any) -> bool:
+    """Whether a chunk, ours or Tinker's, is an image."""
+    return getattr(chunk, "type", None) == "image"
+
+
+def _image_length(chunk: Any) -> int:
+    if not chunk.expected_tokens or chunk.expected_tokens < 1:
+        raise ValueError(
+            "an ImageChunk needs expected_tokens, how many tokens the model reads it "
+            "as: make it with a client's image_chunk()"
+        )
+    return int(chunk.expected_tokens)
+
+
+def to_wire(
+    model_input: Any, image_token: Callable[[], int]
+) -> Tuple[List[int], List[Dict[str, Any]]]:
+    """A prompt's token ids and its images, as the gateway takes them. An image fills
+    a run of the model's image placeholder token, one per token it is read as, and
+    names that run. `image_token` gives the placeholder, asked only for an image."""
+    chunks = getattr(model_input, "chunks", None) or []
+    if not any(is_image(chunk) for chunk in chunks):
+        return to_ints(model_input), []
+    tokens: List[int] = []
+    images: List[Dict[str, Any]] = []
+    for chunk in chunks:
+        if is_image(chunk):
+            length = _image_length(chunk)
+            images.append(
+                {
+                    "offset": len(tokens),
+                    "length": length,
+                    "format": chunk.format,
+                    "data": base64.b64encode(chunk.data).decode("ascii"),
+                }
+            )
+            tokens += [image_token()] * length
+        else:
+            tokens += to_ints(chunk.tokens)
+    return tokens, images
+
+
+def _no_image_token() -> int:
+    raise NotSupportedError("this datum has an image: send it with forward_backward()")
+
+
 def to_ints(model_input: Any) -> List[int]:
     """Tokens of a `ModelInput` (ours or Tinker's), or of a plain list of ints."""
     model_input = token_ids(model_input)
@@ -493,29 +568,37 @@ def to_list(value: Any) -> List[Union[int, float]]:
     return [x if isinstance(x, int) else float(f"{x:.7g}") for x in out]
 
 
-def datum_to_wire(datum: Any) -> Dict[str, Any]:
-    """The gateway's compact datum: `{"tokens": [...], "inputs": {name: [...]}}`."""
+def datum_to_wire(
+    datum: Any, image_token: Callable[[], int] = _no_image_token
+) -> Dict[str, Any]:
+    """The gateway's compact datum: `{"tokens": [...], "inputs": {name: [...]}}`, and
+    `images` when it has some. `image_token` is as in `to_wire`."""
     if isinstance(datum, Mapping):  # already a dict, either form
         if "tokens" in datum:
-            return {
+            wire = {
                 "tokens": to_ints(datum["tokens"]),
                 "inputs": {
                     k: to_list(v) for k, v in datum["inputs"].items() if k != "mask"
                 },
             }
+            if datum.get("images"):
+                wire["images"] = list(datum["images"])
+            return wire
         model_input, inputs = datum["model_input"], datum["loss_fn_inputs"]
     else:
         model_input, inputs = datum.model_input, datum.loss_fn_inputs
     try:
-        tokens = to_ints(model_input)
+        tokens, images = to_wire(model_input, image_token)
     except ValueError as e:
         raise ValueError(
-            f"a datum's model_input can't be read as token ids ({e}); "
-            "macrocosmos.post_training takes text inputs only (EncodedTextChunk)"
+            f"a datum's model_input can't be read as tokens and images: {e}"
         ) from e
-    return {
+    wire = {
         "tokens": tokens,
         "inputs": {
             name: to_list(value) for name, value in inputs.items() if name != "mask"
         },
     }
+    if images:
+        wire["images"] = images
+    return wire

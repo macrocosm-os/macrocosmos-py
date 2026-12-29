@@ -11,6 +11,8 @@ import logging
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Optional
 
+from .errors import NotSupportedError
+
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase as Tokenizer
 else:
@@ -41,3 +43,11 @@ def load_tokenizer(name: str, revision: Optional[str] = None) -> Tokenizer:
     return AutoTokenizer.from_pretrained(
         name, revision=revision, trust_remote_code=False
     )
+
+
+def token_id(tokenizer: Tokenizer, token: str, missing: str) -> int:
+    """`token`'s id. A vocabulary without it raises `NotSupportedError(missing)`."""
+    found = tokenizer.convert_tokens_to_ids(token)
+    if found is None or found == tokenizer.unk_token_id:
+        raise NotSupportedError(missing)
+    return int(found)
