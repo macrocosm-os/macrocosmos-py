@@ -18,7 +18,7 @@ from macrocosmos.cli.main import main
 from macrocosmos.post_training import PostTrainingClient, credentials
 
 from .post_training.fake_gateway import FakeGateway
-from .post_training.helpers import MODEL, client
+from .post_training.helpers import MODEL, client, write_adapter
 
 GW = "http://gw.test"
 KEY_ENV = "MACROCOSMOS_POST_TRAINING_API_KEY"
@@ -282,6 +282,25 @@ def test_checkpoint_download_checks_and_writes_the_files(
         capsys, "checkpoint", "download", paths[0], "-o", str(target), "--force"
     )
     assert code == 0 and "sha256 checked" in out
+
+
+def test_checkpoint_upload_prints_the_path_to_start_from(
+    capsys, gw, logged_in, tmp_path
+):
+    write_adapter(tmp_path)
+    code, _, err = cli(capsys, "checkpoint", "upload", str(tmp_path))
+    assert code == 1 and "--base-model" in err  # its config names none, as Tinker's
+    code, out, err = cli(
+        capsys, "checkpoint", "upload", str(tmp_path), "--base-model", MODEL, "--json"
+    )
+    path = as_json(out)["path"]
+    assert code == 0 and "Uploading" in err
+    with client(gw) as service:
+        assert service.create_training_client_from_state(path).result().session_id
+    code, out, _ = cli(
+        capsys, "checkpoint", "upload", str(tmp_path), "--base-model", MODEL
+    )
+    assert code == 0 and "mc://uploads/upl-" in out and "7 days" in out
 
 
 def test_states_are_listed_by_type_and_never_downloaded(

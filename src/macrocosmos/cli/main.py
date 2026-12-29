@@ -255,6 +255,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p = command(
         checkpoint,
+        "upload",
+        commands.checkpoint_upload,
+        "upload a LoRA adapter trained elsewhere, to start a session from",
+    )
+    p.add_argument("dir", metavar="DIR", help="a PEFT adapter, e.g. from Tinker")
+    p.add_argument(
+        "--base-model",
+        metavar="MODEL",
+        help="the base model it was trained on (default: the one its config names)",
+    )
+    p = command(
+        checkpoint,
         "push-hf",
         commands.checkpoint_push_hf,
         "upload a saved adapter to the Hugging Face Hub as a PEFT adapter",

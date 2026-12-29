@@ -43,6 +43,7 @@ from .rest_client import (
     fetch_model_info,
     parse_path,
     parse_state_path,
+    parse_upload_path,
 )
 from .sampling_client import SamplingClient
 from .types import GetServerCapabilitiesResponse
@@ -395,7 +396,8 @@ class PostTrainingClient:
     ) -> APIFuture[TrainingClient]:
         """A new training session from a saved state (`save_state`'s path, or
         `mc://{model_id}/latest`): on the state's base model and LoRA rank, with
-        its weights and step; AdamW starts fresh.
+        its weights and step; AdamW starts fresh. Or from an adapter trained
+        elsewhere: `upload`'s path, at step 0.
 
         `base_model`, if given, must be the state's. `user_metadata` is accepted,
         as on Tinker, and not stored. `optimizer` may only be Adam. Loading
@@ -430,20 +432,26 @@ class PostTrainingClient:
         token: Optional[str],
     ) -> APIFuture[TrainingClient]:
         refuse_options("create_training_client_from_state", weights_access_token=token)
+        upload_id = parse_upload_path(path, optimizer=optimizer)
         try:
-            source = fetch_model_info(self._gw, parse_state_path(path), ride_out=True)
+            if upload_id is not None:
+                saved = self._gw.request("GET", f"/adapters/{upload_id}", ride_out=True)
+                trained_on, rank = saved["base_model"], saved["lora_rank"]
+            else:
+                source = fetch_model_info(
+                    self._gw, parse_state_path(path), ride_out=True
+                )
+                trained_on = source.model_data.model_name or source.model_name or ""
+                rank = source.lora_rank or DEFAULT_LORA_RANK
         except NotFoundError as e:
             raise NotFoundError(
                 f"{e} (resuming from {path})", status_code=404, body=e.body
             ) from None
-        trained_on = source.model_data.model_name or source.model_name or ""
         if base_model is not None and base_model != trained_on:
             raise ValueError(
                 f"{path!r} was trained on {trained_on!r}, not {base_model!r}"
             )
-        created = self.create_lora_training_client(
-            trained_on, rank=source.lora_rank or DEFAULT_LORA_RANK
-        )
+        created = self.create_lora_training_client(trained_on, rank=rank)
 
         job: Dict[str, Any] = {}  # the load, once sent: a later wait polls it again
 

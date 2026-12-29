@@ -811,6 +811,22 @@ def checkpoint_push_hf(args: Namespace, out: Output) -> None:
     )
 
 
+def checkpoint_upload(args: Namespace, out: Output) -> None:
+    from macrocosmos.post_training.upload import upload
+
+    out.note(f"Uploading {args.dir} ...")
+    client = context.make_client(args.base_url)
+    try:
+        path = upload(args.dir, args.base_model, client=client)
+    finally:
+        client.close()
+    out.emit(
+        {"path": path},
+        lambda: f"Uploaded {args.dir} to {path}, kept for 7 days. Start from it with "
+        f'create_training_client_from_state("{path}")',
+    )
+
+
 def _expires(checkpoint: Any, show: Callable[[Optional[datetime]], str]) -> str:
     """When a save expires: a state (`training`) is kept until its model is deleted."""
     if checkpoint.expires_at is None and checkpoint.checkpoint_type == "training":

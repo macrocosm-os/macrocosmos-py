@@ -165,6 +165,7 @@ mc run list                         # your training runs, newest first
 mc run info RUN_ID                  # one run, and its newest checkpoint
 mc checkpoint list --run RUN_ID     # a run's saved adapters and states
 mc checkpoint download MC_PATH -o ./adapter   # an adapter's files, sha256 checked
+mc checkpoint upload ./adapter --base-model MODEL   # a PEFT adapter trained elsewhere
 mc checkpoint push-hf MC_PATH -r you/my-adapter  # an adapter to the Hugging Face Hub (hf auth login first)
 mc session list --state open        # sessions still holding GPUs
 ```
@@ -186,6 +187,7 @@ mc session list --state open        # sessions still holding GPUs
 
 - `client.create_training_client_from_state_with_optimizer(path)` resumes exactly: weights, optimizer state and step, in a new session on the state's base model and LoRA rank. `create_training_client_from_state(path)` keeps the weights and step and starts the optimizer fresh.
 - Samplers load unnamed saves from this client's open training sessions. A named save can be sampled until the next `optim_step`. After a session closes, download its adapters.
+- Bring an adapter trained elsewhere (Tinker, PEFT, or downloaded from here): `path = mc.post_training.upload("./adapter", base_model="Qwen/Qwen3.5-4B")`, then `client.create_training_client_from_state(path)`. It must be a plain LoRA on a base model you can train here. The upload is kept 7 days.
 - Adapters are kept 7 days, so download the ones you want to keep. States are kept until the model is deleted.
 
 ## Learn more

@@ -615,7 +615,8 @@ class TrainingClient:
     def load_state(self, path: str) -> APIFuture[LoadWeightsResponse]:
         """Load a saved state's weights; AdamW starts fresh. `path` is one
         `save_state` returned, or `mc://{model_id}/latest`, of this model or of
-        another session's (open or closed) on the same base model and LoRA rank."""
+        another session's (open or closed) on the same base model and LoRA rank.
+        Or an adapter's of yours, from `upload`: its weights, at step 0."""
         return self._load_state(path, optimizer=False)
 
     def load_state_with_optimizer(self, path: str) -> APIFuture[LoadWeightsResponse]:
@@ -633,9 +634,10 @@ class TrainingClient:
         """Load a saved state and wait for it. With `job`, the load it submits is
         kept there, so waiting again (after a network error) polls that same load
         rather than sending another, which could load a newer `latest`."""
-        from .rest_client import parse_state_path
+        from .rest_client import parse_state_path, parse_upload_path
 
-        parse_state_path(path)  # an adapter's path, or a typo, fails here, not on a GPU
+        if parse_upload_path(path, optimizer=optimizer) is None:
+            parse_state_path(path)  # a saved adapter's, or a typo, fails here
         # The model's step becomes the state's, and each optim_step says which step
         # it applies at: so the load is waited on here, and the step taken from it.
         previous = self._last_step
