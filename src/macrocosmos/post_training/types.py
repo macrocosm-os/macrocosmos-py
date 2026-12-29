@@ -427,6 +427,9 @@ class ModelData:
     model_name: str
     tokenizer_id: Optional[str] = None
     arch: Optional[str] = None
+    tokenizer_revision: Optional[str] = None
+    """A branch, tag or commit of the `tokenizer_id` repo; None: its default branch.
+    Not part of Tinker's API."""
 
 
 @dataclass(frozen=True)

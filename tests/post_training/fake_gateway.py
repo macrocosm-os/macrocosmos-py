@@ -55,6 +55,9 @@ class FakeGateway:
         self.retired_models: List[
             str
         ] = []  # listed by GET /v1/base_models, not openable
+        # Base model -> its tokenizer's (repo, revision), when not its own repo.
+        self.tokenizers: Dict[str, Any] = {}
+        self.names_tokenizers = True  # False: a gateway that sends no tokenizer fields
         self.max_context_length = 5120  # the samplers' --max-model-len
         self.base_models_route = True  # False: a gateway from before the route (404)
         # GET /v1/base_models/prices: None is a gateway from before the route (404);
@@ -242,7 +245,14 @@ class FakeGateway:
         rows += [{"model_id": m, "available": False} for m in self.retired_models]
         for row in rows:
             row["max_context_length"] = self.max_context_length
+            row.update(self._tokenizer_fields(row["model_id"]))
         return _ok(sorted(rows, key=lambda r: r["model_id"]))
+
+    def _tokenizer_fields(self, base_model):
+        if not self.names_tokenizers:
+            return {}
+        repo, revision = self.tokenizers.get(base_model, (base_model, None))
+        return {"tokenizer_id": repo, "tokenizer_revision": revision}
 
     def _prices(self, _body):
         if self.prices is None:
@@ -388,7 +398,7 @@ class FakeGateway:
                 "lora_rank": s["requirements"]["max_lora_rank"],
                 "model_data": {
                     "model_name": s["base_model"],
-                    "tokenizer_id": s["base_model"],
+                    **self._tokenizer_fields(s["base_model"]),
                 },
             }
         )
