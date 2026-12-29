@@ -22,6 +22,7 @@ from typing import (
     Dict,
     Generator,
     Iterator,
+    List,
     Optional,
     Union,
 )
@@ -356,6 +357,9 @@ class Gateway:
         _check_request_limit(self._overrides["max_request_bytes"])
         self._config: Optional[Dict[str, Any]] = None
         self._config_lock = threading.Lock()
+        # GET /v1/base_models, read once (`base_models`); None until it is.
+        self._base_models: Optional[List[Dict[str, Any]]] = None
+        self._base_models_lock = threading.Lock()
         self._config_failed_at = -math.inf  # the last failed read, for `supports`
         # Capabilities a reply showed this gateway doesn't have after all (one
         # replica on an older build): off for the rest of this client.
@@ -841,6 +845,15 @@ class Gateway:
             return self._client_config()["billing_pause_max_s"]
         except Exception:  # noqa: BLE001
             return BILLING_PAUSE_MAX_S
+
+    def base_models(self) -> List[Dict[str, Any]]:
+        """`GET /v1/base_models`, read once per client, as the client config is:
+        for what stays put while a client runs (each model's tokenizer). A loop
+        that makes a sampler per step then asks once, not once per sampler."""
+        with self._base_models_lock:
+            if self._base_models is None:
+                self._base_models = list(self.request("GET", "/base_models"))
+            return self._base_models
 
     def _client_config(self) -> Dict[str, Any]:
         """The gateway's limits, read once (`GET /v1/client/config`)."""

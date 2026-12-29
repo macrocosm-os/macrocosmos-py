@@ -473,10 +473,17 @@ def fetch_tokenizer_source(
 ) -> Tuple[str, Optional[str]]:
     """The Hub repo and revision `base_model`'s tokenizer loads from, as
     `GET /v1/base_models` names them. Not on `SupportedModel`, which keeps to
-    Tinker's fields."""
-    for m in gateway.request("GET", "/base_models"):
-        if m["model_id"] == base_model and m.get("tokenizer_id"):
+    Tinker's fields. A gateway from before per-model tokenizers sends no
+    `tokenizer_id` at all: then it's the model's own repo, as it was. A field
+    that's there but empty, or a model the gateway doesn't list, is an error."""
+    for m in gateway.base_models():
+        if m["model_id"] != base_model:
+            continue
+        if "tokenizer_id" not in m:
+            return base_model, None
+        if m["tokenizer_id"]:
             return m["tokenizer_id"], m.get("tokenizer_revision")
+        break
     raise no_tokenizer(base_model)
 
 

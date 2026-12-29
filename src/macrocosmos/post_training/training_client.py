@@ -32,7 +32,6 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
-    no_tokenizer,
     refuse_options,
     unsupported,
 )
@@ -761,11 +760,12 @@ class TrainingClient:
 
     def get_tokenizer(self) -> Tokenizer:
         """The base model's tokenizer, loaded locally from the Hugging Face Hub:
-        the repo and revision `get_info().model_data` names."""
+        the repo and revision `get_info().model_data` names, else (an older
+        gateway's model info names none) the model's own repo."""
         data = self._info.model_data
-        if not data.tokenizer_id:
-            raise no_tokenizer(data.model_name)
-        return load_tokenizer(data.tokenizer_id, data.tokenizer_revision)
+        return load_tokenizer(
+            data.tokenizer_id or data.model_name, data.tokenizer_revision
+        )
 
     async def get_info_async(self) -> GetInfoResponse:
         return self.get_info()

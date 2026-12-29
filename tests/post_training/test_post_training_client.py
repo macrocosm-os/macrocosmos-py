@@ -355,18 +355,38 @@ def test_a_base_models_sampler_asks_the_gateway_for_its_tokenizer_once(
 def test_a_tokenizer_the_gateway_doesnt_name_is_an_error_not_a_guess(
     gw, service, loaded
 ):
-    sampler = service.create_sampling_client(base_model=MODEL)
     gw.models.remove(MODEL)  # not in the list
     with pytest.raises(PostTrainingError, match=MODEL):
-        sampler.get_tokenizer()
+        service.create_sampling_client(base_model=MODEL).get_tokenizer()
     gw.models.append(MODEL)
-    gw.names_tokenizers = False  # listed, without the fields
-    with pytest.raises(PostTrainingError, match=MODEL):
-        sampler.get_tokenizer()
-    trainer = service.create_lora_training_client(base_model=MODEL).result()
-    with pytest.raises(PostTrainingError, match=MODEL):
-        trainer.get_tokenizer()
+    gw.tokenizers[MODEL] = (None, None)  # named, but empty
+    with client(gw) as other:  # a new client: this one has read the list already
+        with pytest.raises(PostTrainingError, match=MODEL):
+            other.create_sampling_client(base_model=MODEL).get_tokenizer()
     assert loaded == []
+
+
+def test_an_older_gateway_without_tokenizer_fields_loads_the_models_own_repo(
+    gw, service, loaded
+):
+    """A gateway from before per-model tokenizers names none: the model's own
+    repo, as before, so the SDK and the gateway can be released in either order."""
+    gw.names_tokenizers = False
+    assert service.create_sampling_client(base_model=MODEL).get_tokenizer() == (
+        f"<tokenizer {MODEL}>"
+    )
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    assert trainer.get_tokenizer() == f"<tokenizer {MODEL}>"
+    assert loaded == [(MODEL, {"revision": None, "trust_remote_code": False})]
+
+
+def test_samplers_of_one_client_read_the_base_models_once(gw, service, loaded):
+    gw.tokenizers[MODEL] = (COPY, "3f9a1c0")
+    for _ in range(3):  # a sampler per step
+        assert service.create_sampling_client(base_model=MODEL).get_tokenizer() == (
+            f"<tokenizer {COPY}>"
+        )
+    assert len(gw.calls("GET", r"/v1/base_models")) == 1
 
 
 def test_the_url_defaults_to_the_macrocosmos_gateway(monkeypatch):
