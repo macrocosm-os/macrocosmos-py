@@ -1207,7 +1207,8 @@ def _split(
         if n > budget:
             raise PayloadTooLargeError(
                 f"one datum of {len(datum['tokens'])} tokens is {n:,} bytes, over the "
-                f"{max_bytes:,}-byte request limit (max_request_bytes=)",
+                f"request limit of {max_bytes:,} bytes (max_request_bytes); a datum "
+                "can't be split across requests, so make it smaller",
                 status_code=413,
             )
         if size + n > budget and batch:
