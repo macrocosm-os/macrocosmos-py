@@ -73,7 +73,7 @@ _told_ttl = threading.Event()
 
 # How long the platform keeps a save, adapter or state: 7 days after it was last
 # written (the storage's own rule; `latest`, rewritten after every step, lasts 7 days
-# after its session last trained).
+# after its last write, usually the one at close).
 ADAPTER_RETENTION_S = 7 * 24 * 3600
 
 
@@ -601,7 +601,7 @@ class TrainingClient:
 
         The trainer also keeps one after every step and when the session closes,
         at `mc://{model_id}/latest`, so a run that stopped can resume without one
-        for 7 days after it last trained."""
+        for 7 days after its last write, usually the one at close."""
         if overwrite is False:
             raise NotSupportedError(
                 "save_state(overwrite=False) is not supported yet: a state saved "
