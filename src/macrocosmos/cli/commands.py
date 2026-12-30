@@ -812,9 +812,8 @@ def checkpoint_push_hf(args: Namespace, out: Output) -> None:
 
 
 def _expires(checkpoint: Any, show: Callable[[Optional[datetime]], str]) -> str:
-    """When a save expires: a state (`training`) is kept until its model is deleted."""
-    if checkpoint.expires_at is None and checkpoint.checkpoint_type == "training":
-        return "never"
+    """When a save is deleted: 7 days after it was written, as the gateway says. An
+    older gateway gives no date for a state: shown as unknown, not as never."""
     return show(checkpoint.expires_at)
 
 

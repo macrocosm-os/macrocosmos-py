@@ -801,7 +801,8 @@ class FakeGateway:
                     "time": f"2026-11-20T11:{n:02d}:00Z",
                     "tinker_path": path,
                     "size_bytes": 1000,
-                    "expires_at": None,
+                    # 7 days after it was written, as the gateway reports it.
+                    "expires_at": f"2026-11-27T11:{n:02d}:00Z",
                 }
                 for n, path in enumerate(states)
             ]

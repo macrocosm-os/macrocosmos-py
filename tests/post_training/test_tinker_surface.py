@@ -211,17 +211,14 @@ def test_async_forms_take_tinkers_positional_arguments(clients):
     [
         lambda t, ttl: t.save_weights_for_sampler("a", ttl_seconds=ttl),
         lambda t, ttl: t.save_weights_external("a", ttl_seconds=ttl),
+        lambda t, ttl: t.save_state("a", ttl_seconds=ttl),
     ],
 )
-def test_an_adapter_ttl_longer_than_its_retention_is_refused(clients, gw, save):
+def test_a_ttl_longer_than_a_saves_retention_is_refused(clients, gw, save):
+    """Adapters and states alike are kept 7 days after they're written."""
     trainer = clients["trainer"]
-    sent = len(gw.calls("POST", r".*/save_weights_for_sampler"))
+    sent = len(gw.requests)
     with pytest.raises(tinker.NotSupportedError, match="kept for 7 days"):
         save(trainer, 30 * 24 * 3600)
-    assert len(gw.calls("POST", r".*/save_weights_for_sampler")) == sent
+    assert len(gw.requests) == sent  # refused before anything is sent
     assert save(trainer, 7 * 24 * 3600).result().path  # the cookbook's 7 days
-
-
-def test_a_state_takes_any_ttl(clients):
-    # States are kept until the model is deleted: never sooner than asked.
-    assert clients["trainer"].save_state("s", ttl_seconds=30 * 24 * 3600).result().path

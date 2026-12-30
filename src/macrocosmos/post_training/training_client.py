@@ -71,29 +71,30 @@ _UNSET: Any = object()
 _told_ttl = threading.Event()
 
 
-# How long the platform keeps a saved adapter (7 days by
-# default); states are kept until the model is deleted.
+# How long the platform keeps a save, adapter or state: 7 days after it was last
+# written (the storage's own rule; `latest`, rewritten after every step, lasts 7 days
+# after its session last trained).
 ADAPTER_RETENTION_S = 7 * 24 * 3600
 
 
-def _ttl_not_applied(ttl_seconds: Optional[float], adapter: bool = False) -> None:
-    """Tinker's checkpoint TTL, which Macrocosmos doesn't apply: saved adapters
-    are kept 7 days and states until the model is deleted. A TTL is accepted when
-    nothing is deleted sooner than it asks (the cookbook's periodic checkpoints
-    pass 7 days), said once per process; a longer one on an adapter raises."""
+def _ttl_not_applied(ttl_seconds: Optional[float]) -> None:
+    """Tinker's checkpoint TTL, which Macrocosmos doesn't apply: every save is kept
+    7 days after it was written. A TTL is accepted when nothing is deleted sooner
+    than it asks (the cookbook's periodic checkpoints pass 7 days), said once per
+    process; a longer one raises."""
     if ttl_seconds is None:
         return
-    if adapter and ttl_seconds > ADAPTER_RETENTION_S:
+    if ttl_seconds > ADAPTER_RETENTION_S:
         raise NotSupportedError(
-            f"ttl_seconds={ttl_seconds}: saved adapters are kept for 7 days "
-            f"({ADAPTER_RETENTION_S} s), so a longer TTL can't be honoured; pass at "
-            "most that, or None"
+            f"ttl_seconds={ttl_seconds}: saves are kept for 7 days after they're "
+            f"written ({ADAPTER_RETENTION_S} s), so a longer TTL can't be honoured; "
+            "pass at most that, or None"
         )
     if not _told_ttl.is_set():
         _told_ttl.set()
         logger.warning(
-            "ttl_seconds=%s isn't applied: Macrocosmos keeps saved adapters for 7 days "
-            "and states until the model is deleted",
+            "ttl_seconds=%s isn't applied: Macrocosmos keeps saves (adapters and "
+            "states) for 7 days after they're written",
             ttl_seconds,
         )
 
@@ -445,7 +446,7 @@ class TrainingClient:
         accepted and not applied (logged once); a longer one raises
         `NotSupportedError`. So does `user_metadata`, not supported yet."""
         refuse_options("save_weights_for_sampler", user_metadata=user_metadata)
-        _ttl_not_applied(ttl_seconds, adapter=True)
+        _ttl_not_applied(ttl_seconds)
         with self._lock:
             self._settle_load()
             handle = self._submit("save_weights_for_sampler", {"name": name})
@@ -569,7 +570,7 @@ class TrainingClient:
             raise NotSupportedError(
                 "encrypted exports (age_encryption_recipients) are not supported yet"
             )
-        _ttl_not_applied(ttl_seconds, adapter=True)
+        _ttl_not_applied(ttl_seconds)
         return self.save_weights_for_sampler(name).then(
             lambda saved: SaveWeightsExternalResponse(path=saved.path),
             label=f"save_weights_external({name})",
@@ -594,12 +595,13 @@ class TrainingClient:
         A state saved under a name already used replaces it, as Tinker's
         `overwrite=True` does. An explicit `overwrite=False` (keep the old one,
         fail instead) isn't supported yet and raises `NotSupportedError`; left
-        out, the state is replaced. `ttl_seconds` is accepted and not applied:
-        states are kept until the model is deleted. `user_metadata` isn't
-        supported yet.
+        out, the state is replaced. A state is kept 7 days after it is written: a
+        `ttl_seconds` up to that is accepted and not applied, a longer one raises
+        `NotSupportedError`. `user_metadata` isn't supported yet.
 
         The trainer also keeps one after every step and when the session closes,
-        at `mc://{model_id}/latest`, so a run that stopped can resume without one."""
+        at `mc://{model_id}/latest`, so a run that stopped can resume without one
+        for 7 days after it last trained."""
         if overwrite is False:
             raise NotSupportedError(
                 "save_state(overwrite=False) is not supported yet: a state saved "

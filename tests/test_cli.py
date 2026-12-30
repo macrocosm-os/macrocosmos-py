@@ -287,8 +287,8 @@ def test_checkpoint_download_checks_and_writes_the_files(
 def test_states_are_listed_by_type_and_never_downloaded(
     capsys, gw, logged_in, tmp_path
 ):
-    """A gateway that lists saved states: the table tells them from
-    adapters, a state never expires, and its download is refused before any call."""
+    """A gateway that lists saved states: the table tells them from adapters,
+    shows when each is deleted, and a state's download is refused before any call."""
     gw.lists_states = True
     with client(gw) as service:
         trainer = service.create_lora_training_client(MODEL).result()
@@ -300,10 +300,10 @@ def test_states_are_listed_by_type_and_never_downloaded(
     assert code == 0 and out.splitlines()[1].split()[:2] == ["PATH", "TYPE"]
     rows = {line.split()[0]: line.split()[1:] for line in out.splitlines()[2:]}
     assert set(rows) == {adapter, state, latest}
-    assert rows[adapter][0] == "sampler" and rows[adapter][-1] != "never"
-    assert rows[state][0] == "training" and rows[state][-1] == "never"
+    assert rows[adapter][0] == "sampler" and rows[state][0] == "training"
+    assert "never" not in out  # a state is deleted 7 days after it's written
     code, out, _ = cli(capsys, "checkpoint", "info", state)
-    assert code == 0 and "never" in out
+    assert code == 0 and "never" not in out and "2026-11-27" in out
 
     target = tmp_path / "state"
     code, _, err = cli(capsys, "checkpoint", "download", latest, "-o", str(target))
