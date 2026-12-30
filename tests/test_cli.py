@@ -303,6 +303,27 @@ def test_checkpoint_upload_prints_the_path_to_start_from(
     assert code == 0 and "mc://uploads/upl-" in out and "7 days" in out
 
 
+def test_checkpoint_upload_takes_a_folder_or_its_two_files_never_a_mix(
+    capsys, gw, logged_in, tmp_path
+):
+    write_adapter(tmp_path)
+    weights, config = tmp_path / "math.safetensors", tmp_path / "math.json"
+    (tmp_path / "adapter_model.safetensors").rename(weights)
+    (tmp_path / "adapter_config.json").rename(config)
+    write_adapter(tmp_path)  # a second adapter in the folder
+    upload = ("checkpoint", "upload", "--base-model", MODEL)
+    files = ("--weights", str(weights), "--config", str(config))
+    for argv in ((), files[:2], files[2:], (str(tmp_path), *files)):
+        code, _, err = cli(capsys, *upload, *argv)
+        assert code == 2 and "not a mix" in err
+    code, _, err = cli(capsys, *upload, str(tmp_path))
+    assert code == 1 and "math.safetensors" in err and "--weights" in err
+    assert gw.uploads == {}
+    code, out, err = cli(capsys, *upload, *files, "--json")
+    assert code == 0 and as_json(out)["path"].startswith("mc://uploads/upl-")
+    assert str(weights) in err and str(config) in err  # says which files it sends
+
+
 def test_states_are_listed_by_type_and_never_downloaded(
     capsys, gw, logged_in, tmp_path
 ):

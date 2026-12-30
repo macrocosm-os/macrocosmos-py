@@ -812,17 +812,26 @@ def checkpoint_push_hf(args: Namespace, out: Output) -> None:
 
 
 def checkpoint_upload(args: Namespace, out: Output) -> None:
-    from macrocosmos.post_training.upload import upload
+    from macrocosmos.post_training.upload import adapter_files, upload
 
-    out.note(f"Uploading {args.dir} ...")
+    named = [f for f in (args.weights, args.config) if f is not None]
+    if len(named) != (2 if args.dir is None else 0):
+        raise CliError(
+            "give the adapter's folder, or both --weights and --config, not a mix",
+            code=2,
+        )
+    weights, config = adapter_files(args.dir, args.weights, args.config)
+    out.note(f"Uploading {weights} with {config} ...")
     client = context.make_client(args.base_url)
     try:
-        path = upload(args.dir, args.base_model, client=client)
+        path = upload(
+            None, args.base_model, weights=weights, config=config, client=client
+        )
     finally:
         client.close()
     out.emit(
         {"path": path},
-        lambda: f"Uploaded {args.dir} to {path}, kept for 7 days. Start from it with "
+        lambda: f"Uploaded {weights} to {path}, kept for 7 days. Start from it with "
         f'create_training_client_from_state("{path}")',
     )
 

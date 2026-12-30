@@ -103,7 +103,11 @@ def test_only_https_storage_is_uploaded_to(gw, service, tmp_path):
 
 
 def test_what_isnt_an_adapter_is_refused_before_anything_is_sent(gw, service, tmp_path):
-    with pytest.raises(FileNotFoundError, match="adapter_config.json"):
+    with pytest.raises(FileNotFoundError, match="no .safetensors file"):
+        post_training.upload(tmp_path, MODEL, client=service)
+    write_adapter(tmp_path)
+    (tmp_path / "adapter_config.json").rename(tmp_path / "config.txt")
+    with pytest.raises(FileNotFoundError, match="no adapter config"):
         post_training.upload(tmp_path, MODEL, client=service)
     write_adapter(tmp_path)
     for data in (
@@ -117,6 +121,82 @@ def test_what_isnt_an_adapter_is_refused_before_anything_is_sent(gw, service, tm
     (tmp_path / "adapter_config.json").write_text(json.dumps([]))
     with pytest.raises(ValueError, match="JSON object"):
         post_training.upload(tmp_path, MODEL, client=service)
+    assert gw.uploads == {}
+
+
+def _several(folder):
+    """Two adapters in one folder, `math` and `code`, that differ in their alpha."""
+    for name, alpha in (("math", 16), ("code", 64)):
+        write_adapter(folder, lora_alpha=alpha)
+        (folder / "adapter_config.json").rename(folder / f"{name}.json")
+        (folder / "adapter_model.safetensors").rename(folder / f"{name}.safetensors")
+
+
+def test_a_folder_with_one_adapter_is_uploaded_whatever_its_files_are_called(
+    gw, service, tmp_path
+):
+    """Files that aren't an adapter's don't count, nor do macOS's `._` copies."""
+    weights = write_adapter(tmp_path)
+    (tmp_path / "adapter_config.json").rename(tmp_path / "math.json")
+    (tmp_path / "adapter_model.safetensors").rename(tmp_path / "math.safetensors")
+    (tmp_path / "tokenizer_config.json").write_text("{}")
+    (tmp_path / "README.md").write_text("notes")
+    (tmp_path / "._math.safetensors").write_bytes(b"macOS")
+    (tmp_path / "checkpoint-100").mkdir()
+    write_adapter(tmp_path / "checkpoint-100")
+    post_training.upload(tmp_path, MODEL, client=service)
+    (up,) = gw.uploads.values()
+    assert up["file"] == weights and up["body"]["adapter_config"]["r"] == 8
+
+
+def test_a_folder_with_several_adapters_is_refused_until_the_files_are_named(
+    gw, service, tmp_path
+):
+    _several(tmp_path)
+    with pytest.raises(ValueError, match="code.safetensors, math.safetensors"):
+        post_training.upload(tmp_path, MODEL, client=service)
+    (tmp_path / "code.safetensors").unlink()  # one weights file, still two configs
+    with pytest.raises(ValueError, match="code.json, math.json"):
+        post_training.upload(tmp_path, MODEL, client=service)
+    # The usual names don't make one of several the one that is meant.
+    write_adapter(tmp_path)
+    with pytest.raises(ValueError, match="adapter_model.safetensors, math.safetensors"):
+        post_training.upload(tmp_path, MODEL, client=service)
+    assert gw.uploads == {}
+    post_training.upload(
+        base_model=MODEL,
+        weights=tmp_path / "math.safetensors",
+        config=str(tmp_path / "math.json"),
+        client=service,
+    )
+    (up,) = gw.uploads.values()
+    assert up["file"] == (tmp_path / "math.safetensors").read_bytes()
+    assert up["body"]["adapter_config"]["lora_alpha"] == 16
+
+
+def test_a_folder_and_files_are_never_mixed(gw, service, tmp_path):
+    write_adapter(tmp_path)
+    weights = tmp_path / "adapter_model.safetensors"
+    config = tmp_path / "adapter_config.json"
+    for folder, files in (
+        (tmp_path, {"weights": weights, "config": config}),
+        (tmp_path, {"weights": weights}),
+        (tmp_path, {"config": config}),
+        (None, {"weights": weights}),
+        (None, {"config": config}),
+        (None, {}),
+    ):
+        with pytest.raises(ValueError, match="give the adapter's folder, or"):
+            post_training.upload(folder, MODEL, client=service, **files)
+    with pytest.raises(NotADirectoryError, match="not a folder"):
+        post_training.upload(weights, MODEL, client=service)
+    with pytest.raises(FileNotFoundError, match="gone.json is not a file"):
+        post_training.upload(
+            base_model=MODEL,
+            weights=weights,
+            config=tmp_path / "gone.json",
+            client=service,
+        )
     assert gw.uploads == {}
 
 
