@@ -28,7 +28,6 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
-    UnprocessableEntityError,
     refused_field,
     unsupported,
 )
@@ -802,18 +801,19 @@ def _last_n(prompt: Any, last_n: Optional[int]) -> Optional[int]:
 
 
 def _unsupported_field(error: Exception) -> Exception:
-    """A gateway older than iota-post-training#285 refuses `prompt_logprobs` with a
-    422 naming the field: a feature it lacks, so `NotSupportedError`. So does one
-    older than #303 for `max_context_length`, matched as an unknown field only, as
-    the newer gateway's own refusals of it name the field too; and one older than
-    #335 for `images`."""
+    """A gateway older than iota-post-training#285 refuses `prompt_logprobs` as an
+    unknown field: a feature it lacks, so `NotSupportedError`. So does one older than
+    #303 for `max_context_length`, and one older than #335 for `images`. All are
+    matched as an unknown field only: newer gateways' own refusals name the fields too
+    (a `max_context_length` too long, or `prompt_logprobs` for a prompt with images),
+    and those pass through as they are."""
     if refused_field(error, "images"):
         return NotSupportedError(f"images need a newer gateway: {error}")
     if refused_field(error, "max_context_length"):
         return NotSupportedError(
             f"SamplingParams.max_context_length needs a newer gateway: {error}"
         )
-    if isinstance(error, UnprocessableEntityError) and "prompt_logprobs" in str(error):
+    if refused_field(error, "prompt_logprobs"):
         return NotSupportedError(
             "prompt logprobs (include_prompt_logprobs, compute_logprobs) need a newer "
             f"gateway: {error}"
