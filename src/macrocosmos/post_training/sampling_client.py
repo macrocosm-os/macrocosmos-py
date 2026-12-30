@@ -224,9 +224,14 @@ class SamplingClient:
         the repo and revision the gateway names for the model. A base model's
         sampler asks the gateway on the first call, so make it before the client
         is closed."""
+        return load_tokenizer(*self._tokenizer_repo())
+
+    def _tokenizer_repo(self) -> Tuple[str, Optional[str]]:
+        """The Hub repo and revision the gateway names for the model's tokenizer (and
+        its image settings); a base model's sampler asks the gateway once."""
         if self._tokenizer_source is None:
             self._tokenizer_source = fetch_tokenizer_source(self._gw, self.base_model)
-        return load_tokenizer(*self._tokenizer_source)
+        return self._tokenizer_source
 
     def image_chunk(self, image: Any) -> ImageChunk:
         """An image for a prompt or a datum: a PNG or JPEG file's bytes or path, or a

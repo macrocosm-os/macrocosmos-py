@@ -54,9 +54,19 @@ def hub(monkeypatch, tmp_path):
 
     config = tmp_path / "preprocessor_config.json"
     config.write_text(json.dumps(SETTINGS))
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *_: str(config))
+    downloads = []
+
+    def download(repo, filename, revision=None):
+        downloads.append((repo, filename, revision))
+        return str(config)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     images._settings.cache_clear()
-    hub = SimpleNamespace(config=config, tokenizer=Tokenizer({"<|image_pad|>": PAD}))
+    hub = SimpleNamespace(
+        config=config,
+        tokenizer=Tokenizer({"<|image_pad|>": PAD}),
+        downloads=downloads,
+    )
     for module in (tinker.sampling_client, tinker.training_client):
         monkeypatch.setattr(module, "load_tokenizer", lambda *_: hub.tokenizer)
     yield hub
@@ -226,3 +236,110 @@ def test_score_keeps_the_prompts_image(gw, trainer, sampler):
         assert targets == [2, 0, 0, 0, 4, *seq.tokens]
     body = sent(gw, "/v1/models/.*/forward_backward")
     assert [d["images"] for d in body["data"]] == [ON_WIRE] * 2
+
+
+def test_image_settings_are_the_base_models_wherever_its_tokenizer_is(gw, service, hub):
+    """The trainer and samplers count an image with the base model's own processor,
+    so a tokenizer kept in another repo doesn't move where the settings come from."""
+    gw.tokenizers[MODEL] = ("org/tokenizer-only", "abc123")
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    trainer.image_chunk(png(448, 448))
+    sampler = service.create_sampling_client(base_model=MODEL)
+    sampler.image_chunk(png(448, 448))
+    assert set(hub.downloads) == {(MODEL, "preprocessor_config.json", None)}
+
+
+def test_older_configs_give_the_pixel_limits_at_the_top(trainer, hub):
+    old = {k: v for k, v in SETTINGS.items() if k != "size"}
+    old.update(min_pixels=65536, max_pixels=16777216)
+    hub.config.write_text(json.dumps(old))
+    assert trainer.image_chunk(png(448, 448)).expected_tokens == 196
+
+
+def test_top_level_pixel_limits_win_over_size_as_in_transformers(trainer, hub):
+    """transformers' Qwen2-VL processor lets `min_pixels`/`max_pixels` override `size`."""
+    hub.config.write_text(json.dumps({**SETTINGS, "max_pixels": 50176}))
+    # 448x448 is 200704 pixels: shrunk by 2 to fit 50176, 7x7 squares of 32.
+    assert trainer.image_chunk(png(448, 448)).expected_tokens == 49
+
+
+def test_what_a_config_leaves_out_is_the_processors_default(trainer, hub):
+    hub.config.write_text(json.dumps({"image_processor_type": "Qwen2VLImageProcessor"}))
+    # Patch 14 and merge 2: 448 / 28 = 16 squares a side.
+    assert trainer.image_chunk(png(448, 448)).expected_tokens == 256
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"size": "big"}, {"patch_size": 0}, {"merge_size": "2"}, {"max_pixels": -1}],
+)
+def test_unreadable_image_settings_are_not_supported(trainer, hub, bad):
+    hub.config.write_text(json.dumps({**SETTINGS, **bad}))
+    with pytest.raises(tinker.NotSupportedError, match="image settings can't be read"):
+        trainer.image_chunk(png(448, 448))
+
+
+def test_a_pillow_image_png_holds_is_sent_as_it_is(sampler):
+    """16-bit stays 16-bit: no conversion unless PNG can't hold the mode."""
+    converted = []
+
+    class Pillow:
+        mode = "I;16"
+
+        def convert(self, mode):
+            converted.append(mode)
+            return self
+
+        def save(self, buffer, fmt):
+            buffer.write(png(448, 448))
+
+    sampler.image_chunk(Pillow())
+    assert converted == []
+
+
+def test_a_pillow_image_png_cannot_hold_is_sent_as_rgb(sampler):
+    class Pillow:  # Pillow's Image, as far as image_chunk uses it
+        def __init__(self, mode):
+            self.mode = mode
+
+        def convert(self, mode):
+            return Pillow(mode)
+
+        def save(self, buffer, fmt):
+            if self.mode == "CMYK":
+                raise OSError("cannot write mode CMYK as PNG")
+            buffer.write(png(448, 448))
+
+    chunk = sampler.image_chunk(Pillow("CMYK"))
+    assert chunk.format == "png" and chunk.expected_tokens == 196
+
+
+@pytest.mark.parametrize(
+    "mode, chain",
+    [
+        ("RGBa", ["RGBA"]),
+        ("PA", ["RGBA"]),
+        ("La", ["LA"]),
+        ("I;16L", ["I", "I;16"]),
+        ("CMYK", ["RGB"]),
+    ],
+)
+def test_a_mode_png_cannot_hold_goes_to_the_nearest_one_it_can(sampler, mode, chain):
+    """Transparency and 16-bit depth survive; only what has no PNG kin goes to RGB."""
+    converted = []
+
+    class Pillow:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def convert(self, to):
+            converted.append(to)
+            return Pillow(to)
+
+        def save(self, buffer, fmt):
+            if self.mode == mode:
+                raise OSError(f"cannot write mode {mode} as PNG")
+            buffer.write(png(448, 448))
+
+    sampler.image_chunk(Pillow(mode))
+    assert converted == chain
