@@ -34,11 +34,9 @@ def test_a_text_chunk_keeps_its_tokens_when_the_caller_reuses_the_list():
     assert types.ModelInput(chunks=[chunk]).length == 3
 
 
-def test_image_chunks_exist_by_name_and_say_they_are_not_supported():
-    assert tinker.types.ImageChunk is tinker.ImageChunk
-    for cls in (types.ImageChunk, types.ImageAssetPointerChunk):
-        with pytest.raises(tinker.NotSupportedError, match="text inputs only"):
-            cls(data=b"", format="png")
+def test_image_pointers_exist_by_name_and_say_they_are_not_supported():
+    with pytest.raises(tinker.NotSupportedError, match="ImageChunk"):
+        types.ImageAssetPointerChunk(location="x", format="png")
 
 
 def test_a_sample_reports_its_prompt_cache_hits(gw, trainer):

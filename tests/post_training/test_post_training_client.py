@@ -95,10 +95,10 @@ def test_a_big_batch_is_split_under_the_body_limit(gw, service):
 
 def test_one_datum_over_the_limit_fails_before_sending(service):
     trainer = service.create_lora_training_client(base_model=MODEL).result()
-    with pytest.raises(
-        post_training.PayloadTooLargeError, match="15,360-byte request limit"
-    ):
+    with pytest.raises(post_training.PayloadTooLargeError) as e:
         trainer.forward_backward([datum(4000)], loss_fn="importance_sampling")
+    assert "over the request limit of 15,360 bytes (max_request_bytes)" in str(e.value)
+    assert "can't be split across requests" in str(e.value)
 
 
 def test_optim_step_replays_the_step_after_a_trainer_restart(gw, service):

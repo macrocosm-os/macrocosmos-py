@@ -143,6 +143,7 @@ class FakeGateway:
         self.old_build = False
         # False: a gateway from before `max_context_length`, which refuses it.
         self.takes_context_length = True
+        self.takes_images = True  # False: a gateway from before `images`
         # The org's projects, name -> id; None: a gateway from before projects.
         self.projects: Optional[Dict[str, str]] = None
         self.transport = httpx.MockTransport(self._handle)
@@ -423,6 +424,9 @@ class FakeGateway:
         if handle in self.jobs:  # a reused seq_id returns the old job
             return _ok({"handle": handle}, 202)
         t = self.trainer[model_id]
+        if op == "forward_backward":
+            if (refusal := self._check_images("data", body["data"])) is not None:
+                return refusal
         if op == "load_state":
             return self._load_state(body, model_id, s, t, handle)
         if op == "forward_backward" and self.reject(body):
@@ -578,6 +582,20 @@ class FakeGateway:
 
     # --- sampling --------------------------------------------------------------
 
+    def _check_images(self, where, items):
+        """The gateway's 422 for `images`, or None: each names a run of one token."""
+        for i, item in enumerate(items):
+            if "images" in item and not self.takes_images:
+                loc = ["body", where, i, "images"]
+                msg = "Extra inputs are not permitted"
+                return _err(422, [{"type": "extra_forbidden", "loc": loc, "msg": msg}])
+            tokens = item.get("tokens") or item.get("prompt_tokens")
+            for image in item.get("images", []):
+                assert set(image) == {"offset", "length", "format", "data"}
+                run = tokens[image["offset"] : image["offset"] + image["length"]]
+                assert len(run) == image["length"] and len(set(run)) == 1
+        return None
+
     def _infer(self, body):
         time.sleep(self.sampling_delay_s)
         refusals = self.refuse_prompts.get(tuple(body["prompts"][0]["prompt_tokens"]))
@@ -590,6 +608,8 @@ class FakeGateway:
         if not self._takes("client_batch_id"):
             # SamplingRequest ignores fields it doesn't know: the id is dropped.
             body = {k: v for k, v in body.items() if k != "batch_id"}
+        if (refusal := self._check_images("prompts", body["prompts"])) is not None:
+            return refusal
         for i, p in enumerate(body["prompts"]):
             if "max_context_length" not in p:
                 continue
@@ -604,9 +624,25 @@ class FakeGateway:
             "prompts",
             "adapter_version",
             "batch_id",
-        } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
-            extra = {k for p in body["prompts"] for k in p} - SAMPLE_PROMPT_FIELDS
+        }:
+            extra = set(body) - {"session_id", "prompts", "adapter_version", "batch_id"}
             return _err(422, "extra fields: " + ", ".join(sorted(extra)))
+        forbidden = [  # SamplePrompt forbids extra fields, each its own error
+            {
+                "type": "extra_forbidden",
+                "loc": ["body", "prompts", i, k],
+                "msg": "Extra inputs are not permitted",
+            }
+            for i, p in enumerate(body["prompts"])
+            for k in sorted(set(p) - SAMPLE_PROMPT_FIELDS)
+        ]
+        if forbidden:
+            return _err(422, forbidden)
+        for i, p in enumerate(body["prompts"]):
+            if p.get("images") and p.get("prompt_logprobs"):  # as SamplePrompt (#335)
+                msg = "Value error, prompt_logprobs are not served for a prompt with images"
+                loc = ["body", "prompts", i]
+                return _err(422, [{"type": "value_error", "loc": loc, "msg": msg}])
         s = self._session(body["session_id"])
         if s is None:
             return _err(404, "session not found")
@@ -884,6 +920,7 @@ SAMPLE_PROMPT_FIELDS = {
     "logprobs",
     "max_tokens",
     "max_context_length",
+    "images",
     "temperature",
     "top_p",
     "top_k",

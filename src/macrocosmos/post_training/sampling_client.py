@@ -28,14 +28,21 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
-    UnprocessableEntityError,
     refused_field,
     unsupported,
 )
 from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
+from .images import IMAGE_TOKEN, image_chunk
 from .rest_client import fetch_tokenizer_source
-from .tokenizer import Tokenizer, load_tokenizer
-from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
+from .tokenizer import Tokenizer, load_tokenizer, token_id
+from .types import (
+    ImageChunk,
+    SampledSequence,
+    SampleResponse,
+    SamplingParams,
+    to_ints,
+    to_wire,
+)
 
 #: After this long without results, say once why it may be slow.
 SLOW_SAMPLE_NOTICE_S = 30.0
@@ -115,6 +122,9 @@ class SamplingClient:
         `prompt_logprobs`, one per prompt token (None for the first); the others
         (top-k, targets, last-n) aren't supported yet and raise `NotSupportedError`.
         Each sequence comes back with its tokens' logprobs, which RL losses need.
+
+        A prompt may hold images (`image_chunk()`). The first one loads the model's
+        tokenizer, as `get_tokenizer()` does; prompt logprobs aren't available for it.
         """
         body = self._request_body(prompt, num_samples, *args, **kw)
         return _SampleFuture(self, body, label=f"sample({num_samples})")
@@ -147,12 +157,20 @@ class SamplingClient:
             raise NotSupportedError(
                 f"sample() doesn't support {', '.join(sorted(unsupported))} yet"
             )
+        tokens, images = to_wire(prompt, self._image_token)
         entry: Dict[str, Any] = {
-            "prompt_tokens": to_ints(prompt),
+            "prompt_tokens": tokens,
             "n": num_samples,
             "logprobs": True,
             **_sampling_options(sampling_params),
         }
+        if images:
+            if include_prompt_logprobs:
+                raise NotSupportedError(
+                    "prompt logprobs (include_prompt_logprobs, compute_logprobs) are "
+                    "not supported for a prompt with images"
+                )
+            entry["images"] = images
         context = entry.get("max_context_length")
         if context is not None and context <= len(entry["prompt_tokens"]):
             raise ValueError(
@@ -191,8 +209,8 @@ class SamplingClient:
         earlier entries are None, as on Tinker. Unlike Tinker, the whole prompt is
         still scored, so it saves no compute. Awaiting the future, cancelling the
         await and asking again after a network error work as for `sample`."""
-        last_n = _last_n(prompt, prompt_logprobs_last_n)
         body = self._request_body(prompt, 1, _ONE_TOKEN, include_prompt_logprobs=True)
+        last_n = _last_n(prompt, prompt_logprobs_last_n)
         return _LogprobsFuture(self, body, last_n, label="compute_logprobs")
 
     async def compute_logprobs_async(
@@ -206,9 +224,31 @@ class SamplingClient:
         the repo and revision the gateway names for the model. A base model's
         sampler asks the gateway on the first call, so make it before the client
         is closed."""
+        return load_tokenizer(*self._tokenizer_repo())
+
+    def _tokenizer_repo(self) -> Tuple[str, Optional[str]]:
+        """The Hub repo and revision the gateway names for the model's tokenizer (and
+        its image settings); a base model's sampler asks the gateway once."""
         if self._tokenizer_source is None:
             self._tokenizer_source = fetch_tokenizer_source(self._gw, self.base_model)
-        return load_tokenizer(*self._tokenizer_source)
+        return self._tokenizer_source
+
+    def image_chunk(self, image: Any) -> ImageChunk:
+        """An image for a prompt or a datum: a PNG or JPEG file's bytes or path, or a
+        Pillow image. Its `expected_tokens` is what the base model reads it as, worked
+        out from the image's size and the model's settings on the Hugging Face Hub.
+
+        In a prompt it goes where the model's chat format puts images, on Qwen between
+        `<|vision_start|>` and `<|vision_end|>`; `utils.render_prompt` does that."""
+        return image_chunk(image, self.base_model)
+
+    def _image_token(self) -> int:
+        """The placeholder token an image's place in a prompt is filled with."""
+        return token_id(
+            self.get_tokenizer(),
+            IMAGE_TOKEN,
+            f"{self.base_model} doesn't take images",
+        )
 
     def get_base_model(self) -> str:
         return self.base_model
@@ -350,9 +390,14 @@ class SamplingClient:
                 None, lambda: self._gw.max_request_bytes
             )
         if len(encode(body)) > limit:
-            tokens = len(body["prompts"][0]["prompt_tokens"])
+            prompt = body["prompts"][0]
+            tokens = len(prompt["prompt_tokens"])
+            images = (
+                f" and {len(prompt['images'])} images" if "images" in prompt else ""
+            )
             raise PayloadTooLargeError(
-                f"a prompt of {tokens} tokens is over the {limit:,}-byte request limit",
+                f"a prompt of {tokens} tokens{images} is over the {limit:,}-byte "
+                "request limit",
                 status_code=413,
             )
 
@@ -761,15 +806,19 @@ def _last_n(prompt: Any, last_n: Optional[int]) -> Optional[int]:
 
 
 def _unsupported_field(error: Exception) -> Exception:
-    """A gateway older than iota-post-training#285 refuses `prompt_logprobs` with a
-    422 naming the field: a feature it lacks, so `NotSupportedError`. So does one
-    older than #303 for `max_context_length`, matched as an unknown field only, as
-    the newer gateway's own refusals of it name the field too."""
+    """A gateway older than iota-post-training#285 refuses `prompt_logprobs` as an
+    unknown field: a feature it lacks, so `NotSupportedError`. So does one older than
+    #303 for `max_context_length`, and one older than #335 for `images`. All are
+    matched as an unknown field only: newer gateways' own refusals name the fields too
+    (a `max_context_length` too long, or `prompt_logprobs` for a prompt with images),
+    and those pass through as they are."""
+    if refused_field(error, "images"):
+        return NotSupportedError(f"images need a newer gateway: {error}")
     if refused_field(error, "max_context_length"):
         return NotSupportedError(
             f"SamplingParams.max_context_length needs a newer gateway: {error}"
         )
-    if isinstance(error, UnprocessableEntityError) and "prompt_logprobs" in str(error):
+    if refused_field(error, "prompt_logprobs"):
         return NotSupportedError(
             "prompt logprobs (include_prompt_logprobs, compute_logprobs) need a newer "
             f"gateway: {error}"

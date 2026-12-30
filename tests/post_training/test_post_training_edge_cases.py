@@ -224,6 +224,21 @@ def test_a_gateway_without_prompt_logprobs_says_it_isnt_supported(gw, monkeypatc
         assert sampler.sample([1, 2], num_samples=1).result().prompt_logprobs is None
 
 
+def test_a_newer_gateways_own_prompt_logprobs_refusal_is_not_a_missing_feature():
+    """iota-post-training#335 refuses prompt_logprobs for a prompt with images: a
+    gateway that knows the field, so its 422 passes through as it is."""
+    from macrocosmos.post_training.errors import error_for_status
+    from macrocosmos.post_training.sampling_client import _unsupported_field
+
+    msg = "Value error, prompt_logprobs are not served for a prompt with images"
+    body = {
+        "detail": [{"type": "value_error", "loc": ["body", "prompts", 0], "msg": msg}]
+    }
+    refused = error_for_status(422, f"POST /v1/sampling: 422 {body['detail']}", body)
+    assert _unsupported_field(refused) is refused
+    assert "not served for a prompt with images" in str(refused)
+
+
 def test_compute_logprobs_keeps_only_the_last_n_as_tinker_does(gw):
     with client(gw) as service:
         sampler = service.create_sampling_client(base_model=MODEL)

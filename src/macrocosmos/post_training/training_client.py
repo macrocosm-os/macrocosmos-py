@@ -33,16 +33,19 @@ from .errors import (
     PostTrainingError,
     RequestFailedError,
     refuse_options,
+    refused_field,
     unsupported,
 )
 from . import futures
 from .futures import APIFuture, ClientFuture, fetch_job, run_in, wait_for_job
+from .images import IMAGE_TOKEN, image_chunk
 from .sampling_client import SamplingClient
-from .tokenizer import Tokenizer, load_tokenizer
+from .tokenizer import Tokenizer, load_tokenizer, token_id
 from .types import (
     AdamParams,
     ForwardBackwardOutput,
     GetInfoResponse,
+    ImageChunk,
     LossFnType,
     OptimStepResponse,
     SaveWeightsForSamplerResponse,
@@ -162,7 +165,9 @@ class TrainingClient:
     ) -> APIFuture[ForwardBackwardOutput]:
         """Compute the loss on `data` and accumulate gradients.
 
-        `data` holds `Datum`s, ours or Tinker's. A batch too big for one request
+        `data` holds `Datum`s, ours or Tinker's, with images or without. An image
+        counts as its `expected_tokens` positions, and each loss input needs a value
+        for every one: 0 for its targets and weights. A batch too big for one request
         is split across several; the output is the same as for a single call.
         While more than the client's `max_inflight_bytes` of training data is
         queued on the gateway, this waits for earlier requests to finish
@@ -192,7 +197,9 @@ class TrainingClient:
             )
         )
         batches = _split(
-            [datum_to_wire(d) for d in data], self._gw.max_request_bytes, envelope
+            [datum_to_wire(d, self._image_token) for d in data],
+            self._gw.max_request_bytes,
+            envelope,
         )
         call = _Call()
 
@@ -769,6 +776,23 @@ class TrainingClient:
             data.tokenizer_id or data.model_name, data.tokenizer_revision
         )
 
+    def image_chunk(self, image: Any) -> ImageChunk:
+        """An image for a prompt or a datum: a PNG or JPEG file's bytes or path, or a
+        Pillow image. Its `expected_tokens` is what the base model reads it as, worked
+        out from the image's size and the model's settings on the Hugging Face Hub.
+
+        In a prompt it goes where the model's chat format puts images, on Qwen between
+        `<|vision_start|>` and `<|vision_end|>`; `utils.render_prompt` does that."""
+        return image_chunk(image, self._info.model_data.model_name)
+
+    def _image_token(self) -> int:
+        """The placeholder token an image's place in a prompt is filled with."""
+        return token_id(
+            self.get_tokenizer(),
+            IMAGE_TOKEN,
+            f"{self._info.model_data.model_name} doesn't take images",
+        )
+
     async def get_info_async(self) -> GetInfoResponse:
         return self.get_info()
 
@@ -892,7 +916,12 @@ class TrainingClient:
         has made room for it, and return its job and the slot its result is kept
         in for `owner` (a weak reference to the future that reads it), made
         before the job counts as in flight. Call with the lock held."""
-        handle = self._submit("forward_backward", body)
+        try:
+            handle = self._submit("forward_backward", body)
+        except APIStatusError as e:
+            if refused_field(e, "images"):
+                raise NotSupportedError(f"images need a newer gateway: {e}") from e
+            raise
         slot = self._slot_of(handle, owner)
         if self._gw.max_inflight_bytes:
             with self._inflight_lock:
@@ -1208,8 +1237,10 @@ def _split(
         n = len(encode(datum)) + 1
         if n > budget:
             raise PayloadTooLargeError(
-                f"one datum of {len(datum['tokens'])} tokens is {n:,} bytes, over the "
-                f"{max_bytes:,}-byte request limit (max_request_bytes=)",
+                f"one datum of {len(datum['tokens'])} tokens, images included, is "
+                f"{n:,} bytes, over the request limit of {max_bytes:,} bytes "
+                "(max_request_bytes); a datum can't be split across requests, so make "
+                "it smaller",
                 status_code=413,
             )
         if size + n > budget and batch:
