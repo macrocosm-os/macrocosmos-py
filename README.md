@@ -52,7 +52,7 @@ Coming from Tinker? [Port your code](https://docs.macrocosmos.ai/migrating-from-
 
 - **Training, sampling and saving calls return a future.** `.result()` waits, and `await` works in async code. Training calls go out in the order you make them, so `forward_backward` and `optim_step` can go back to back with one wait at the end.
 - **A session holds GPUs while it is open.** Each training client opens one, for one base model and LoRA rank. Leaving the `with` block releases it, even on an error or Ctrl-C. `mc session list --state open` shows any still open.
-- **What Macrocosmos receives.** Token ids, loss inputs and sampling settings. Loading data, rendering prompts and computing rewards happen in your own process.
+- **What Macrocosmos receives.** Token ids, loss inputs and sampling settings, and the image files of prompts and training data that have images. Loading data, rendering prompts and computing rewards happen in your own process.
 
 ## Train your first adapter
 
