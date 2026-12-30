@@ -312,3 +312,34 @@ def test_a_pillow_image_png_cannot_hold_is_sent_as_rgb(sampler):
 
     chunk = sampler.image_chunk(Pillow("CMYK"))
     assert chunk.format == "png" and chunk.expected_tokens == 196
+
+
+@pytest.mark.parametrize(
+    "mode, chain",
+    [
+        ("RGBa", ["RGBA"]),
+        ("PA", ["RGBA"]),
+        ("La", ["LA"]),
+        ("I;16L", ["I", "I;16"]),
+        ("CMYK", ["RGB"]),
+    ],
+)
+def test_a_mode_png_cannot_hold_goes_to_the_nearest_one_it_can(sampler, mode, chain):
+    """Transparency and 16-bit depth survive; only what has no PNG kin goes to RGB."""
+    converted = []
+
+    class Pillow:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def convert(self, to):
+            converted.append(to)
+            return Pillow(to)
+
+        def save(self, buffer, fmt):
+            if self.mode == mode:
+                raise OSError(f"cannot write mode {mode} as PNG")
+            buffer.write(png(448, 448))
+
+    sampler.image_chunk(Pillow(mode))
+    assert converted == chain

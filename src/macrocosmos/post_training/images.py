@@ -22,6 +22,17 @@ from .types import ImageChunk
 IMAGE_TOKEN = "<|image_pad|>"
 
 _PNG = b"\x89PNG\r\n\x1a\n"
+# Pillow modes PNG can't hold, and the conversions to the nearest one it can: alpha
+# kept (premultiplied made straight), 16-bit kept 16-bit (by way of 32-bit, which
+# Pillow converts each byte order from).
+_PNG_CONVERSIONS: Dict[str, Tuple[str, ...]] = {
+    "RGBa": ("RGBA",),
+    "PA": ("RGBA",),
+    "La": ("LA",),
+    "I;16L": ("I", "I;16"),
+    "I;16B": ("I", "I;16"),
+    "I;16N": ("I", "I;16"),
+}
 # transformers' Qwen2-VL image processor's own defaults, for what a config leaves out.
 _DEFAULTS = {
     "patch_size": 14,
@@ -70,14 +81,17 @@ def image_chunk(image: Any, base_model: str) -> ImageChunk:
 
 
 def _png_of(image: Any) -> bytes:
-    """A Pillow image as a PNG file, as it is: 16-bit kept 16-bit. Only a mode PNG
-    can't hold (CMYK, YCbCr, float) is converted, to RGB."""
+    """A Pillow image as a PNG file, as it is: 16-bit kept 16-bit. A mode PNG can't
+    hold is converted to the nearest one it can, keeping transparency and depth
+    (`_PNG_CONVERSIONS`); anything else (CMYK, YCbCr, float) to RGB."""
     buffer = io.BytesIO()
     try:
         image.save(buffer, "PNG")
     except (OSError, ValueError, KeyError):
+        for mode in _PNG_CONVERSIONS.get(getattr(image, "mode", ""), ("RGB",)):
+            image = image.convert(mode)
         buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, "PNG")
+        image.save(buffer, "PNG")
     return buffer.getvalue()
 
 
