@@ -228,7 +228,7 @@ mc session list --state open        # sessions still holding GPUs
 
 - `client.create_training_client_from_state_with_optimizer(path)` resumes exactly: weights, optimizer state and step, in a new session on the state's base model and LoRA rank. `create_training_client_from_state(path)` keeps the weights and step and starts the optimizer fresh.
 - Samplers load unnamed saves from this client's open training sessions. A named save can be sampled until the next `optim_step`. After a session closes, download its adapters.
-- Adapters are kept 7 days, so download the ones you want to keep. States are kept until the model is deleted.
+- Every save is kept 7 days after it's written, adapters and states alike, so download the adapters you want to keep. `latest` is rewritten after every step, so it lasts 7 days after its session last trained.
 
 ## Learn more
 
