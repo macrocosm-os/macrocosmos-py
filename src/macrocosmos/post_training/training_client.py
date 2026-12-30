@@ -781,7 +781,13 @@ class TrainingClient:
 
         In a prompt it goes where the model's chat format puts images, on Qwen between
         `<|vision_start|>` and `<|vision_end|>`; `utils.render_prompt` does that."""
-        return image_chunk(image, self._info.model_data.model_name)
+        data = self._info.model_data
+        return image_chunk(
+            image,
+            data.model_name,
+            data.tokenizer_id or data.model_name,
+            data.tokenizer_revision,
+        )
 
     def _image_token(self) -> int:
         """The placeholder token an image's place in a prompt is filled with."""

@@ -54,9 +54,19 @@ def hub(monkeypatch, tmp_path):
 
     config = tmp_path / "preprocessor_config.json"
     config.write_text(json.dumps(SETTINGS))
-    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *_: str(config))
+    downloads = []
+
+    def download(repo, filename, revision=None):
+        downloads.append((repo, filename, revision))
+        return str(config)
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     images._settings.cache_clear()
-    hub = SimpleNamespace(config=config, tokenizer=Tokenizer({"<|image_pad|>": PAD}))
+    hub = SimpleNamespace(
+        config=config,
+        tokenizer=Tokenizer({"<|image_pad|>": PAD}),
+        downloads=downloads,
+    )
     for module in (tinker.sampling_client, tinker.training_client):
         monkeypatch.setattr(module, "load_tokenizer", lambda *_: hub.tokenizer)
     yield hub
@@ -226,3 +236,46 @@ def test_score_keeps_the_prompts_image(gw, trainer, sampler):
         assert targets == [2, 0, 0, 0, 4, *seq.tokens]
     body = sent(gw, "/v1/models/.*/forward_backward")
     assert [d["images"] for d in body["data"]] == [ON_WIRE] * 2
+
+
+def test_image_settings_come_from_the_tokenizers_repo_and_revision(gw, service, hub):
+    """The gateway may name a tokenizer repo other than the model's: the image
+    settings are read from that same repo and revision, so the two agree."""
+    gw.tokenizers[MODEL] = ("org/tokenizer-repo", "abc123")
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    trainer.image_chunk(png(448, 448))
+    sampler = service.create_sampling_client(base_model=MODEL)
+    sampler.image_chunk(png(448, 448))
+    assert set(hub.downloads) == {
+        ("org/tokenizer-repo", "preprocessor_config.json", "abc123")
+    }
+
+
+def test_older_configs_give_the_pixel_limits_at_the_top(trainer, hub):
+    old = {k: v for k, v in SETTINGS.items() if k != "size"}
+    old.update(min_pixels=65536, max_pixels=16777216)
+    hub.config.write_text(json.dumps(old))
+    assert trainer.image_chunk(png(448, 448)).expected_tokens == 196
+
+
+def test_unreadable_image_settings_are_not_supported(trainer, hub):
+    hub.config.write_text(json.dumps({"image_processor_type": "Qwen2VLImageProcessor"}))
+    with pytest.raises(tinker.NotSupportedError, match="image settings can't be read"):
+        trainer.image_chunk(png(448, 448))
+
+
+def test_a_pillow_image_png_cannot_hold_is_sent_as_rgb(sampler):
+    class Pillow:  # Pillow's Image, as far as image_chunk uses it
+        def __init__(self, mode):
+            self.mode = mode
+
+        def convert(self, mode):
+            return Pillow(mode)
+
+        def save(self, buffer, fmt):
+            if self.mode == "CMYK":
+                raise OSError("cannot write mode CMYK as PNG")
+            buffer.write(png(448, 448))
+
+    chunk = sampler.image_chunk(Pillow("CMYK"))
+    assert chunk.format == "png" and chunk.expected_tokens == 196
