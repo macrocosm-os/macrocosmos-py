@@ -5,6 +5,7 @@ keeps one after every step and at close, `mc://{model_id}/latest`."""
 
 import asyncio
 import json
+import warnings
 
 import pytest
 
@@ -58,13 +59,48 @@ def test_a_closed_session_resumes_from_its_latest_state(gw):
     with client(gw) as first:
         old = first.create_lora_training_client(base_model=MODEL).result()
         train(old, 2)
-    with client(gw) as second:  # a new client, after the old one closed its session
+    with client(gw) as second, warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # a closed session: no warning
         trainer = second.create_training_client_from_state(
             f"mc://{old.model_id}/latest"
         ).result()
         assert gw.loads[-1]["optimizer"] is False
         train(trainer, 1)
         assert sent(gw, "optim_step")[-1]["at_step"] == 2
+
+
+def test_resuming_from_a_session_still_open_warns(gw, service):
+    old = service.create_lora_training_client(base_model=MODEL).result()
+    train(old, 1)
+    with pytest.warns(UserWarning, match=f"session {old.session_id} is still open"):
+        trainer = service.create_training_client_from_state(
+            f"mc://{old.model_id}/latest"
+        )
+    assert trainer.result().model_id != old.model_id  # a warning, not a refusal
+
+
+def test_the_open_session_check_is_cheap_and_lets_a_cancel_through():
+    from macrocosmos.post_training import service_client
+
+    class Gateway:
+        def __init__(self, error=None):
+            self.error, self.calls = error, []
+
+        def request(self, method, path, **kw):
+            self.calls.append(kw)
+            if self.error is not None:
+                raise self.error
+            return {"state": "closed"}
+
+    cheap = Gateway()
+    service_client._warn_if_still_open(cheap, "pts-abc-m0", "mc://pts-abc-m0/latest")
+    assert cheap.calls == [{"retries": 1, "timeout": 5.0}]
+    down = Gateway(_http.APIConnectionError("down"))
+    service_client._warn_if_still_open(down, "pts-abc-m0", "mc://pts-abc-m0/latest")
+    with pytest.raises(_http.Cancelled):  # best effort, but never past a cancel
+        service_client._warn_if_still_open(
+            Gateway(_http.Cancelled("gave up")), "pts-abc-m0", "mc://pts-abc-m0/latest"
+        )
 
 
 def test_from_state_opens_the_session_on_the_states_base_model_and_rank(gw, service):
