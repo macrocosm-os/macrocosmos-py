@@ -67,3 +67,49 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  # Posts the release to the team's Slack once it is on PyPI. Skipped for pre-releases,
+  # and when the webhook secret isn't set (forks).
+  notify-slack:
+    needs: publish
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Build the message
+        id: message
+        env:
+          # Via env, never ${{ }} in the script: release text is not shell.
+          RELEASE_URL: ${{ github.event.release.html_url }}
+          RELEASE_BODY: ${{ github.event.release.body }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          # GitHub markdown to Slack mrkdwn: headings, links, PR numbers, bullets, bold.
+          BODY=$(printf '%s\n' "${RELEASE_BODY:-No release notes.}" | tr -d '\r' | \
+            sed 's|^##* \(.*\)$|*\1*|' | \
+            sed -E 's#\*\*([^*:]+)\*\*: (https?://[^ ]+)#<\2|\1>#g' | \
+            sed -E 's#\[([^]]+)\]\(([^)]+)\)#<\2|\1>#g' | \
+            sed -E 's#(https://github\.com/[^/]+/[^/]+/pull/([0-9]+))#<\1|\2>#g' | \
+            sed -E 's#^[*-] #• #; s#^  [*-] #    ◦ #' | \
+            sed -E 's#\*\*([^*]+)\*\*#*\1*#g' | \
+            sed 's|```||g')
+          VERSION="${TAG#v}"
+          MESSAGE=$(printf '🚀 *Macrocosmos SDK %s*\n<%s|View release> · <https://pypi.org/project/macrocosmos/%s/|PyPI> · `pip install -U macrocosmos`\n\n%s' \
+            "$TAG" "$RELEASE_URL" "$VERSION" "$BODY")
+          {
+            echo 'text<<SLACK_EOF'
+            printf '%s\n' "$MESSAGE"
+            echo 'SLACK_EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post to Slack
+        env:
+          WEBHOOK: ${{ secrets.SLACK_RELEASE_NOTIFY_BOT_WEBHOOK_URL }}
+          TEXT: ${{ steps.message.outputs.text }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "SLACK_RELEASE_NOTIFY_BOT_WEBHOOK_URL is not set: not posting"
+            exit 0
+          fi
+          jq -n --arg text "$TEXT" '{text: $text}' | \
+            curl -fsS -X POST -H 'Content-Type: application/json' --data @- "$WEBHOOK"
