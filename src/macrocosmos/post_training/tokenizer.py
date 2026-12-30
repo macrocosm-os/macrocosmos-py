@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import logging
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
+
+from .errors import NotSupportedError
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase as Tokenizer
@@ -26,7 +28,9 @@ class _NoTorchNotice(logging.Filter):
 
 
 @lru_cache(maxsize=8)
-def load_tokenizer(name: str) -> Tokenizer:
+def load_tokenizer(name: str, revision: Optional[str] = None) -> Tokenizer:
+    """The tokenizer in the Hub repo `name`, at `revision`: a branch, tag or commit
+    (None: the repo's default branch)."""
     logger = logging.getLogger("transformers")
     notice = _NoTorchNotice()
     logger.addFilter(notice)
@@ -36,4 +40,14 @@ def load_tokenizer(name: str) -> Tokenizer:
         logger.removeFilter(notice)
     # The name comes from the gateway: never run a repository's own Python code
     # (nor ask at the terminal whether to).
-    return AutoTokenizer.from_pretrained(name, trust_remote_code=False)
+    return AutoTokenizer.from_pretrained(
+        name, revision=revision, trust_remote_code=False
+    )
+
+
+def token_id(tokenizer: Tokenizer, token: str, missing: str) -> int:
+    """`token`'s id. A vocabulary without it raises `NotSupportedError(missing)`."""
+    found = tokenizer.convert_tokens_to_ids(token)
+    if found is None or found == tokenizer.unk_token_id:
+        raise NotSupportedError(missing)
+    return int(found)

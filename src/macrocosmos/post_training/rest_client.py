@@ -19,9 +19,17 @@ from typing import (
 from urllib.parse import quote
 
 from ._http import Gateway
-from .errors import APIStatusError, NotSupportedError, unsupported, unsupported_async
+from .errors import (
+    APIStatusError,
+    NotSupportedError,
+    no_tokenizer,
+    unsupported,
+    unsupported_async,
+)
 from .futures import _WAITERS, APIFuture, run_in
 from .types import (
+    BaseModelPrice,
+    BaseModelPrices,
     Checkpoint,
     CheckpointsListResponse,
     Cursor,
@@ -93,6 +101,12 @@ class RestClient:
             sha256=dict(reply.get("sha256") or {}),
         )
         return APIFuture.completed(response, label="get_external_weights_urls")
+
+    def list_prices(self) -> APIFuture[BaseModelPrices]:
+        """What the base models cost, per token kind (prefill, cached prefill,
+        sampling, training), as `GET /v1/base_models/prices` states it. Not part of
+        Tinker's API: `get_server_capabilities` stays Tinker-shaped."""
+        return APIFuture.completed(fetch_prices(self._gw), label="list_prices")
 
     def list_sessions(
         self, limit: int = 20, offset: int = 0, access_scope: str = "owned"
@@ -235,6 +249,9 @@ class RestClient:
         self, tinker_path: str
     ) -> ExternalWeightsUrlsResponse:
         return await self._off_loop(self.get_external_weights_urls, tinker_path)
+
+    async def list_prices_async(self) -> BaseModelPrices:
+        return await self._off_loop(self.list_prices)
 
     async def list_sessions_async(
         self, limit: int = 20, offset: int = 0, **kw: Any
@@ -422,6 +439,19 @@ def session_id_of(model_id: str) -> Optional[str]:
     return None
 
 
+def fetch_prices(gateway: Gateway) -> BaseModelPrices:
+    """`GET /v1/base_models/prices`, as `BaseModelPrices`."""
+    reply = gateway.request("GET", "/base_models/prices")
+    return BaseModelPrices(
+        unit=reply.get("unit") or "",
+        models=[
+            BaseModelPrice(model_id=m["model_id"], prices=dict(m.get("prices") or {}))
+            for m in reply.get("models") or []
+        ],
+        as_of=_when(reply.get("as_of")),
+    )
+
+
 def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
     """Tinker's capabilities from the gateway's base models: every model is
     trainable and sampleable unless retired; its context length is the samplers'."""
@@ -436,6 +466,25 @@ def fetch_capabilities(gateway: Gateway) -> GetServerCapabilitiesResponse:
             for m in gateway.request("GET", "/base_models")
         ]
     )
+
+
+def fetch_tokenizer_source(
+    gateway: Gateway, base_model: str
+) -> Tuple[str, Optional[str]]:
+    """The Hub repo and revision `base_model`'s tokenizer loads from, as
+    `GET /v1/base_models` names them. Not on `SupportedModel`, which keeps to
+    Tinker's fields. A gateway from before per-model tokenizers sends no
+    `tokenizer_id` at all: then it's the model's own repo, as it was. A field
+    that's there but empty, or a model the gateway doesn't list, is an error."""
+    for m in gateway.base_models():
+        if m["model_id"] != base_model:
+            continue
+        if "tokenizer_id" not in m:
+            return base_model, None
+        if m["tokenizer_id"]:
+            return m["tokenizer_id"], m.get("tokenizer_revision")
+        break
+    raise no_tokenizer(base_model)
 
 
 def fetch_model_info(
@@ -459,6 +508,7 @@ def fetch_model_info(
         model_data=ModelData(
             model_name=data.get("model_name") or reply.get("model_name"),
             tokenizer_id=data.get("tokenizer_id"),
+            tokenizer_revision=data.get("tokenizer_revision"),
         ),
         is_lora=reply.get("is_lora", True),
         lora_rank=reply.get("lora_rank"),

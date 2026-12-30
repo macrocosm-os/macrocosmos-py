@@ -2,10 +2,12 @@ import asyncio
 import json
 import time
 
+import httpx
 import pytest
 
 from macrocosmos import post_training
 from macrocosmos.post_training import types
+from macrocosmos.post_training.errors import NotSupportedError, PostTrainingError
 
 from .helpers import MODEL, client, datum
 
@@ -93,10 +95,10 @@ def test_a_big_batch_is_split_under_the_body_limit(gw, service):
 
 def test_one_datum_over_the_limit_fails_before_sending(service):
     trainer = service.create_lora_training_client(base_model=MODEL).result()
-    with pytest.raises(
-        post_training.PayloadTooLargeError, match="15,360-byte request limit"
-    ):
+    with pytest.raises(post_training.PayloadTooLargeError) as e:
         trainer.forward_backward([datum(4000)], loss_fn="importance_sampling")
+    assert "over the request limit of 15,360 bytes (max_request_bytes)" in str(e.value)
+    assert "can't be split across requests" in str(e.value)
 
 
 def test_optim_step_replays_the_step_after_a_trainer_restart(gw, service):
@@ -121,6 +123,63 @@ def test_sampling_returns_tokens_and_logprobs(service):
     ).result()
     assert len(response.sequences) == 4
     assert all(len(s.logprobs) == len(s.tokens) for s in response.sequences)
+
+
+def test_max_context_length_is_sent_with_the_prompt(gw, service):
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    params = types.SamplingParams(max_context_length=5)
+    response = sampler.sample([1, 2, 3], num_samples=4, sampling_params=params).result()
+    [call] = gw.calls("POST", r"/v1/sampling")
+    [prompt] = json.loads(call.content)["prompts"]
+    assert prompt["max_context_length"] == 5 and "max_tokens" not in prompt
+    # The completion gets what the context leaves after the 3-token prompt.
+    assert all(len(s.tokens) <= 2 for s in response.sequences)
+
+
+@pytest.mark.parametrize("context", [2, 3])
+def test_a_context_with_no_room_is_refused_before_it_is_sent(gw, service, context):
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    params = types.SamplingParams(max_context_length=context)
+    with pytest.raises(ValueError, match="no room"):
+        sampler.sample([1, 2, 3], sampling_params=params)
+    assert gw.calls("POST", r"/v1/sampling") == []
+
+
+def test_a_gateway_without_max_context_length_says_so(gw, service):
+    gw.takes_context_length = False
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    params = types.SamplingParams(max_context_length=8)
+    with pytest.raises(NotSupportedError, match="max_context_length"):
+        sampler.sample([1, 2, 3], sampling_params=params).result()
+    # Without the field, the same gateway samples as before.
+    sampler.sample(
+        [1, 2, 3], sampling_params=types.SamplingParams(max_tokens=4)
+    ).result()
+
+
+def test_a_newer_gateways_context_refusal_is_not_read_as_an_older_gateway():
+    from macrocosmos.post_training.errors import UnprocessableEntityError
+    from macrocosmos.post_training.sampling_client import _unsupported_field
+
+    detail = "prompts[0].max_context_length 40000 is longer than m serves: 32768"
+    error = UnprocessableEntityError(detail, status_code=422, body={"detail": detail})
+    assert _unsupported_field(error) is error
+
+
+def test_the_fake_gateway_refuses_a_context_with_no_room(gw):
+    prompt = {"prompt_tokens": [1, 2, 3], "max_context_length": 3}
+    request = httpx.Request(
+        "POST",
+        "http://gw.test/v1/sampling",
+        json={"session_id": "s", "prompts": [prompt]},
+        headers={"x-api-key": gw.api_key},
+    )
+    response = gw.transport.handle_request(request)
+    assert response.status_code == 422
+    assert "no room" in response.json()["detail"]
 
 
 @pytest.mark.parametrize("status", [204, 405])  # 405: a gateway without the route
@@ -236,25 +295,98 @@ def test_the_route_prefix_comes_from_the_environment(monkeypatch):
     assert _http.url_path("/base-models") == "/v1/base-models"
 
 
-def test_get_tokenizer_is_transformers_tokenizer_for_the_models_tokenizer_id(
-    service, monkeypatch
-):
+@pytest.fixture
+def loaded(monkeypatch):
+    """What `AutoTokenizer.from_pretrained` was called with; nothing is downloaded."""
     import transformers
 
     from macrocosmos.post_training import tokenizer
 
-    loaded = []
+    calls = []
     monkeypatch.setattr(
         transformers.AutoTokenizer,
         "from_pretrained",
-        lambda name, **kw: loaded.append((name, kw)) or f"<tokenizer {name}>",
+        lambda name, **kw: calls.append((name, kw)) or f"<tokenizer {name}>",
     )
     tokenizer.load_tokenizer.cache_clear()
+    yield calls
+    tokenizer.load_tokenizer.cache_clear()
+
+
+def test_get_tokenizer_is_transformers_tokenizer_for_the_models_tokenizer_id(
+    service, loaded
+):
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     assert trainer.get_tokenizer() == f"<tokenizer {MODEL}>"
     # The gateway's tokenizer_id, never running a repository's own code.
-    assert loaded == [(MODEL, {"trust_remote_code": False})]
-    tokenizer.load_tokenizer.cache_clear()
+    assert loaded == [(MODEL, {"revision": None, "trust_remote_code": False})]
+
+
+COPY = "macrocosm-os/Qwen3-4B-tokenizer"
+PINNED = (COPY, {"revision": "3f9a1c0", "trust_remote_code": False})
+
+
+def test_a_trainer_and_its_samplers_load_the_repo_and_revision_model_info_names(
+    gw, service, loaded
+):
+    gw.tokenizers[MODEL] = (COPY, "3f9a1c0")
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    data = trainer.get_info().model_data
+    assert (data.tokenizer_id, data.tokenizer_revision) == (COPY, "3f9a1c0")
+    # Staff change the row: this client keeps what its get_info() names.
+    gw.tokenizers[MODEL] = (COPY, "other")
+    sampler = trainer.save_weights_and_get_sampling_client().result()
+    assert trainer.get_tokenizer() == sampler.get_tokenizer() == f"<tokenizer {COPY}>"
+    assert loaded == [PINNED]  # once: the same repo and revision
+    assert gw.calls("GET", r"/v1/base_models") == []
+
+
+def test_a_base_models_sampler_asks_the_gateway_for_its_tokenizer_once(
+    gw, service, loaded
+):
+    gw.tokenizers[MODEL] = (COPY, "3f9a1c0")
+    sampler = service.create_sampling_client(base_model=MODEL)
+    assert gw.calls("GET", r"/v1/base_models") == []  # not until it's needed
+    assert sampler.get_tokenizer() == sampler.get_tokenizer() == f"<tokenizer {COPY}>"
+    assert loaded == [PINNED]
+    assert len(gw.calls("GET", r"/v1/base_models")) == 1
+
+
+def test_a_tokenizer_the_gateway_doesnt_name_is_an_error_not_a_guess(
+    gw, service, loaded
+):
+    gw.models.remove(MODEL)  # not in the list
+    with pytest.raises(PostTrainingError, match=MODEL):
+        service.create_sampling_client(base_model=MODEL).get_tokenizer()
+    gw.models.append(MODEL)
+    gw.tokenizers[MODEL] = (None, None)  # named, but empty
+    with client(gw) as other:  # a new client: this one has read the list already
+        with pytest.raises(PostTrainingError, match=MODEL):
+            other.create_sampling_client(base_model=MODEL).get_tokenizer()
+    assert loaded == []
+
+
+def test_an_older_gateway_without_tokenizer_fields_loads_the_models_own_repo(
+    gw, service, loaded
+):
+    """A gateway from before per-model tokenizers names none: the model's own
+    repo, as before, so the SDK and the gateway can be released in either order."""
+    gw.names_tokenizers = False
+    assert service.create_sampling_client(base_model=MODEL).get_tokenizer() == (
+        f"<tokenizer {MODEL}>"
+    )
+    trainer = service.create_lora_training_client(base_model=MODEL).result()
+    assert trainer.get_tokenizer() == f"<tokenizer {MODEL}>"
+    assert loaded == [(MODEL, {"revision": None, "trust_remote_code": False})]
+
+
+def test_samplers_of_one_client_read_the_base_models_once(gw, service, loaded):
+    gw.tokenizers[MODEL] = (COPY, "3f9a1c0")
+    for _ in range(3):  # a sampler per step
+        assert service.create_sampling_client(base_model=MODEL).get_tokenizer() == (
+            f"<tokenizer {COPY}>"
+        )
+    assert len(gw.calls("GET", r"/v1/base_models")) == 1
 
 
 def test_the_url_defaults_to_the_macrocosmos_gateway(monkeypatch):

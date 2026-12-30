@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import io
+import json
 import logging
 import re
 import secrets
@@ -10,12 +12,14 @@ import threading
 import time
 import uuid
 import weakref
-from typing import Any, Awaitable, Callable, Dict, Generator, NoReturn, Optional
+import zlib
+from typing import Any, Awaitable, Callable, Dict, Generator, List, Optional, Tuple
 
 from . import _loop
 from ._http import DEFAULT_SAMPLE_TIMEOUT_S  # noqa: F401 - it lived here; still importable
 from ._http import SAMPLE_TIMEOUT_ENV, Gateway, encode
 from .errors import (
+    APIConnectionError,
     APIStatusError,
     APITimeoutError,
     InternalServerError,
@@ -24,11 +28,21 @@ from .errors import (
     PayloadTooLargeError,
     PostTrainingError,
     RequestFailedError,
+    refused_field,
     unsupported,
 )
 from .futures import _TRANSIENT, MAX_POLL_DELAY_S, APIFuture
-from .tokenizer import Tokenizer, load_tokenizer
-from .types import SampledSequence, SampleResponse, SamplingParams, to_ints
+from .images import IMAGE_TOKEN, image_chunk
+from .rest_client import fetch_tokenizer_source
+from .tokenizer import Tokenizer, load_tokenizer, token_id
+from .types import (
+    ImageChunk,
+    SampledSequence,
+    SampleResponse,
+    SamplingParams,
+    to_ints,
+    to_wire,
+)
 
 #: After this long without results, say once why it may be slow.
 SLOW_SAMPLE_NOTICE_S = 30.0
@@ -44,6 +58,9 @@ _RETRY_BACKOFF_S = 1.0  # then 2 s, then 4 s
 #: `Retry-After` and its jitter, 5 to 7.5 minutes. A result check, a read, also
 #: retries 502, 504 and dropped connections this often; a send doesn't.
 SAMPLE_BUSY_RETRIES = 30
+# The most a stored result may unpack to: bounds memory on a corrupt or hostile file.
+# A 262k-token sample is about 5 MiB of JSON.
+MAX_STORED_RESULT_JSON_BYTES = 2 << 30
 # When the gateway doesn't say whether a failure is `retryable`, these errors from a
 # sampler's own infrastructure are treated as retryable.
 _TRANSIENT_SAMPLER_ERROR = re.compile(r"connection reset|vllm.*failed", re.IGNORECASE)
@@ -71,6 +88,7 @@ class SamplingClient:
         model_path: Optional[str] = None,
         version: Optional[int] = None,
         tokenizer_id: Optional[str] = None,
+        tokenizer_revision: Optional[str] = None,
     ) -> None:
         self._gw = gateway
         self.session_id = session_id
@@ -79,7 +97,11 @@ class SamplingClient:
         self.version = version
         """Which save this sampler samples (`adapters/rollout-{version}`), or None for
         the session's newest; `SampleResponse.policy_version` says which answered."""
-        self._tokenizer_id = tokenizer_id or base_model
+        # The tokenizer's Hub repo and revision. None (a base model's sampler):
+        # the first `get_tokenizer()` asks the gateway.
+        self._tokenizer_source: Optional[Tuple[str, Optional[str]]] = (
+            (tokenizer_id, tokenizer_revision) if tokenizer_id else None
+        )
         # When the next "sampling has waited" notice may be logged (monotonic).
         self._next_slow_notice = 0.0
         self._limit: Optional[asyncio.Semaphore] = None
@@ -96,8 +118,13 @@ class SamplingClient:
         the SDK's own event loop. `.result()` waits for it; `await` waits
         without holding a thread, and cancelling the await cancels the sample.
         Takes Tinker's arguments: `sampling_params`, then the prompt-logprob
-        options, which aren't supported yet and raise `NotSupportedError` here.
+        options. `include_prompt_logprobs=True` fills the response's
+        `prompt_logprobs`, one per prompt token (None for the first); the others
+        (top-k, targets, last-n) aren't supported yet and raise `NotSupportedError`.
         Each sequence comes back with its tokens' logprobs, which RL losses need.
+
+        A prompt may hold images (`image_chunk()`). The first one loads the model's
+        tokenizer, as `get_tokenizer()` does; prompt logprobs aren't available for it.
         """
         body = self._request_body(prompt, num_samples, *args, **kw)
         return _SampleFuture(self, body, label=f"sample({num_samples})")
@@ -119,7 +146,6 @@ class SamplingClient:
         """The /v1/sampling request for `sample`'s arguments, built once: every
         send of this sample sends it, whatever the caller does to `prompt` since."""
         asked = {
-            "include_prompt_logprobs": include_prompt_logprobs,
             "topk_prompt_logprobs": topk_prompt_logprobs,
             "topk_sample_logprobs": topk_sample_logprobs,
             "target_prompt_logprobs": target_prompt_logprobs is not None,
@@ -131,12 +157,28 @@ class SamplingClient:
             raise NotSupportedError(
                 f"sample() doesn't support {', '.join(sorted(unsupported))} yet"
             )
+        tokens, images = to_wire(prompt, self._image_token)
         entry: Dict[str, Any] = {
-            "prompt_tokens": to_ints(prompt),
+            "prompt_tokens": tokens,
             "n": num_samples,
             "logprobs": True,
             **_sampling_options(sampling_params),
         }
+        if images:
+            if include_prompt_logprobs:
+                raise NotSupportedError(
+                    "prompt logprobs (include_prompt_logprobs, compute_logprobs) are "
+                    "not supported for a prompt with images"
+                )
+            entry["images"] = images
+        context = entry.get("max_context_length")
+        if context is not None and context <= len(entry["prompt_tokens"]):
+            raise ValueError(
+                f"max_context_length {context} leaves no room for a completion "
+                f"after the {len(entry['prompt_tokens'])}-token prompt"
+            )
+        if include_prompt_logprobs:
+            entry["prompt_logprobs"] = True
         body: Dict[str, Any] = {"session_id": self.session_id, "prompts": [entry]}
         # A sampler made from a save asks for that save; otherwise the session's
         # newest save answers.
@@ -156,15 +198,57 @@ class SamplingClient:
         """`await sampler.sample(...)`, which Tinker 0.41 recommends instead."""
         return await self.sample(prompt, num_samples, sampling_params, *args, **kw)
 
-    def compute_logprobs(self, *_: Any, **__: Any) -> NoReturn:
-        raise NotSupportedError("compute_logprobs is not supported yet")
+    def compute_logprobs(
+        self, prompt: Any, prompt_logprobs_last_n: Optional[int] = None
+    ) -> APIFuture[List[Optional[float]]]:
+        """The model's logprob of each token of `prompt` given the ones before it, as
+        on Tinker: one per token, None for the first. What a teacher scores a
+        student's tokens with in distillation. It samples one token to get them.
 
-    async def compute_logprobs_async(self, *args: Any, **kwargs: Any) -> NoReturn:
-        self.compute_logprobs(*args, **kwargs)
+        `prompt_logprobs_last_n` (1 to `len(prompt) - 1`) keeps only the last N:
+        earlier entries are None, as on Tinker. Unlike Tinker, the whole prompt is
+        still scored, so it saves no compute. Awaiting the future, cancelling the
+        await and asking again after a network error work as for `sample`."""
+        body = self._request_body(prompt, 1, _ONE_TOKEN, include_prompt_logprobs=True)
+        last_n = _last_n(prompt, prompt_logprobs_last_n)
+        return _LogprobsFuture(self, body, last_n, label="compute_logprobs")
+
+    async def compute_logprobs_async(
+        self, prompt: Any, prompt_logprobs_last_n: Optional[int] = None
+    ) -> List[Optional[float]]:
+        """`await sampler.compute_logprobs(prompt, prompt_logprobs_last_n)`."""
+        return await self.compute_logprobs(prompt, prompt_logprobs_last_n)
 
     def get_tokenizer(self) -> Tokenizer:
-        """The base model's tokenizer, loaded locally from the Hugging Face Hub."""
-        return load_tokenizer(self._tokenizer_id)
+        """The base model's tokenizer, loaded locally from the Hugging Face Hub:
+        the repo and revision the gateway names for the model. A base model's
+        sampler asks the gateway on the first call, so make it before the client
+        is closed."""
+        return load_tokenizer(*self._tokenizer_repo())
+
+    def _tokenizer_repo(self) -> Tuple[str, Optional[str]]:
+        """The Hub repo and revision the gateway names for the model's tokenizer (and
+        its image settings); a base model's sampler asks the gateway once."""
+        if self._tokenizer_source is None:
+            self._tokenizer_source = fetch_tokenizer_source(self._gw, self.base_model)
+        return self._tokenizer_source
+
+    def image_chunk(self, image: Any) -> ImageChunk:
+        """An image for a prompt or a datum: a PNG or JPEG file's bytes or path, or a
+        Pillow image. Its `expected_tokens` is what the base model reads it as, worked
+        out from the image's size and the model's settings on the Hugging Face Hub.
+
+        In a prompt it goes where the model's chat format puts images, on Qwen between
+        `<|vision_start|>` and `<|vision_end|>`; `utils.render_prompt` does that."""
+        return image_chunk(image, self.base_model)
+
+    def _image_token(self) -> int:
+        """The placeholder token an image's place in a prompt is filled with."""
+        return token_id(
+            self.get_tokenizer(),
+            IMAGE_TOKEN,
+            f"{self.base_model} doesn't take images",
+        )
 
     def get_base_model(self) -> str:
         return self.base_model
@@ -237,8 +321,10 @@ class SamplingClient:
                     attempt["handle"] = await self._send(body, attempt)
                 except Exception as e:
                     # Never sent again: it may have been taken, or was refused for good.
-                    attempt["error"] = e
-                    raise
+                    attempt["error"] = refused = _unsupported_field(e)
+                    if refused is e:
+                        raise
+                    raise refused from e
                 attempt["replied_at"] = time.monotonic()
             while True:
                 retry_at = attempt.get("retry_at")
@@ -304,9 +390,14 @@ class SamplingClient:
                 None, lambda: self._gw.max_request_bytes
             )
         if len(encode(body)) > limit:
-            tokens = len(body["prompts"][0]["prompt_tokens"])
+            prompt = body["prompts"][0]
+            tokens = len(prompt["prompt_tokens"])
+            images = (
+                f" and {len(prompt['images'])} images" if "images" in prompt else ""
+            )
             raise PayloadTooLargeError(
-                f"a prompt of {tokens} tokens is over the {limit:,}-byte request limit",
+                f"a prompt of {tokens} tokens{images} is over the {limit:,}-byte "
+                "request limit",
                 status_code=413,
             )
 
@@ -441,10 +532,37 @@ class SamplingClient:
             attempt["replied_at"] = time.monotonic()  # the gateway answered
             if reply.get("results") is not None:
                 [result] = reply["results"]
+                # Downloaded before the release, so a retry still gets the link.
+                if result.get("result_url"):
+                    result = await asyncio.to_thread(self._stored, result)
                 self._gw.release(f"/sampling/{handle}")  # it's here
                 return result
             await self._sleep_until(time.monotonic() + delay, handle, started)
             delay = min(delay * 1.5, MAX_POLL_DELAY_S)
+
+    def _stored(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """A result too big for the gateway to hand back inline: gzipped JSON at
+        `result_url`, a signed link valid for an hour, checked against
+        `result_bytes` and `result_sha256`. A download that doesn't match is a
+        bad transfer, so transient: the batch isn't released yet, and the next
+        `.result()` polls again for a fresh link and downloads it again."""
+        size = result.get("result_bytes")
+        sized = isinstance(size, int) and size > 0  # an older gateway gives none
+        buffer = io.BytesIO()
+        url = result["result_url"]
+        digest = self._gw.fetch_into(url, buffer, **({"limit": size} if sized else {}))
+        where, data = url.split("?")[0], buffer.getvalue()
+        got = len(data)
+        if sized and got != size:
+            raise APIConnectionError(f"downloading {where}: {got} of {size} bytes")
+        if digest != result.get("result_sha256"):
+            raise APIConnectionError(f"downloading {where}: doesn't match its sha256")
+        try:
+            body = json.loads(_gunzip(data, MAX_STORED_RESULT_JSON_BYTES))
+            return {"index": result.get("index"), "state": "done", **body}
+        except (zlib.error, ValueError, TypeError) as e:
+            # It was stored like this, so not the transfer's fault: final.
+            raise PostTrainingError(f"{where} isn't a sampling result: {e}") from e
 
     async def _get_result(self, handle: str, started: float) -> Dict[str, Any]:
         """One GET of the result, with its own retries, given up only at the
@@ -642,6 +760,17 @@ def _read_outcome(waiting: "asyncio.Future[Any]") -> None:
         waiting.exception()
 
 
+def _gunzip(data: bytes, limit: int) -> bytes:
+    """`gzip.decompress`, refusing more than `limit` bytes out."""
+    unpacker = zlib.decompressobj(wbits=31)  # 31: a gzip header and trailer
+    out = unpacker.decompress(data, limit + 1)
+    if len(out) > limit:
+        raise PostTrainingError(f"a stored sampling result unpacks to > {limit} bytes")
+    if not unpacker.eof:
+        raise ValueError("truncated gzip")
+    return out
+
+
 def _response(result: Dict[str, Any]) -> SampleResponse:
     return SampleResponse(
         sequences=[
@@ -655,7 +784,80 @@ def _response(result: Dict[str, Any]) -> SampleResponse:
         ],
         policy_version=result.get("policy_version"),
         prompt_cache_hit_tokens=(result.get("usage") or {}).get("cached_tokens") or 0,
+        prompt_logprobs=result.get("prompt_logprobs"),
     )
+
+
+# compute_logprobs reads the prompt's logprobs; the one token it samples is thrown away.
+_ONE_TOKEN = SamplingParams(max_tokens=1)
+
+
+def _last_n(prompt: Any, last_n: Optional[int]) -> Optional[int]:
+    """Tinker's bounds on `prompt_logprobs_last_n`, checked before anything is sent."""
+    if last_n is None:
+        return None
+    longest = len(to_ints(prompt)) - 1
+    if not 1 <= last_n <= longest:
+        raise ValueError(
+            f"prompt_logprobs_last_n must be between 1 and {longest} "
+            f"(the prompt's length - 1), got {last_n}"
+        )
+    return last_n
+
+
+def _unsupported_field(error: Exception) -> Exception:
+    """A gateway older than iota-post-training#285 refuses `prompt_logprobs` as an
+    unknown field: a feature it lacks, so `NotSupportedError`. So does one older than
+    #303 for `max_context_length`, and one older than #335 for `images`. All are
+    matched as an unknown field only: newer gateways' own refusals name the fields too
+    (a `max_context_length` too long, or `prompt_logprobs` for a prompt with images),
+    and those pass through as they are."""
+    if refused_field(error, "images"):
+        return NotSupportedError(f"images need a newer gateway: {error}")
+    if refused_field(error, "max_context_length"):
+        return NotSupportedError(
+            f"SamplingParams.max_context_length needs a newer gateway: {error}"
+        )
+    if refused_field(error, "prompt_logprobs"):
+        return NotSupportedError(
+            "prompt logprobs (include_prompt_logprobs, compute_logprobs) need a newer "
+            f"gateway: {error}"
+        )
+    return error
+
+
+def _prompt_logprobs(
+    response: SampleResponse, last_n: Optional[int] = None
+) -> List[Optional[float]]:
+    if response.prompt_logprobs is None:
+        raise RequestFailedError("the sample came back without prompt logprobs")
+    logprobs = list(response.prompt_logprobs)
+    if last_n is not None:
+        # Masked here, after vLLM scored the whole prompt. Tinker's server
+        # skips the prefix (and reads it from its cache); vLLM 0.34 offers that only
+        # through SamplingParams.prompt_logprob_start, which its HTTP API doesn't expose.
+        logprobs[: len(logprobs) - last_n] = [None] * (len(logprobs) - last_n)
+    return logprobs
+
+
+class _LogprobsFuture(_SampleFuture):
+    """`compute_logprobs`: a sample read as its prompt logprobs. Subclassing the
+    sample's future keeps its waiting: awaiting holds no thread, cancelling the await
+    cancels the sample, and `.future()` recovers as a sample does."""
+
+    def __init__(
+        self,
+        client: SamplingClient,
+        body: Dict[str, Any],
+        last_n: Optional[int],
+        *,
+        label: str,
+    ) -> None:
+        self._last_n = last_n  # before the sample starts: a fast result reads it
+        super().__init__(client, body, label=label)
+
+    def _wait(self, timeout: Optional[float]) -> Any:
+        return _prompt_logprobs(super()._wait(timeout), self._last_n)
 
 
 def _sampling_options(params: Any) -> Dict[str, Any]:

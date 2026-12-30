@@ -7,6 +7,8 @@ optim_step ask for a replay, as a restarted trainer does.
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import itertools
 import json
 import random
@@ -41,6 +43,9 @@ class FakeGateway:
         # Log-probs bigger than this come back as `logprobs_url`, as the trainer does.
         self.inline_logprobs_bytes = inline_logprobs_bytes
         self.task_data: Dict[str, bytes] = {}
+        # True: finished samples come back as `result_url`, as a result too big for
+        # the pool does.
+        self.store_results = False
         self.max_body = max_body  # bigger requests get the ingress's HTML 413
         # Prompt tokens each sample reports from the prefix cache.
         self.cached_tokens = 0
@@ -50,8 +55,19 @@ class FakeGateway:
         self.retired_models: List[
             str
         ] = []  # listed by GET /v1/base_models, not openable
+        # Base model -> its tokenizer's (repo, revision), when not its own repo.
+        self.tokenizers: Dict[str, Any] = {}
+        self.names_tokenizers = True  # False: a gateway that sends no tokenizer fields
         self.max_context_length = 5120  # the samplers' --max-model-len
         self.base_models_route = True  # False: a gateway from before the route (404)
+        # GET /v1/base_models/prices: None is a gateway from before the route (404);
+        # a status (503: the billing service is down) fails it.
+        self.prices: Optional[Dict[str, Any]] = {
+            "as_of": "2026-12-17T12:00:00Z",
+            "unit": "usd_per_million_tokens",
+            "models": [],
+        }
+        self.prices_status: Optional[int] = None
         self.moves_sessions = (
             True  # False: a gateway without PATCH /v1/sessions/{id} (405)
         )
@@ -119,6 +135,9 @@ class FakeGateway:
         # True: the replica that answers is an older build than the config said
         # (a rolling deploy, a rollback): it ignores `batch_id`, refuses `session_id`.
         self.old_build = False
+        # False: a gateway from before `max_context_length`, which refuses it.
+        self.takes_context_length = True
+        self.takes_images = True  # False: a gateway from before `images`
         # The org's projects, name -> id; None: a gateway from before projects.
         self.projects: Optional[Dict[str, str]] = None
         self.transport = httpx.MockTransport(self._handle)
@@ -193,6 +212,7 @@ class FakeGateway:
         return [
             (r"/v1/client/config", "GET", self._client_config),
             (r"/v1/base_models", "GET", self._base_models),
+            (r"/v1/base_models/prices", "GET", self._prices),
             (r"/v1/sessions", "POST", self._open),
             (r"/v1/sessions", "GET", self._list_sessions),
             (r"/v1/sessions/([^/]+)", "GET", self._get_session),
@@ -226,7 +246,21 @@ class FakeGateway:
         rows += [{"model_id": m, "available": False} for m in self.retired_models]
         for row in rows:
             row["max_context_length"] = self.max_context_length
+            row.update(self._tokenizer_fields(row["model_id"]))
         return _ok(sorted(rows, key=lambda r: r["model_id"]))
+
+    def _tokenizer_fields(self, base_model):
+        if not self.names_tokenizers:
+            return {}
+        repo, revision = self.tokenizers.get(base_model, (base_model, None))
+        return {"tokenizer_id": repo, "tokenizer_revision": revision}
+
+    def _prices(self, _body):
+        if self.prices is None:
+            return _err(404, "Not Found")
+        if self.prices_status is not None:
+            return _err(self.prices_status, "prices are unavailable; try again")
+        return _ok(self.prices)
 
     def _client_config(self, _body):
         time.sleep(self.config_delay_s)
@@ -365,7 +399,7 @@ class FakeGateway:
                 "lora_rank": s["requirements"]["max_lora_rank"],
                 "model_data": {
                     "model_name": s["base_model"],
-                    "tokenizer_id": s["base_model"],
+                    **self._tokenizer_fields(s["base_model"]),
                 },
             }
         )
@@ -381,6 +415,9 @@ class FakeGateway:
         if handle in self.jobs:  # a reused seq_id returns the old job
             return _ok({"handle": handle}, 202)
         t = self.trainer[model_id]
+        if op == "forward_backward":
+            if (refusal := self._check_images("data", body["data"])) is not None:
+                return refusal
         if op == "load_state":
             return self._load_state(body, model_id, s, t, handle)
         if op == "forward_backward" and self.reject(body):
@@ -528,6 +565,20 @@ class FakeGateway:
 
     # --- sampling --------------------------------------------------------------
 
+    def _check_images(self, where, items):
+        """The gateway's 422 for `images`, or None: each names a run of one token."""
+        for i, item in enumerate(items):
+            if "images" in item and not self.takes_images:
+                loc = ["body", where, i, "images"]
+                msg = "Extra inputs are not permitted"
+                return _err(422, [{"type": "extra_forbidden", "loc": loc, "msg": msg}])
+            tokens = item.get("tokens") or item.get("prompt_tokens")
+            for image in item.get("images", []):
+                assert set(image) == {"offset", "length", "format", "data"}
+                run = tokens[image["offset"] : image["offset"] + image["length"]]
+                assert len(run) == image["length"] and len(set(run)) == 1
+        return None
+
     def _infer(self, body):
         time.sleep(self.sampling_delay_s)
         refusals = self.refuse_prompts.get(tuple(body["prompts"][0]["prompt_tokens"]))
@@ -540,13 +591,41 @@ class FakeGateway:
         if not self._takes("client_batch_id"):
             # SamplingRequest ignores fields it doesn't know: the id is dropped.
             body = {k: v for k, v in body.items() if k != "batch_id"}
+        if (refusal := self._check_images("prompts", body["prompts"])) is not None:
+            return refusal
+        for i, p in enumerate(body["prompts"]):
+            if "max_context_length" not in p:
+                continue
+            if not self.takes_context_length:  # SamplePrompt forbids extra fields
+                loc = ["body", "prompts", i, "max_context_length"]
+                msg = "Extra inputs are not permitted"
+                return _err(422, [{"type": "extra_forbidden", "loc": loc, "msg": msg}])
+            if p["max_context_length"] <= len(p["prompt_tokens"]):  # as the gateway
+                return _err(422, "max_context_length leaves no room for a completion")
         if set(body) - {
             "session_id",
             "prompts",
             "adapter_version",
             "batch_id",
-        } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
-            return _err(422, "extra fields")
+        }:
+            extra = set(body) - {"session_id", "prompts", "adapter_version", "batch_id"}
+            return _err(422, "extra fields: " + ", ".join(sorted(extra)))
+        forbidden = [  # SamplePrompt forbids extra fields, each its own error
+            {
+                "type": "extra_forbidden",
+                "loc": ["body", "prompts", i, k],
+                "msg": "Extra inputs are not permitted",
+            }
+            for i, p in enumerate(body["prompts"])
+            for k in sorted(set(p) - SAMPLE_PROMPT_FIELDS)
+        ]
+        if forbidden:
+            return _err(422, forbidden)
+        for i, p in enumerate(body["prompts"]):
+            if p.get("images") and p.get("prompt_logprobs"):  # as SamplePrompt (#335)
+                msg = "Value error, prompt_logprobs are not served for a prompt with images"
+                loc = ["body", "prompts", i]
+                return _err(422, [{"type": "value_error", "loc": loc, "msg": msg}])
         s = self._session(body["session_id"])
         if s is None:
             return _err(404, "session not found")
@@ -588,8 +667,11 @@ class FakeGateway:
         results = []
         for i, p in enumerate(body["prompts"]):
             seqs = []
+            budget = p.get("max_tokens") or 8
+            if p.get("max_context_length") is not None:  # as the gateway does
+                budget = min(budget, p["max_context_length"] - len(p["prompt_tokens"]))
             for _ in range(p.get("n", 1)):
-                n = self._rng.randint(1, p.get("max_tokens") or 8)
+                n = self._rng.randint(1, budget)
                 seq = {
                     "tokens": [self._rng.randint(10, 1000) for _ in range(n)],
                     "stop_reason": self._rng.choice(["stop", "length"]),
@@ -617,10 +699,33 @@ class FakeGateway:
                         ),
                         "completion_tokens": sum(len(x["tokens"]) for x in seqs),
                     },
+                    **(
+                        {
+                            "prompt_logprobs": [None]
+                            + [-0.25] * (len(p["prompt_tokens"]) - 1)
+                        }
+                        if p.get("prompt_logprobs")
+                        else {}
+                    ),
                 }
             )
+        if self.store_results:
+            results = [self._stored(r) if r["state"] == "done" else r for r in results]
         self.jobs[handle] = {"polls": 0, "results": results}
         return _ok({"handle": handle, "n": len(body["prompts"])}, 202)
+
+    def _stored(self, result):
+        body = {k: v for k, v in result.items() if k not in ("index", "state")}
+        data = gzip.compress(json.dumps(body).encode())
+        key = f"sampling_results/{len(self.task_data)}.json.gz"
+        self.task_data[key] = data
+        return {
+            "index": result["index"],
+            "state": "done",
+            "result_url": f"https://storage.test/{key}?sig=fake",
+            "result_sha256": hashlib.sha256(data).hexdigest(),
+            "result_bytes": len(data),
+        }
 
     def release_samples(self) -> None:
         self.held_batches.clear()
@@ -738,12 +843,15 @@ SAMPLE_PROMPT_FIELDS = {
     "n",
     "logprobs",
     "max_tokens",
+    "max_context_length",
+    "images",
     "temperature",
     "top_p",
     "top_k",
     "seed",
     "stop",
     "stop_token_ids",
+    "prompt_logprobs",  # iota-post-training#285
 }
 
 
