@@ -587,9 +587,25 @@ class FakeGateway:
             "prompts",
             "adapter_version",
             "batch_id",
-        } or any(set(p) - SAMPLE_PROMPT_FIELDS for p in body["prompts"]):
-            extra = {k for p in body["prompts"] for k in p} - SAMPLE_PROMPT_FIELDS
+        }:
+            extra = set(body) - {"session_id", "prompts", "adapter_version", "batch_id"}
             return _err(422, "extra fields: " + ", ".join(sorted(extra)))
+        forbidden = [  # SamplePrompt forbids extra fields, each its own error
+            {
+                "type": "extra_forbidden",
+                "loc": ["body", "prompts", i, k],
+                "msg": "Extra inputs are not permitted",
+            }
+            for i, p in enumerate(body["prompts"])
+            for k in sorted(set(p) - SAMPLE_PROMPT_FIELDS)
+        ]
+        if forbidden:
+            return _err(422, forbidden)
+        for i, p in enumerate(body["prompts"]):
+            if p.get("images") and p.get("prompt_logprobs"):  # as SamplePrompt (#335)
+                msg = "Value error, prompt_logprobs are not served for a prompt with images"
+                loc = ["body", "prompts", i]
+                return _err(422, [{"type": "value_error", "loc": loc, "msg": msg}])
         s = self._session(body["session_id"])
         if s is None:
             return _err(404, "session not found")
