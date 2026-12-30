@@ -235,7 +235,8 @@ with mc.PostTrainingClient() as client:
     training_client = client.create_training_client_from_state(path).result()
 ```
 
-- You don't give the rank: it's read from the adapter, and the session opens with it.
+- You don't give the rank: it's read from the adapter, and the session opens with it. It must be one the samplers can load; if it's too high, the upload is refused with the limit in the error.
+- **Tinker adapters on Qwen3.5:** Tinker trains the fused `q`, `k` and `v` projection as three LoRAs, which are served here as one LoRA of three times the rank. So a Tinker adapter of rank 32 needs rank 96 to be sampled, more than the samplers load today. Train on Tinker with a rank whose triple is within the limit the error states.
 - The adapter must be a plain LoRA (no DoRA or rsLoRA), in fp32, fp16 or bf16. Training is in fp32 whichever it is.
 - Training starts at step 0 with a fresh optimizer. To continue a Macrocosmos run exactly, resume from its state instead (see above).
 - Only you can use the upload, in the organization you uploaded it from. It's kept 7 days.

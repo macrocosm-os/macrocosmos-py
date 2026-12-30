@@ -231,3 +231,13 @@ def test_a_file_that_changes_during_the_upload_never_passes_as_whole(
         (post_training.PostTrainingError, AssertionError, httpx.HTTPError)
     ):
         post_training.upload(tmp_path, MODEL, client=service)
+
+
+@pytest.mark.parametrize("status", [404, 405])
+def test_a_gateway_from_before_uploads_says_so(gw, service, tmp_path, status):
+    write_adapter(tmp_path)
+    gw._start_upload = lambda _body: httpx.Response(
+        status, json={"detail": "Not Found"}
+    )
+    with pytest.raises(post_training.NotSupportedError, match="can't take uploaded"):
+        post_training.upload(tmp_path, MODEL, client=service)

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote
 
-from .errors import PostTrainingError
+from .errors import APIStatusError, NotSupportedError, PostTrainingError
 from .service_client import PostTrainingClient
 
 CONFIG_FILE = "adapter_config.json"
@@ -58,7 +58,14 @@ def upload(
             gw = client._gw
             # Sent again after a lost reply, it starts another upload; the first
             # one's URL is never used.
-            put = gw.request("POST", "/adapters", body, pause_on_billing=False)
+            try:
+                put = gw.request("POST", "/adapters", body, pause_on_billing=False)
+            except APIStatusError as e:
+                if e.status_code in (404, 405):  # a gateway from before uploads
+                    raise NotSupportedError(
+                        "this gateway can't take uploaded adapters yet"
+                    ) from e
+                raise
             gw.put_file(put["url"], put["headers"], file)
         done = f"/adapters/{quote(put['upload_id'], safe='')}/finish"
         return gw.request("POST", done, body)["path"]
