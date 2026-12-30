@@ -152,6 +152,48 @@ with mc.PostTrainingClient() as client:
 
 </details>
 
+<details>
+<summary>Images in prompts and training data</summary>
+
+The Qwen3.5 and newer models read images. `image_chunk()` takes a PNG or JPEG file (its path or bytes) or a Pillow image, and works out how many tokens the model reads it as. Put it in a `ModelInput` anywhere you would put text.
+
+```python
+import macrocosmos as mc
+from macrocosmos.post_training import types
+from macrocosmos.post_training.utils import render_prompt
+
+with mc.PostTrainingClient() as client:
+    training_client = client.create_lora_training_client(
+        base_model="Qwen/Qwen3.5-9B", rank=16
+    ).result()
+    tokenizer = training_client.get_tokenizer()
+
+    image = training_client.image_chunk("photo.jpg")
+    prompt = render_prompt(tokenizer, "What is in this picture?", images=[image])
+    answer = tokenizer.encode("A lighthouse.<|im_end|>", add_special_tokens=False)
+
+    # Each position of the image and the question has target 0 and weight 0.
+    datum = types.Datum(
+        model_input=prompt.append(types.EncodedTextChunk(answer[:-1])),
+        loss_fn_inputs={
+            "target_tokens": [0] * (prompt.length - 1) + answer,
+            "weights": [0.0] * (prompt.length - 1) + [1.0] * len(answer),
+        },
+    )
+    training_client.forward_backward([datum], loss_fn="cross_entropy")
+    training_client.optim_step(types.AdamParams(learning_rate=1e-4)).result()
+
+    sampler = training_client.save_weights_and_get_sampling_client().result()
+    result = sampler.sample(
+        prompt, num_samples=1, sampling_params=types.SamplingParams(max_tokens=16)
+    ).result()
+    print(tokenizer.decode(result.sequences[0].tokens))
+```
+
+Files travel inside the request, so a prompt or an example must fit in one with its images (5 MB, base64 included). `utils.score()` takes prompts with images too. Prompt logprobs aren't available for them.
+
+</details>
+
 ## The `mc` command line
 
 The package installs `mc` for everything around your training loop:
