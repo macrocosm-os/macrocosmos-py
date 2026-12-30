@@ -238,17 +238,15 @@ def test_score_keeps_the_prompts_image(gw, trainer, sampler):
     assert [d["images"] for d in body["data"]] == [ON_WIRE] * 2
 
 
-def test_image_settings_come_from_the_tokenizers_repo_and_revision(gw, service, hub):
-    """The gateway may name a tokenizer repo other than the model's: the image
-    settings are read from that same repo and revision, so the two agree."""
-    gw.tokenizers[MODEL] = ("org/tokenizer-repo", "abc123")
+def test_image_settings_are_the_base_models_wherever_its_tokenizer_is(gw, service, hub):
+    """The trainer and samplers count an image with the base model's own processor,
+    so a tokenizer kept in another repo doesn't move where the settings come from."""
+    gw.tokenizers[MODEL] = ("org/tokenizer-only", "abc123")
     trainer = service.create_lora_training_client(base_model=MODEL).result()
     trainer.image_chunk(png(448, 448))
     sampler = service.create_sampling_client(base_model=MODEL)
     sampler.image_chunk(png(448, 448))
-    assert set(hub.downloads) == {
-        ("org/tokenizer-repo", "preprocessor_config.json", "abc123")
-    }
+    assert set(hub.downloads) == {(MODEL, "preprocessor_config.json", None)}
 
 
 def test_older_configs_give_the_pixel_limits_at_the_top(trainer, hub):
@@ -258,10 +256,45 @@ def test_older_configs_give_the_pixel_limits_at_the_top(trainer, hub):
     assert trainer.image_chunk(png(448, 448)).expected_tokens == 196
 
 
-def test_unreadable_image_settings_are_not_supported(trainer, hub):
+def test_top_level_pixel_limits_win_over_size_as_in_transformers(trainer, hub):
+    """transformers' Qwen2-VL processor lets `min_pixels`/`max_pixels` override `size`."""
+    hub.config.write_text(json.dumps({**SETTINGS, "max_pixels": 50176}))
+    # 448x448 is 200704 pixels: shrunk by 2 to fit 50176, 7x7 squares of 32.
+    assert trainer.image_chunk(png(448, 448)).expected_tokens == 49
+
+
+def test_what_a_config_leaves_out_is_the_processors_default(trainer, hub):
     hub.config.write_text(json.dumps({"image_processor_type": "Qwen2VLImageProcessor"}))
+    # Patch 14 and merge 2: 448 / 28 = 16 squares a side.
+    assert trainer.image_chunk(png(448, 448)).expected_tokens == 256
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"size": "big"}, {"patch_size": 0}, {"merge_size": "2"}, {"max_pixels": -1}],
+)
+def test_unreadable_image_settings_are_not_supported(trainer, hub, bad):
+    hub.config.write_text(json.dumps({**SETTINGS, **bad}))
     with pytest.raises(tinker.NotSupportedError, match="image settings can't be read"):
         trainer.image_chunk(png(448, 448))
+
+
+def test_a_pillow_image_png_holds_is_sent_as_it_is(sampler):
+    """16-bit stays 16-bit: no conversion unless PNG can't hold the mode."""
+    converted = []
+
+    class Pillow:
+        mode = "I;16"
+
+        def convert(self, mode):
+            converted.append(mode)
+            return self
+
+        def save(self, buffer, fmt):
+            buffer.write(png(448, 448))
+
+    sampler.image_chunk(Pillow())
+    assert converted == []
 
 
 def test_a_pillow_image_png_cannot_hold_is_sent_as_rgb(sampler):

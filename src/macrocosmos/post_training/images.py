@@ -13,7 +13,7 @@ import math
 import os
 import struct
 from functools import lru_cache
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 from .errors import NotSupportedError
 from .types import ImageChunk
@@ -22,8 +22,13 @@ from .types import ImageChunk
 IMAGE_TOKEN = "<|image_pad|>"
 
 _PNG = b"\x89PNG\r\n\x1a\n"
-# The Pillow modes a PNG holds; others are converted to RGB first.
-_PNG_MODES = frozenset({"1", "L", "LA", "I", "I;16", "P", "RGB", "RGBA"})
+# transformers' Qwen2-VL image processor's own defaults, for what a config leaves out.
+_DEFAULTS = {
+    "patch_size": 14,
+    "merge_size": 2,
+    "min_pixels": 56 * 56,
+    "max_pixels": 28 * 28 * 1280,
+}
 _JPEG = b"\xff\xd8"
 # JPEG's markers that hold a size (the starts of frame), and those a length follows.
 _JPEG_FRAMES = (frozenset(range(0xC0, 0xD0)) | {0xDE}) - {0xC4, 0xC8, 0xCC}
@@ -32,21 +37,15 @@ _JPEG_SEGMENTS = (frozenset(range(0xC0, 0xF0)) | {0xFE}) - {0xC8, *range(0xD0, 0
 _MAX_ASPECT_RATIO = 200
 
 
-def image_chunk(
-    image: Any, base_model: str, repo: str, revision: Optional[str] = None
-) -> ImageChunk:
+def image_chunk(image: Any, base_model: str) -> ImageChunk:
     """`image` as `base_model` reads it: a PNG or JPEG file's bytes or path, or a
-    Pillow image (sent as PNG). The model's image settings are read from `repo` at
-    `revision`: the repo the gateway names for its tokenizer, so the two agree."""
+    Pillow image (sent as PNG). The image settings are the base model's own, as the
+    trainer and the samplers read them, whichever repo its tokenizer comes from."""
     if isinstance(image, (str, os.PathLike)):
         with open(image, "rb") as f:
             data = f.read()
     elif hasattr(image, "save"):
-        buffer = io.BytesIO()
-        if getattr(image, "mode", "RGB") not in _PNG_MODES:  # CMYK, YCbCr, ...
-            image = image.convert("RGB")
-        image.save(buffer, "PNG")
-        data = buffer.getvalue()
+        data = _png_of(image)
     else:
         data = bytes(image)
     if data.startswith(_PNG):
@@ -66,20 +65,31 @@ def image_chunk(
     return ImageChunk(
         data=data,
         format=fmt,
-        expected_tokens=_token_count(
-            width, height, **_settings(base_model, repo, revision)
-        ),
+        expected_tokens=_token_count(width, height, **_settings(base_model)),
     )
 
 
+def _png_of(image: Any) -> bytes:
+    """A Pillow image as a PNG file, as it is: 16-bit kept 16-bit. Only a mode PNG
+    can't hold (CMYK, YCbCr, float) is converted, to RGB."""
+    buffer = io.BytesIO()
+    try:
+        image.save(buffer, "PNG")
+    except (OSError, ValueError, KeyError):
+        buffer = io.BytesIO()
+        image.convert("RGB").save(buffer, "PNG")
+    return buffer.getvalue()
+
+
 @lru_cache(maxsize=8)
-def _settings(base_model: str, repo: str, revision: Optional[str]) -> Dict[str, int]:
-    """The model's image settings, from the Hugging Face repo `repo` at `revision`."""
+def _settings(base_model: str) -> Dict[str, int]:
+    """The model's image settings, from its Hugging Face repo, read as transformers'
+    Qwen2-VL image processor reads them."""
     from huggingface_hub import hf_hub_download  # transformers depends on it
     from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
     try:
-        path = hf_hub_download(repo, "preprocessor_config.json", revision=revision)
+        path = hf_hub_download(base_model, "preprocessor_config.json")
     except LocalEntryNotFoundError:
         raise  # offline and not cached: says nothing about the model
     except EntryNotFoundError as e:
@@ -92,21 +102,42 @@ def _settings(base_model: str, repo: str, revision: Optional[str]) -> Dict[str, 
             f"{base_model}'s images ({kind}) can't be counted here: make a "
             "types.ImageChunk with expected_tokens from its image processor"
         )
-    # Newer configs give the pixel limits in `size`; older Qwen2-VL ones at the top.
-    size = config.get("size") or {}
-    min_pixels = size.get("shortest_edge", config.get("min_pixels"))
-    max_pixels = size.get("longest_edge", config.get("max_pixels"))
-    try:
-        return {
-            "unit": int(config["patch_size"]) * int(config["merge_size"]),
-            "min_pixels": int(min_pixels),
-            "max_pixels": int(max_pixels),
-        }
-    except (KeyError, TypeError, ValueError) as e:
+    # As transformers reads them: `size`, then the older top-level `min_pixels` and
+    # `max_pixels` over it, and the processor's defaults for what a config leaves out.
+    size = config.get("size", {})
+    if not isinstance(size, dict):
+        size = None  # unreadable: refused below
+    settings = {
+        "patch_size": config.get("patch_size", _DEFAULTS["patch_size"]),
+        "merge_size": config.get("merge_size", _DEFAULTS["merge_size"]),
+        "min_pixels": _first(
+            config.get("min_pixels"),
+            (size or {}).get("shortest_edge"),
+            _DEFAULTS["min_pixels"],
+        ),
+        "max_pixels": _first(
+            config.get("max_pixels"),
+            (size or {}).get("longest_edge"),
+            _DEFAULTS["max_pixels"],
+        ),
+    }
+    if size is None or not all(
+        isinstance(v, int) and not isinstance(v, bool) and v > 0
+        for v in settings.values()
+    ):
         raise NotSupportedError(
             f"{base_model}'s image settings can't be read here: make a "
             "types.ImageChunk with expected_tokens from its image processor"
-        ) from e
+        )
+    return {
+        "unit": settings["patch_size"] * settings["merge_size"],
+        "min_pixels": settings["min_pixels"],
+        "max_pixels": settings["max_pixels"],
+    }
+
+
+def _first(*values: Any) -> Any:
+    return next(v for v in values if v is not None)
 
 
 def _token_count(

@@ -240,7 +240,7 @@ class SamplingClient:
 
         In a prompt it goes where the model's chat format puts images, on Qwen between
         `<|vision_start|>` and `<|vision_end|>`; `utils.render_prompt` does that."""
-        return image_chunk(image, self.base_model, *self._tokenizer_repo())
+        return image_chunk(image, self.base_model)
 
     def _image_token(self) -> int:
         """The placeholder token an image's place in a prompt is filled with."""
