@@ -413,6 +413,21 @@ def parse_state_path(path: str) -> str:
     return m["model_id"]
 
 
+_UPLOAD_PATH = re.compile(r"mc://uploads/(upl-[0-9a-f]{24})")
+
+
+def parse_upload_path(path: str, *, optimizer: bool) -> Optional[str]:
+    """The id in an uploaded adapter's path (from `upload`), else None. An adapter
+    has no optimizer state: loading one with `optimizer` raises ValueError."""
+    m = _UPLOAD_PATH.fullmatch(path)
+    if m is not None and optimizer:
+        raise ValueError(
+            f"{path!r} is an uploaded adapter, which has no optimizer state: load it "
+            "without the optimizer (load_state, create_training_client_from_state)"
+        )
+    return None if m is None else m[1]
+
+
 def _checkpoint(raw: Dict[str, Any]) -> Checkpoint:
     return Checkpoint(
         checkpoint_id=raw["checkpoint_id"],

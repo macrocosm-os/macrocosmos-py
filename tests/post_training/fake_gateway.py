@@ -106,6 +106,12 @@ class FakeGateway:
         self.adapters: Dict[str, Dict[str, bytes]] = {}  # mc:// path -> files
         self.adapter_sha256: Dict[str, Dict[str, str]] = {}
         self.storage_requests: List[httpx.Request] = []
+        # Uploaded adapters, by id: the body each was started with, its file once
+        # it is PUT, and whether it was finished.
+        self.uploads: Dict[str, Dict[str, Any]] = {}
+        # Statuses storage answers the next PUTs with; None: it takes the file and
+        # its reply is lost.
+        self.fail_puts: List[Optional[int]] = []
         # True: requests that add work get 402, as the real credit check answers
         # an org with no credit. Reads and closing a session still pass.
         self.out_of_credit = False
@@ -233,6 +239,9 @@ class FakeGateway:
                 self._download_urls,
             ),
             (r"/v1/models/([^/]+)/checkpoints/(.+)", "GET", self._one_checkpoint),
+            (r"/v1/adapters", "POST", self._start_upload),
+            (r"/v1/adapters/([^/]+)/finish", "POST", self._finish_upload),
+            (r"/v1/adapters/([^/]+)", "GET", self._get_upload),
             (r"/v1/sampling", "POST", self._infer),
             (r"/v1/sampling/([^/]+)", "GET", self._job_results),
         ]
@@ -499,6 +508,14 @@ class FakeGateway:
         """As the gateway: the state's model must be the caller's, on the same base
         model and rank; another model's state must exist (404), this model's is
         found when the job runs (the trainer runs the model's calls in order)."""
+        if (body.get("path") or "").startswith("mc://uploads/"):
+            up = json.loads(self._get_upload(None, body["path"][13:]).content)
+            if up.get("lora_rank") != s["requirements"]["max_lora_rank"]:
+                return _err(409, "the adapter's LoRA rank is not this model's")
+            self.loads.append(body)
+            t["step"], t["pending"] = 0, 0
+            self._queue(handle, {"step": 0, "lora": {"rank": up["lora_rank"]}})
+            return _ok({"handle": handle}, 202)
         m = re.fullmatch(
             rf"mc://({_NAME})/(latest|states/{_NAME})", body.get("path") or ""
         )
@@ -823,9 +840,68 @@ class FakeGateway:
             }
         )
 
+    def _start_upload(self, body):
+        """As the gateway: the URL takes the file its header describes, once."""
+        if body["base_model"] not in self.models:
+            return _err(422, f"base model {body['base_model']} is not registered")
+        header = json.loads(body["header"])
+        upload_id = f"upl-{next(self._ids):024x}"
+        size = (
+            8 + len(body["header"]) + max(t["data_offsets"][1] for t in header.values())
+        )
+        self.uploads[upload_id] = {"body": body, "size": size, "file": None}
+        return _ok(
+            {
+                "upload_id": upload_id,
+                "url": f"https://storage.test/uploads/{upload_id}?sig=fake",
+                "headers": {"Content-Length": str(size), "If-None-Match": "*"},
+                "expires": "2026-12-29T11:00:00Z",
+            },
+            201,
+        )
+
+    def _finish_upload(self, body, upload_id):
+        up = self.uploads.get(upload_id)
+        if up is None:
+            return _err(404, "upload not found")
+        if up["file"] is None:
+            return _err(409, "the file is not uploaded yet")
+        up["finished"] = body == up["body"]
+        return self._get_upload(None, upload_id)
+
+    def _get_upload(self, _body, upload_id):
+        up = self.uploads.get(upload_id)
+        if up is None or not up.get("finished"):
+            return _err(404, "upload not found")
+        return _ok(
+            {
+                "path": f"mc://uploads/{upload_id}",
+                "base_model": up["body"]["base_model"],
+                "lora_rank": up["body"]["adapter_config"]["r"],
+            }
+        )
+
+    def _put(self, request, key):
+        up = self.uploads[key.removeprefix("uploads/")]
+        status = self.fail_puts.pop(0) if self.fail_puts else 200
+        if status not in (200, None):
+            return httpx.Response(status)
+        if up["file"] is not None:
+            return httpx.Response(412)
+        assert request.headers["if-none-match"] == "*"
+        assert request.headers["content-length"] == str(up["size"])
+        assert "transfer-encoding" not in request.headers  # storage takes no chunks
+        up["file"] = request.read()
+        assert len(up["file"]) == up["size"]
+        if status is None:
+            raise httpx.ReadError("reply lost", request=request)
+        return httpx.Response(200)
+
     def _storage(self, request):
         self.storage_requests.append(request)
         key = request.url.path.lstrip("/")
+        if request.method == "PUT":
+            return self._put(request, key)
         if key in self.task_data and request.url.params.get("sig") == "fake":
             return httpx.Response(200, content=self.task_data[key])
         path, name = "mc://" + key.rsplit("/", 1)[0], key.rsplit("/", 1)[1]

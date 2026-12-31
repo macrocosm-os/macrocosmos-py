@@ -207,6 +207,7 @@ mc run list                         # your training runs, newest first
 mc run info RUN_ID                  # one run, and its newest checkpoint
 mc checkpoint list --run RUN_ID     # a run's saved adapters and states
 mc checkpoint download MC_PATH -o ./adapter   # an adapter's files, sha256 checked
+mc checkpoint upload ./adapter --base-model MODEL   # an adapter you already trained (see below)
 mc checkpoint push-hf MC_PATH -r you/my-adapter  # an adapter to the Hugging Face Hub (hf auth login first)
 mc session list --state open        # sessions still holding GPUs
 ```
@@ -229,6 +230,58 @@ mc session list --state open        # sessions still holding GPUs
 - `client.create_training_client_from_state_with_optimizer(path)` resumes exactly: weights, optimizer state and step, in a new session on the state's base model and LoRA rank. `create_training_client_from_state(path)` keeps the weights and step and starts the optimizer fresh.
 - Samplers load unnamed saves from this client's open training sessions. A named save can be sampled until the next `optim_step`. After a session closes, download its adapters.
 - Adapters are kept 7 days, so download the ones you want to keep. States are kept until the model is deleted.
+
+## Upload an adapter you already trained
+
+Start a session from a LoRA adapter you trained on Tinker or downloaded from Macrocosmos. You give two things: the adapter and its base model.
+
+**1. The adapter** is two files. Both tools write them, with these names, when you download an adapter:
+
+```
+adapter/
+├── adapter_config.json         # the LoRA's settings: rank, alpha
+└── adapter_model.safetensors   # its weights
+```
+
+| Trained on | Download it with | Base model |
+|---|---|---|
+| Tinker | `tinker checkpoint download tinker://RUN_ID/sampler_weights/NAME` | Always pass it: Tinker's config doesn't name it |
+| Macrocosmos | `mc checkpoint download MC_PATH -o ./adapter` | Optional: the config names it |
+
+Give them in one of two ways, not both:
+
+- **The folder**, if it holds one adapter: one `.safetensors` file and one adapter config. Other files in it are ignored. Tinker's command creates a new folder named after the checkpoint: use that one.
+- **The two files**, if you keep several adapters in one folder. They can have any names. Make sure they belong to the same adapter: a config from another one can load without an error, at the wrong strength.
+
+A folder with more than one adapter is refused, and the error lists the files it found.
+
+**2. The base model** must be the exact model the adapter was trained on, and one that `mc model list` shows. Nothing in the weights says which model they belong to, so a wrong name can load without an error and train badly.
+
+```bash
+# a folder with one adapter
+mc checkpoint upload ./adapter --base-model Qwen/Qwen3.5-4B
+
+# or its two files
+mc checkpoint upload --weights ./adapters/math.safetensors --config ./adapters/math.json --base-model Qwen/Qwen3.5-4B
+```
+
+Or from Python, then start training from the path either one returns:
+
+```python
+import macrocosmos as mc
+
+path = mc.post_training.upload("./adapter", base_model="Qwen/Qwen3.5-4B")  # mc://uploads/...
+# or: upload(weights="./adapters/math.safetensors", config="./adapters/math.json", base_model=...)
+
+with mc.PostTrainingClient() as client:
+    training_client = client.create_training_client_from_state(path).result()
+```
+
+- You don't give the rank: it's read from the adapter, and the session opens with it. It must be one the samplers can load; if it's too high, the upload is refused with the limit in the error.
+- **Tinker adapters on Qwen3.5:** Tinker trains the fused `q`, `k` and `v` projection as three LoRAs, which are served here as one LoRA of three times the rank. So a Tinker adapter of rank 32 needs rank 96 to be sampled, more than the samplers load today. Train on Tinker with a rank whose triple is within the limit the error states.
+- The adapter must be a plain LoRA (no DoRA or rsLoRA) in fp32. fp16 and bf16 files are refused. For a Macrocosmos adapter, that means one you saved with a name, `save_weights_for_sampler("final")`: a save without one (`rollout-N`) is in bf16.
+- Training starts at step 0 with a fresh optimizer. To continue a Macrocosmos run exactly, resume from its state instead (see above).
+- Only you can use the upload, in the organization you uploaded it from. It's kept 7 days.
 
 ## Learn more
 

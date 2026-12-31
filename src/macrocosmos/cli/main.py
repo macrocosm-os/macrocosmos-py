@@ -255,6 +255,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p = command(
         checkpoint,
+        "upload",
+        commands.checkpoint_upload,
+        "upload a LoRA adapter trained elsewhere, to start a session from",
+    )
+    p.add_argument(
+        "dir",
+        metavar="DIR",
+        nargs="?",
+        help="a folder with one PEFT adapter in it, e.g. from Tinker",
+    )
+    p.add_argument(
+        "--weights",
+        metavar="FILE",
+        help="instead of DIR, with --config: the adapter's .safetensors file",
+    )
+    p.add_argument(
+        "--config",
+        metavar="FILE",
+        help="instead of DIR, with --weights: the adapter's config (.json)",
+    )
+    p.add_argument(
+        "--base-model",
+        metavar="MODEL",
+        help="the base model it was trained on (default: the one its config names)",
+    )
+    p = command(
+        checkpoint,
         "push-hf",
         commands.checkpoint_push_hf,
         "upload a saved adapter to the Hugging Face Hub as a PEFT adapter",

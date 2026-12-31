@@ -18,7 +18,7 @@ from macrocosmos.cli.main import main
 from macrocosmos.post_training import PostTrainingClient, credentials
 
 from .post_training.fake_gateway import FakeGateway
-from .post_training.helpers import MODEL, client
+from .post_training.helpers import MODEL, client, write_adapter
 
 GW = "http://gw.test"
 KEY_ENV = "MACROCOSMOS_POST_TRAINING_API_KEY"
@@ -282,6 +282,46 @@ def test_checkpoint_download_checks_and_writes_the_files(
         capsys, "checkpoint", "download", paths[0], "-o", str(target), "--force"
     )
     assert code == 0 and "sha256 checked" in out
+
+
+def test_checkpoint_upload_prints_the_path_to_start_from(
+    capsys, gw, logged_in, tmp_path
+):
+    write_adapter(tmp_path)
+    code, _, err = cli(capsys, "checkpoint", "upload", str(tmp_path))
+    assert code == 1 and "--base-model" in err  # its config names none, as Tinker's
+    code, out, err = cli(
+        capsys, "checkpoint", "upload", str(tmp_path), "--base-model", MODEL, "--json"
+    )
+    path = as_json(out)["path"]
+    assert code == 0 and "Uploading" in err
+    with client(gw) as service:
+        assert service.create_training_client_from_state(path).result().session_id
+    code, out, _ = cli(
+        capsys, "checkpoint", "upload", str(tmp_path), "--base-model", MODEL
+    )
+    assert code == 0 and "mc://uploads/upl-" in out and "7 days" in out
+
+
+def test_checkpoint_upload_takes_a_folder_or_its_two_files_never_a_mix(
+    capsys, gw, logged_in, tmp_path
+):
+    write_adapter(tmp_path)
+    weights, config = tmp_path / "math.safetensors", tmp_path / "math.json"
+    (tmp_path / "adapter_model.safetensors").rename(weights)
+    (tmp_path / "adapter_config.json").rename(config)
+    write_adapter(tmp_path)  # a second adapter in the folder
+    upload = ("checkpoint", "upload", "--base-model", MODEL)
+    files = ("--weights", str(weights), "--config", str(config))
+    for argv in ((), files[:2], files[2:], (str(tmp_path), *files)):
+        code, _, err = cli(capsys, *upload, *argv)
+        assert code == 2 and "not a mix" in err
+    code, _, err = cli(capsys, *upload, str(tmp_path))
+    assert code == 1 and "math.safetensors" in err and "--weights" in err
+    assert gw.uploads == {}
+    code, out, err = cli(capsys, *upload, *files, "--json")
+    assert code == 0 and as_json(out)["path"].startswith("mc://uploads/upl-")
+    assert str(weights) in err and str(config) in err  # says which files it sends
 
 
 def test_states_are_listed_by_type_and_never_downloaded(

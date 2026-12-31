@@ -72,6 +72,7 @@ from .types import (
     StopReason,
     TensorData,
 )
+from .upload import upload
 
 TinkerError = PostTrainingError  # so `except tinker.TinkerError` keeps working
 
@@ -81,6 +82,7 @@ __all__ = [
     "TrainingClient",
     "RestClient",
     "download",
+    "upload",
     "SamplingClient",
     "APIFuture",
     "compat",

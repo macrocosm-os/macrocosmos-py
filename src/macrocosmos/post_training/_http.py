@@ -925,6 +925,40 @@ class Gateway:
             time.sleep(_backoff(attempt))
         raise AssertionError("unreachable")
 
+    def put_file(
+        self,
+        url: str,
+        headers: Dict[str, str],
+        file: BinaryIO,
+        *,
+        retries: int = _RETRIES,
+    ) -> None:
+        """Upload all of `file` to a signed storage URL (no API key is sent), with
+        the `headers` it was signed for. Retried as `fetch_into` is. The URL takes
+        one file, once: a 412 says an earlier try, whose reply was lost, got through."""
+        self._allowed_storage_url(url)
+        where = url.split("?")[0]
+        for attempt in range(retries + 1):
+            last = attempt == retries
+            wait: Optional[float] = None
+            file.seek(0)
+            try:
+                resp = self._storage.put(url, content=file, headers=headers)
+            except httpx.TransportError as e:
+                if last:
+                    raise APIConnectionError(f"uploading to {where}: {e}") from e
+            else:
+                status = resp.status_code
+                if resp.is_success or status == 412:
+                    return
+                if last or status not in _NOT_ACCEPTED | _MAYBE_DONE:
+                    raise error_for_status(
+                        status, f"uploading to {where}: {status} {resp.reason_phrase}"
+                    )
+                wait = _retry_after(resp)
+            time.sleep(_backoff(attempt) if wait is None else wait)
+        raise AssertionError("unreachable")
+
     def _allowed_storage_url(self, url: str) -> None:
         parts, gateway = urlsplit(url), urlsplit(self.base_url)
         if parts.scheme == "https":
@@ -937,7 +971,7 @@ class Gateway:
         ):
             return  # a plain-http gateway's own storage, or a local one
         raise PostTrainingError(
-            f"refusing to download from {url.split('?')[0]}: not an https URL"
+            f"refusing to use {url.split('?')[0]}: not an https URL"
         )
 
     def _get_storage(
